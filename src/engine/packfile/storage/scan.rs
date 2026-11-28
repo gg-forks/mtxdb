@@ -3,6 +3,7 @@
 //! These are the multi-shard read paths used by point lookups, collection
 //! iteration, and the shard-compaction preflight.
 
+use super::runs::RunBinding;
 #[cfg(test)]
 use super::TestScannedRecord;
 use super::{
@@ -10,6 +11,9 @@ use super::{
     JournalCoordinator, JournalCursor, JournalReplayLease, MutexGuard, NodeData, NodeId, Ordering,
     PackfileStorage, PreparedCollectionScan, ScanWork, ScannedRepackShard, Shard, StorageError,
 };
+
+/// Overlay puts, removed ids, and whether the collection was deleted.
+type ScanOverlay = (HashMap<NodeId, NodeData>, HashSet<NodeId>, bool);
 
 impl PackfileStorage {
     /// Stream every live record of one collection from a single consistent
@@ -31,8 +35,12 @@ impl PackfileStorage {
     /// supplied by the journal overlay; file-visible bytes need not be fsynced.
     /// Records are yielded as `(NodeId, NodeData)` with no guaranteed ordering.
     ///
+    /// A run-backed collection is read from its runs, unflushed writes
+    /// included, under the same overlay rules. Its records are all collected
+    /// before this returns.
+    ///
     /// # Errors
-    /// Propagates pack metadata-scan and journal-refresh errors, including
+    /// Propagates run, pack metadata-scan and journal-refresh errors, including
     /// [`StorageError::Io`] with `WouldBlock` when a read-journal reload must
     /// be retried. Payload-read errors are yielded by the returned iterator.
     pub fn scan_collection(
@@ -46,7 +54,49 @@ impl PackfileStorage {
         // the full metadata scan and lazy payload reads do not block later puts.
         let put_lock = self.put_mutex(collection_id);
         let mut put_guard = Some(put_lock.lock());
+        if let Some(binding) = self.run_binding(collection_id) {
+            return self.scan_run_locked(collection_id, &binding);
+        }
         self.scan_collection_locked(collection_id, &mut put_guard)
+    }
+
+    /// Scan a run-backed collection. It has no pack frames, so the runs and
+    /// the overlay are the whole answer. The caller holds its put mutex.
+    fn scan_run_locked(
+        &self,
+        collection_id: &[u8; 16],
+        binding: &RunBinding,
+    ) -> Result<CollectionScan<'_>, StorageError> {
+        // Runs first: the overlay read afterwards is at least as new for every
+        // id it holds, so letting it win cannot restore an older value.
+        let durable = binding.live_entries()?;
+        let (puts, removes, deleted) = self.scan_overlay(collection_id)?;
+        let mut work: Vec<ScanWork> = if deleted {
+            Vec::new()
+        } else {
+            durable
+                .into_iter()
+                .filter(|(id, _)| !puts.contains_key(id) && !removes.contains(id))
+                .map(|(id, value)| ScanWork::Data(id, NodeData::new(value.into())))
+                .collect()
+        };
+        work.extend(puts.into_iter().map(|(id, data)| ScanWork::Data(id, data)));
+        Ok(CollectionScan {
+            store: self,
+            pinned: HashMap::new(),
+            pending: work.into_iter(),
+        })
+    }
+
+    /// A replay cursor sits at pack coverage while the runs hold later writes,
+    /// so a run-backed collection cannot be scanned as of that cursor.
+    fn refuse_run_snapshot(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        if self.run_binding(collection_id).is_some() {
+            return Err(StorageError::Unsupported(
+                "replayable scans do not support run-backed collections yet".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Take a collection scan paired with a durable journal cursor.
@@ -69,7 +119,8 @@ impl PackfileStorage {
     /// the preceding pack flush.
     ///
     /// # Errors
-    /// Returns `Unsupported` when no journal is enabled, `WouldBlock` while a
+    /// Returns `Unsupported` when no journal is enabled or a collection is
+    /// run-backed, `WouldBlock` while a
     /// transaction is already being materialized, or propagates pack/WAL
     /// errors. It also returns an expired-cursor error if reclaim wins the race
     /// before the replay lease is installed; in that case retry the snapshot.
@@ -77,6 +128,7 @@ impl PackfileStorage {
         &self,
         collection_id: &[u8; 16],
     ) -> Result<(CollectionScan<'_>, JournalCursor, JournalReplayLease), StorageError> {
+        self.refuse_run_snapshot(collection_id)?;
         let put_lock = self.put_mutex(collection_id);
         let mut put_guard = Some(put_lock.lock());
 
@@ -151,7 +203,8 @@ impl PackfileStorage {
     /// must use a shared-database boundary API.
     ///
     /// # Errors
-    /// Returns `Unsupported` when no journal is enabled, `WouldBlock` while a
+    /// Returns `Unsupported` when no journal is enabled or a collection is
+    /// run-backed, `WouldBlock` while a
     /// transaction is already being materialized, or propagates pack/WAL
     /// errors. It also returns an expired-cursor error if reclaim wins the race
     /// before the replay lease is installed; in that case retry the snapshot.
@@ -169,6 +222,9 @@ impl PackfileStorage {
         let mut collection_ids = collection_ids.to_vec();
         collection_ids.sort_unstable();
         collection_ids.dedup();
+        for collection_id in &collection_ids {
+            self.refuse_run_snapshot(collection_id)?;
+        }
 
         // Every caller acquires multiple collection locks in this canonical
         // order, avoiding deadlocks with other multi-collection operations.
@@ -309,6 +365,35 @@ impl PackfileStorage {
         })
     }
 
+    /// Snapshot the read-committed overlay once: committed-but-unflushed puts
+    /// and removes, plus the per-collection delete boundary a reader's stale
+    /// state may not yet cover.
+    fn scan_overlay(&self, collection_id: &[u8; 16]) -> Result<ScanOverlay, StorageError> {
+        let guard = self.refresh_read_journal()?;
+        Ok(match guard.as_ref() {
+            Some(journal) => {
+                let deleted = journal.delete_lsn.contains_key(collection_id);
+                let puts: HashMap<NodeId, NodeData> = journal
+                    .puts
+                    .get(collection_id)
+                    .map(|committed| {
+                        committed
+                            .iter()
+                            .map(|(id, (payload, _lsn))| (*id, NodeData::new(payload.clone())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let removes: HashSet<NodeId> = journal
+                    .removes
+                    .get(collection_id)
+                    .map(|entries| entries.keys().copied().collect())
+                    .unwrap_or_default();
+                (puts, removes, deleted)
+            }
+            None => (HashMap::new(), HashSet::new(), false),
+        })
+    }
+
     /// Build the pinned scan while the caller's collection put mutex remains
     /// held. The shared scan helper releases it after opening the snapshot's
     /// shard handles.
@@ -317,34 +402,7 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         put_guard: &mut Option<MutexGuard<'_, ()>>,
     ) -> Result<CollectionScan<'_>, StorageError> {
-        // Snapshot the read-committed overlay once: committed-but-unflushed
-        // puts, plus the per-collection delete boundary a reader's stale index
-        // may not yet cover.
-        let (overlay_puts, overlay_removes, overlay_deletes) = {
-            let guard = self.refresh_read_journal()?;
-            match guard.as_ref() {
-                Some(journal) => {
-                    let deleted = journal.delete_lsn.contains_key(collection_id);
-                    let puts: HashMap<NodeId, NodeData> = journal
-                        .puts
-                        .get(collection_id)
-                        .map(|committed| {
-                            committed
-                                .iter()
-                                .map(|(id, (payload, _lsn))| (*id, NodeData::new(payload.clone())))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let removes: HashSet<NodeId> = journal
-                        .removes
-                        .get(collection_id)
-                        .map(|entries| entries.keys().copied().collect())
-                        .unwrap_or_default();
-                    (puts, removes, deleted)
-                }
-                None => (HashMap::new(), HashSet::new(), false),
-            }
-        };
+        let (overlay_puts, overlay_removes, overlay_deletes) = self.scan_overlay(collection_id)?;
 
         self.scan_collection_with_overlay(
             collection_id,

@@ -7614,6 +7614,10 @@ impl PackfileStorage {
         if let Some(binding) = self.run_binding(collection_id) {
             // Runs are authoritative for this collection. The store ignores
             // anything at or below its coverage, so a replay is idempotent.
+            // A scan holds the put mutex while it reads the runs and then the
+            // overlay, so a group cannot finish applying between the two.
+            let collection_lock = self.put_mutex(collection_id);
+            let _collection_guard = collection_lock.lock();
             binding.apply(write_lsn, mutation)?;
             return Ok(());
         }

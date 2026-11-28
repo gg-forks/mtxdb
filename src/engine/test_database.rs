@@ -5869,3 +5869,223 @@ fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A scan as an id to value map. Scans promise no order, and no id twice.
+fn scanned(db: &Database, collection: [u8; 16]) -> std::collections::BTreeMap<NodeId, Vec<u8>> {
+    let mut live = std::collections::BTreeMap::new();
+    for item in db
+        .pool(ShardType::State)
+        .scan_collection(&collection)
+        .unwrap()
+    {
+        let (id, value) = item.unwrap();
+        assert!(
+            live.insert(id, value.bytes.to_vec()).is_none(),
+            "a scan yields each id once"
+        );
+    }
+    live
+}
+
+fn commit_run_puts(db: &Database, collection: [u8; 16], puts: &[(u8, &'static [u8])]) {
+    let txn = db.begin_transaction();
+    for &(id, value) in puts {
+        txn.put(ShardType::State, collection, node(id), &data(value))
+            .unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+fn expected_scan(entries: &[(u8, &[u8])]) -> std::collections::BTreeMap<NodeId, Vec<u8>> {
+    entries
+        .iter()
+        .map(|&(id, value)| (node(id), value.to_vec()))
+        .collect()
+}
+
+#[test]
+fn a_run_backed_scan_merges_runs_and_unflushed_writes() {
+    let root = test_root("run_scan_merge");
+    let collection = [0x4d; 16];
+    let db =
+        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap();
+    commit_run_puts(
+        &db,
+        collection,
+        &[(1, b"flushed!"), (2, b"old-two!"), (3, b"removed!")],
+    );
+    db.pool(ShardType::State).sync_all().unwrap();
+
+    commit_run_puts(&db, collection, &[(2, b"new-two!"), (4, b"unflushd")]);
+    let txn = db.begin_transaction();
+    txn.remove(ShardType::State, collection, node(3)).unwrap();
+    txn.commit().unwrap();
+
+    let expected = expected_scan(&[(1, b"flushed!"), (2, b"new-two!"), (4, b"unflushd")]);
+    assert_eq!(scanned(&db, collection), expected);
+    db.pool(ShardType::State).sync_all().unwrap();
+    assert_eq!(scanned(&db, collection), expected, "after the next flush");
+
+    let txn = db.begin_transaction();
+    txn.delete_collection(ShardType::State, collection).unwrap();
+    txn.commit().unwrap();
+    assert!(scanned(&db, collection).is_empty(), "a pending clear");
+    commit_run_puts(&db, collection, &[(5, b"reborn!!")]);
+    assert_eq!(scanned(&db, collection), expected_scan(&[(5, b"reborn!!")]));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Scan while the transaction `stage` builds is published but not yet applied,
+/// then again once it is.
+fn scan_around_a_waiting_commit(
+    db: &Arc<Database>,
+    collection: [u8; 16],
+    stage: fn(&DatabaseTransaction<'_>, [u8; 16]),
+) -> [std::collections::BTreeMap<NodeId, Vec<u8>>; 2] {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    *db.materialize_pause_hook.lock() = Some(Arc::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    }));
+    let writer = Arc::clone(db);
+    let handle = std::thread::spawn(move || {
+        let txn = writer.begin_transaction();
+        stage(&txn, collection);
+        txn.commit().unwrap();
+    });
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("commit must reach the materialization pause");
+    let during = scanned(db, collection);
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    *db.materialize_pause_hook.lock() = None;
+    [during, scanned(db, collection)]
+}
+
+/// A published group that has not reached the runs is visible only through the
+/// transaction overlay, so a scan must merge it with what the runs hold.
+#[test]
+fn a_run_backed_scan_includes_a_published_unapplied_group() {
+    let root = test_root("run_scan_overlay");
+    let collection = [0x4e; 16];
+    let db = Arc::new(
+        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap(),
+    );
+    commit_run_puts(
+        &db,
+        collection,
+        &[(1, b"old-one!"), (2, b"removed!"), (4, b"kept!!!!")],
+    );
+    db.pool(ShardType::State).sync_all().unwrap();
+
+    let [during, after] = scan_around_a_waiting_commit(&db, collection, |txn, collection| {
+        txn.put(ShardType::State, collection, node(1), &data(b"new-one!"))
+            .unwrap();
+        txn.remove(ShardType::State, collection, node(2)).unwrap();
+        txn.put(ShardType::State, collection, node(3), &data(b"three!!!"))
+            .unwrap();
+    });
+    let expected = expected_scan(&[(1, b"new-one!"), (3, b"three!!!"), (4, b"kept!!!!")]);
+    assert_eq!(during, expected, "while the group waits");
+    assert_eq!(after, expected, "once applied");
+
+    // A waiting collection delete hides everything the runs still hold.
+    let [during, after] = scan_around_a_waiting_commit(&db, collection, |txn, collection| {
+        txn.delete_collection(ShardType::State, collection).unwrap();
+        txn.put(ShardType::State, collection, node(5), &data(b"reborn!!"))
+            .unwrap();
+    });
+    let expected = expected_scan(&[(5, b"reborn!!")]);
+    assert_eq!(during, expected, "while the delete waits");
+    assert_eq!(after, expected, "once the delete is applied");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_run_backed_scan_honors_a_published_collection_delete() {
+    let root = test_root("run_scan_overlay_delete");
+    let collection = [0x51; 16];
+    let db = Arc::new(
+        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap(),
+    );
+    commit_run_puts(&db, collection, &[(1, b"old-one!"), (2, b"old-two!")]);
+    db.pool(ShardType::State).sync_all().unwrap();
+
+    let pause_materialization = |db: &Arc<Database>, collection, with_put: bool| {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *db.materialize_pause_hook.lock() = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }));
+
+        let writer = Arc::clone(db);
+        let handle = std::thread::spawn(move || {
+            let txn = writer.begin_transaction();
+            txn.delete_collection(ShardType::State, collection).unwrap();
+            if with_put {
+                txn.put(ShardType::State, collection, node(3), &data(b"newthree"))
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("delete must reach the materialization pause");
+        (release_tx, handle)
+    };
+
+    let (release, handle) = pause_materialization(&db, collection, false);
+    assert!(
+        scanned(&db, collection).is_empty(),
+        "pending delete hides old runs"
+    );
+    release.send(()).unwrap();
+    handle.join().unwrap();
+
+    commit_run_puts(&db, collection, &[(1, b"old-again")]);
+    db.pool(ShardType::State).sync_all().unwrap();
+    let (release, handle) = pause_materialization(&db, collection, true);
+    assert_eq!(
+        scanned(&db, collection),
+        expected_scan(&[(3, b"newthree")]),
+        "pending delete hides old runs but keeps later puts in the same group"
+    );
+    release.send(()).unwrap();
+    handle.join().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A replay cursor sits at pack coverage and the runs hold later writes, so
+/// neither snapshot scan can serve a run-backed collection yet.
+#[test]
+fn snapshot_scans_refuse_a_run_backed_collection() {
+    let root = test_root("run_scan_snapshot");
+    let collection = [0x4f; 16];
+    let packed = [0x50; 16];
+    let db =
+        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap();
+    commit_run_puts(&db, collection, &[(1, b"in-runs!")]);
+    commit_run_puts(&db, packed, &[(1, b"in-packs")]);
+    let pool = db.pool(ShardType::State);
+    assert!(matches!(
+        pool.scan_collection_at_snapshot(&collection),
+        Err(crate::storage::StorageError::Unsupported(_))
+    ));
+    assert!(matches!(
+        pool.scan_collections_at_snapshot(&[packed, collection]),
+        Err(crate::storage::StorageError::Unsupported(_))
+    ));
+    let (scan, _cursor, _lease) = pool.scan_collection_at_snapshot(&packed).unwrap();
+    assert_eq!(scan.count(), 1, "a pack collection still scans");
+    assert_eq!(scanned(&db, packed), expected_scan(&[(1, b"in-packs")]));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}

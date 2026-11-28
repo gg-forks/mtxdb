@@ -23,6 +23,9 @@ use crate::storage::StorageError;
 
 const RUNS_DIR: &str = "runs";
 
+/// A live record's id and value.
+pub(crate) type LiveRecord = ([u8; 16], Vec<u8>);
+
 /// The one collection of a pool whose values live in sorted runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunCollectionConfig {
@@ -177,6 +180,16 @@ impl RunBinding {
         ids: &[[u8; 16]],
     ) -> Result<Vec<Option<RunRecord>>, StorageError> {
         self.store.read().get_many(ids).map_err(store_error)
+    }
+
+    /// Every live record, flushed or not, from one view of the store. They are
+    /// collected here so no scan holds the store lock while it is consumed.
+    pub(crate) fn live_entries(&self) -> Result<Vec<LiveRecord>, StorageError> {
+        self.store
+            .read()
+            .iter_live()
+            .and_then(Iterator::collect)
+            .map_err(store_error)
     }
 
     /// The LSN through which the runs durably hold this collection.
