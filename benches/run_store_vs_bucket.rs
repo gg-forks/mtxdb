@@ -3,30 +3,49 @@
 //! Standalone: no engine plumbing. Run with
 //!
 //! ```text
-//! MTXDB_RUN_BENCH_N=1000000 \
+//! MTXDB_RUN_BENCH_N=10000000 \
 //! MTXDB_RUN_BENCH_DIR=/run/media/shane/shane4tb-ent/.mtxdb-run-bench \
 //! cargo bench --ignore-rust-version --bench run_store_vs_bucket
 //! ```
 //!
 //! Every result line starts with `BENCH ` so it can be grepped from a log.
+//!
+//! The comparison is deliberately fair:
+//!
+//! - A bucket hit is `BucketIndex::lookup` plus the same 29-byte record read a
+//!   packfile-backed hit pays, from a pack file opened `POSIX_FADV_RANDOM`.
+//! - Point samples and batches draw distinct ids, and only whole batches are
+//!   timed, so a warm repeated key cannot dominate a result.
+//! - Store memory comes from a fresh child process that only opens the store,
+//!   and every pass reports `read_bytes` and major faults from `/proc`.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::env;
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::hint::black_box;
+use std::io::{BufWriter, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use mtxdb::index::run_store::RunStore;
 use mtxdb::index::sorted_run::{RunId, RunOp, RunRecord};
-use mtxdb::index::{BucketIndex, InsertError};
+use mtxdb::index::{BucketIndex, IndexConfig, InsertError};
 use rustix::fs::{fadvise, Advice};
 
 const COLLECTION: [u8; 16] = [0x5a; 16];
 const VALUE_LEN: u16 = 8;
+/// One pack record: the value plus the frame overhead the real read pays.
+const RECORD_LEN: usize = 29;
 const POINT_SAMPLES: usize = 10_000;
 const BATCHES: usize = 200;
+const BATCH_SIZES: [usize; 4] = [1, 8, 64, 256];
+/// A denser table than the default two-times allocation, for the memory
+/// comparison at a comparable occupancy.
+const DENSE_LOAD_PERCENT: u8 = 90;
 
 fn key(tag: &str, i: u64) -> RunId {
     let mut hasher = blake3::Hasher::new();
@@ -41,20 +60,53 @@ fn value(i: u64) -> Vec<u8> {
     i.to_be_bytes().to_vec()
 }
 
-fn rss_kb() -> u64 {
+/// One `/proc/self/status` field in KiB.
+fn status_kb(field: &str) -> u64 {
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            return rest
-                .split_whitespace()
-                .next()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0);
-        }
-    }
-    0
+    status
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix(field)?.strip_prefix(':')?;
+            rest.split_whitespace().next()?.parse().ok()
+        })
+        .unwrap_or(0)
 }
 
+/// Physical I/O counters for one pass.
+#[derive(Clone, Copy, Default)]
+struct IoStats {
+    read_bytes: u64,
+    majflt: u64,
+}
+
+impl IoStats {
+    fn now() -> Self {
+        let read_bytes = fs::read_to_string("/proc/self/io")
+            .ok()
+            .and_then(|io| {
+                io.lines()
+                    .find_map(|line| line.strip_prefix("read_bytes:")?.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        let majflt = fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|stat| {
+                let rest = stat.rsplit_once(')')?.1;
+                rest.split_whitespace().nth(9)?.parse().ok()
+            })
+            .unwrap_or(0);
+        Self { read_bytes, majflt }
+    }
+
+    fn delta(self, earlier: Self) -> Self {
+        Self {
+            read_bytes: self.read_bytes.saturating_sub(earlier.read_bytes),
+            majflt: self.majflt.saturating_sub(earlier.majflt),
+        }
+    }
+}
+
+/// Drop the page cache for the store's run files.
 fn evict(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -68,6 +120,10 @@ fn evict(dir: &Path) {
             let _ = fadvise(&file, 0, None, Advice::DontNeed);
         }
     }
+}
+
+fn evict_file(file: &File) {
+    let _ = fadvise(file, 0, None, Advice::DontNeed);
 }
 
 fn percentile(sorted: &[Duration], percent: usize) -> Duration {
@@ -89,24 +145,118 @@ fn metric_f64(value: impl Display) -> f64 {
         .expect("benchmark metric fits f64")
 }
 
-/// A deterministic sample without replacement, using a small `SplitMix64`.
-fn indices(count: usize, len: usize, seed: u64) -> Vec<usize> {
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// `count` distinct indices below `len`, by Floyd's algorithm.
+fn distinct_indices(count: usize, len: usize, seed: u64) -> Vec<usize> {
+    let count = count.min(len);
     let mut state = seed;
+    let mut chosen = HashSet::with_capacity(count);
     let mut out = Vec::with_capacity(count);
-    let len = len.max(1);
-    let len_u64 = u64::try_from(len).expect("benchmark length fits u64");
-    for _ in 0..count {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        out.push(
-            usize::try_from(z.checked_rem(len_u64).expect("nonzero sample length"))
-                .expect("sample index fits usize"),
-        );
+    for j in len.saturating_sub(count)..len {
+        let bound = u64::try_from(j).expect("index fits u64").saturating_add(1);
+        let picked = splitmix(&mut state)
+            .checked_rem(bound)
+            .expect("nonzero bound");
+        let t = usize::try_from(picked).expect("index fits usize");
+        let pick = if chosen.insert(t) {
+            t
+        } else {
+            let fresh = chosen.insert(j);
+            debug_assert!(fresh, "Floyd's algorithm revisits the cursor");
+            j
+        };
+        out.push(pick);
     }
     out
+}
+
+/// Write `n` fixed-width records, then reopen the file `POSIX_FADV_RANDOM`.
+fn build_pack(path: &Path, n: usize) -> File {
+    let total = n.saturating_mul(RECORD_LEN);
+    let file = File::create(path).expect("pack file");
+    let mut writer = BufWriter::new(file);
+    let chunk = [0x5a_u8; 4096];
+    let mut left = total;
+    while left > 0 {
+        let take = left.min(chunk.len());
+        writer.write_all(&chunk[..take]).expect("pack write");
+        left = left.saturating_sub(take);
+    }
+    writer.flush().expect("pack flush");
+    let file = File::open(path).expect("pack open");
+    let _ = fadvise(&file, 0, None, Advice::Random);
+    file
+}
+
+fn build_bucket(keys: &[RunId], capacity: usize, config: IndexConfig) -> BucketIndex {
+    let bucket = BucketIndex::with_config(capacity, config);
+    for (i, id) in keys.iter().enumerate() {
+        let inserted = bucket.insert_with_identity(
+            id,
+            0,
+            u64::try_from(i).expect("bucket offset fits u64"),
+            false,
+            |candidate| {
+                Ok::<RunId, Infallible>(
+                    keys[usize::try_from(candidate.offset).expect("candidate offset fits usize")],
+                )
+            },
+        );
+        match inserted {
+            Ok(Ok(_)) => {}
+            Ok(Err(InsertError::TableFull)) => panic!("bucket index filled at {i}"),
+            Err(error) => match error {},
+        }
+    }
+    bucket
+}
+
+fn measure_bucket(bucket: &BucketIndex, ids: &[RunId]) -> Vec<Duration> {
+    let mut latencies = Vec::with_capacity(ids.len());
+    for id in ids {
+        let started = Instant::now();
+        black_box(bucket.lookup(id));
+        latencies.push(started.elapsed());
+    }
+    latencies
+}
+
+/// A bucket hit including the record read the run-backed path also pays.
+fn measure_bucket_read(
+    bucket: &BucketIndex,
+    pack: &File,
+    ids: &[RunId],
+) -> (Vec<Duration>, IoStats) {
+    let before = IoStats::now();
+    let mut buffer = [0_u8; RECORD_LEN];
+    let mut latencies = Vec::with_capacity(ids.len());
+    for id in ids {
+        let started = Instant::now();
+        if let Some((_, offset)) = bucket.lookup(id) {
+            pack.read_exact_at(&mut buffer, offset.saturating_mul(RECORD_LEN as u64))
+                .expect("pack record read");
+        }
+        black_box(&buffer);
+        latencies.push(started.elapsed());
+    }
+    (latencies, IoStats::now().delta(before))
+}
+
+fn report_latencies(label: &str, latencies: &mut [Duration]) {
+    latencies.sort();
+    println!(
+        "{label} p50_us={:.3} p95_us={:.3} p99_us={:.3}",
+        micros(percentile(latencies, 50)),
+        micros(percentile(latencies, 95)),
+        micros(percentile(latencies, 99)),
+    );
 }
 
 fn build_store(dir: &Path, keys: &[RunId], runs: usize) -> (Duration, Vec<Duration>) {
@@ -145,43 +295,90 @@ fn build_store(dir: &Path, keys: &[RunId], runs: usize) -> (Duration, Vec<Durati
     (started.elapsed(), flush_times)
 }
 
-fn measure_point(store: &RunStore, ids: &[RunId]) -> (Vec<Duration>, u64) {
+fn measure_point(store: &RunStore, ids: &[RunId]) -> (Vec<Duration>, u64, IoStats) {
     let reads_before = store.reads();
+    let before = IoStats::now();
     let mut latencies = Vec::with_capacity(ids.len());
     for id in ids {
         let started = Instant::now();
         black_box(store.get(id).expect("get"));
         latencies.push(started.elapsed());
     }
-    (latencies, store.reads().saturating_sub(reads_before))
+    (
+        latencies,
+        store.reads().saturating_sub(reads_before),
+        IoStats::now().delta(before),
+    )
 }
 
-fn measure_batch(store: &RunStore, ids: &[RunId], batch: usize) -> (f64, f64) {
-    let reads_before = store.reads();
-    let mut batch = batch.max(1);
-    if batch > ids.len() {
-        batch = ids.len();
+/// Only whole batches, over distinct ids caller-provided in distinct order.
+fn measure_batch(store: &RunStore, ids: &[RunId], batch: usize) -> (f64, f64, IoStats) {
+    let batch = batch.max(1).min(ids.len());
+    let whole = ids.len().checked_div(batch).unwrap_or(0);
+    if whole == 0 {
+        return (0.0, 0.0, IoStats::default());
     }
-    let batches = BATCHES.max(1);
+    let reads_before = store.reads();
+    let before = IoStats::now();
     let started = Instant::now();
-    for b in 0..batches {
-        let start = b
-            .saturating_mul(batch)
-            .checked_rem(ids.len().max(1))
-            .expect("nonzero id count");
+    for b in 0..whole {
+        let start = b.saturating_mul(batch);
         let end = start.saturating_add(batch).min(ids.len());
         black_box(store.get_many(&ids[start..end]).expect("get_many"));
     }
     let elapsed = started.elapsed();
-    let ops = batches.saturating_mul(batch).max(1);
+    let ops = whole.saturating_mul(batch).max(1);
     (
-        micros(elapsed) / metric_f64(batches),
+        micros(elapsed) / metric_f64(whole),
         metric_f64(store.reads().saturating_sub(reads_before)) / metric_f64(ops),
+        IoStats::now().delta(before),
     )
+}
+
+/// Child mode: open the store in a fresh process and report its memory.
+fn open_only(dir: &Path) {
+    let runs = env::var("MTXDB_RUN_BENCH_RUNS").unwrap_or_else(|_| "?".to_owned());
+    let store = RunStore::open(dir, COLLECTION, VALUE_LEN).expect("open run store");
+    let io = IoStats::now();
+    println!(
+        "BENCH run_mem runs={runs} rss_kb={} rss_anon_kb={} rss_file_kb={} rss_shmem_kb={} \
+         private_bytes={} mapped_bytes={} majflt={} read_bytes={}",
+        status_kb("VmRSS"),
+        status_kb("RssAnon"),
+        status_kb("RssFile"),
+        status_kb("RssShmem"),
+        store.index_bytes(),
+        store.mapped_bytes(),
+        io.majflt,
+        io.read_bytes,
+    );
+}
+
+/// Re-exec this binary to open `dir` with no allocator history from the build.
+fn memory_probe(dir: &Path, runs: usize) {
+    let exe = env::current_exe().expect("current benchmark exe");
+    let output = Command::new(exe)
+        .env("MTXDB_RUN_BENCH_OPEN", dir)
+        .env("MTXDB_RUN_BENCH_RUNS", runs.to_string())
+        .output()
+        .expect("memory probe child");
+    if !output.status.success() {
+        println!(
+            "BENCH run_mem runs={runs} status={:?} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return;
+    }
+    print!("{}", String::from_utf8_lossy(&output.stdout));
 }
 
 #[allow(clippy::too_many_lines)]
 fn main() {
+    if let Ok(dir) = env::var("MTXDB_RUN_BENCH_OPEN") {
+        open_only(Path::new(&dir));
+        return;
+    }
     let n: usize = env::var("MTXDB_RUN_BENCH_N")
         .ok()
         .and_then(|raw| raw.parse().ok())
@@ -198,6 +395,7 @@ fn main() {
                 .collect()
         },
     );
+    fs::create_dir_all(&dir).expect("bench directory");
 
     eprintln!("BENCH start n={n} dir={}", dir.display());
     let generate_started = Instant::now();
@@ -208,134 +406,169 @@ fn main() {
         micros(generate_started.elapsed()) / 1000.0
     );
 
-    // 1. Resident BucketIndex baseline.
-    let rss_before = rss_kb();
+    let hit_indices = distinct_indices(POINT_SAMPLES, n, 0x1234_5678);
+    let hit_ids: Vec<RunId> = hit_indices.iter().map(|index| keys[*index]).collect();
+    let miss_ids: Vec<RunId> = (0..POINT_SAMPLES as u64).map(|i| key("miss", i)).collect();
+
+    let pack = build_pack(&dir.join("pack.bin"), n);
+    let batch_total: usize = BATCHES.saturating_mul(BATCH_SIZES.iter().copied().sum());
+    let batch_hit_indices = distinct_indices(batch_total, n, 0x0bad_cafe);
+    let batch_miss_ids: Vec<RunId> = (0..u64::try_from(batch_total).expect("fits u64"))
+        .map(|i| key("bm", i))
+        .collect();
+
+    // 1. Resident BucketIndex at the default two-times allocation.
     let capacity = BucketIndex::capacity_for_entries(n, 64).expect("bucket capacity");
     let build_started = Instant::now();
-    let bucket = BucketIndex::new(capacity);
-    for (i, id) in keys.iter().enumerate() {
-        let inserted = bucket.insert_with_identity(
-            id,
-            0,
-            u64::try_from(i).expect("bucket offset fits u64"),
-            false,
-            |candidate| {
-                Ok::<RunId, Infallible>(
-                    keys[usize::try_from(candidate.offset).expect("candidate offset fits usize")],
-                )
-            },
-        );
-        match inserted {
-            Ok(Ok(_)) => {}
-            Ok(Err(InsertError::TableFull)) => panic!("bucket index filled at {i}"),
-            Err(error) => match error {},
-        }
-    }
+    let bucket = build_bucket(&keys, capacity, IndexConfig::default());
     let bucket_build = build_started.elapsed();
     let bucket_bytes = bucket.resident_bytes();
     println!(
-        "BENCH bucket n={n} build_ms={:.1} resident_bytes={bucket_bytes} resident_mib={:.1} rss_mib={:.1}",
+        "BENCH bucket n={n} capacity={} len={} load_pct={:.1} build_ms={:.1} \
+         resident_bytes={bucket_bytes} resident_mib={:.1}",
+        bucket.capacity(),
+        bucket.len(),
+        metric_f64(bucket.len()) * 100.0 / metric_f64(bucket.capacity()),
         micros(bucket_build) / 1000.0,
         metric_f64(bucket_bytes) / (1024.0 * 1024.0),
-        metric_f64(rss_kb().saturating_sub(rss_before)) / 1024.0,
     );
-    let hit_indices = indices(POINT_SAMPLES, n, 0x1234_5678);
-    let bucket_hit_ids: Vec<RunId> = hit_indices.iter().map(|index| keys[*index]).collect();
-    let bucket_miss_ids: Vec<RunId> = (0..POINT_SAMPLES as u64).map(|i| key("miss", i)).collect();
-    let mut latencies = Vec::with_capacity(bucket_hit_ids.len());
-    for id in &bucket_hit_ids {
-        let started = Instant::now();
-        black_box(bucket.lookup(id));
-        latencies.push(started.elapsed());
-    }
-    latencies.sort();
+    let mut latencies = measure_bucket(&bucket, &hit_ids);
+    report_latencies("BENCH bucket_hits", &mut latencies);
+    let mut latencies = measure_bucket(&bucket, &miss_ids);
+    report_latencies("BENCH bucket_misses", &mut latencies);
+    evict_file(&pack);
+    let (mut latencies, io) = measure_bucket_read(&bucket, &pack, &hit_ids);
+    report_latencies("BENCH bucket_read_hits", &mut latencies);
     println!(
-        "BENCH bucket_hits n={POINT_SAMPLES} p50_us={:.3} p95_us={:.3} p99_us={:.3}",
-        micros(percentile(&latencies, 50)),
-        micros(percentile(&latencies, 95)),
-        micros(percentile(&latencies, 99)),
-    );
-    latencies.clear();
-    for id in &bucket_miss_ids {
-        let started = Instant::now();
-        black_box(bucket.lookup(id));
-        latencies.push(started.elapsed());
-    }
-    latencies.sort();
-    println!(
-        "BENCH bucket_misses n={POINT_SAMPLES} p50_us={:.3} p95_us={:.3} p99_us={:.3}",
-        micros(percentile(&latencies, 50)),
-        micros(percentile(&latencies, 95)),
-        micros(percentile(&latencies, 99)),
+        "BENCH bucket_read_io read_bytes_per_op={:.1} majflt_per_op={:.4}",
+        metric_f64(io.read_bytes) / metric_f64(hit_ids.len()),
+        metric_f64(io.majflt) / metric_f64(hit_ids.len()),
     );
     drop(bucket);
 
-    // 2. RunStore at the requested run counts.
+    // 2. Resident BucketIndex at a denser configured load factor.
+    let dense_config = IndexConfig {
+        seed: 1,
+        floor: 64,
+        load_factor_percent: DENSE_LOAD_PERCENT,
+    };
+    let dense_capacity =
+        BucketIndex::capacity_for_entries_with_config(n, 64, dense_config).expect("dense capacity");
+    let build_started = Instant::now();
+    let dense = build_bucket(&keys, dense_capacity, dense_config);
+    let dense_build = build_started.elapsed();
+    let dense_bytes = dense.resident_bytes();
+    println!(
+        "BENCH bucket_dense n={n} capacity={} len={} load_pct={:.1} build_ms={:.1} \
+         resident_bytes={dense_bytes} resident_mib={:.1}",
+        dense.capacity(),
+        dense.len(),
+        metric_f64(dense.len()) * 100.0 / metric_f64(dense.capacity()),
+        micros(dense_build) / 1000.0,
+        metric_f64(dense_bytes) / (1024.0 * 1024.0),
+    );
+    let mut latencies = measure_bucket(&dense, &hit_ids);
+    report_latencies("BENCH bucket_dense_hits", &mut latencies);
+    evict_file(&pack);
+    let (mut latencies, io) = measure_bucket_read(&dense, &pack, &hit_ids);
+    report_latencies("BENCH bucket_dense_read_hits", &mut latencies);
+    println!(
+        "BENCH bucket_dense_read_io read_bytes_per_op={:.1} majflt_per_op={:.4}",
+        metric_f64(io.read_bytes) / metric_f64(hit_ids.len()),
+        metric_f64(io.majflt) / metric_f64(hit_ids.len()),
+    );
+    drop(dense);
+
+    // 3. RunStore at the requested run counts.
     for runs in run_shapes {
         let store_dir = dir.join(format!("runs-{runs}"));
         let (build_elapsed, flush_times) = build_store(&store_dir, &keys, runs);
         let flush_total: Duration = flush_times.iter().copied().sum();
         drop(flush_times);
+
         evict(&store_dir);
-        let rss_before = rss_kb();
+        memory_probe(&store_dir, runs);
+
+        evict(&store_dir);
+        let open_io_before = IoStats::now();
         let open_started = Instant::now();
         let store = RunStore::open(&store_dir, COLLECTION, VALUE_LEN).expect("open run store");
         let open_elapsed = open_started.elapsed();
-        let index_bytes = store.index_bytes();
-        let mapped_bytes = store.mapped_bytes();
+        let open_io = IoStats::now().delta(open_io_before);
         println!(
             "BENCH run n={n} runs={runs} build_ms={:.1} flush_ms={:.1} open_ms={:.2} \
-             index_bytes={index_bytes} index_mib={:.2} mapped_bytes={mapped_bytes} \
-             mapped_mib={:.2} rss_mib={:.1}",
+             open_read_bytes={} private_bytes={} private_mib={:.2} mapped_bytes={} mapped_mib={:.2}",
             micros(build_elapsed) / 1000.0,
             micros(flush_total) / 1000.0,
             micros(open_elapsed) / 1000.0,
-            metric_f64(index_bytes) / (1024.0 * 1024.0),
-            metric_f64(mapped_bytes) / (1024.0 * 1024.0),
-            metric_f64(rss_kb().saturating_sub(rss_before)) / 1024.0,
+            open_io.read_bytes,
+            store.index_bytes(),
+            metric_f64(store.index_bytes()) / (1024.0 * 1024.0),
+            store.mapped_bytes(),
+            metric_f64(store.mapped_bytes()) / (1024.0 * 1024.0),
         );
 
         evict(&store_dir);
-        let hit_ids: Vec<RunId> = hit_indices.iter().map(|index| keys[*index]).collect();
-        let (mut latencies, reads) = measure_point(&store, &hit_ids);
-        latencies.sort();
+        let (mut latencies, reads, io) = measure_point(&store, &hit_ids);
+        report_latencies("BENCH run_hits", &mut latencies);
         println!(
-            "BENCH run_hits n={POINT_SAMPLES} runs={runs} p50_us={:.1} p95_us={:.1} p99_us={:.1} \
-             reads_per_op={:.4}",
-            micros(percentile(&latencies, 50)),
-            micros(percentile(&latencies, 95)),
-            micros(percentile(&latencies, 99)),
-            metric_f64(reads) / metric_f64(POINT_SAMPLES),
+            "BENCH run_hit_io runs={runs} reads_per_op={:.4} read_bytes_per_op={:.1} \
+             majflt_per_op={:.4}",
+            metric_f64(reads) / metric_f64(hit_ids.len()),
+            metric_f64(io.read_bytes) / metric_f64(hit_ids.len()),
+            metric_f64(io.majflt) / metric_f64(hit_ids.len()),
         );
 
         evict(&store_dir);
-        let (mut latencies, reads) = measure_point(&store, &bucket_miss_ids);
-        latencies.sort();
+        let (mut latencies, reads, io) = measure_point(&store, &miss_ids);
+        report_latencies("BENCH run_misses", &mut latencies);
         println!(
-            "BENCH run_misses n={POINT_SAMPLES} runs={runs} p50_us={:.1} p95_us={:.1} p99_us={:.1} \
-             reads_per_op={:.4}",
-            micros(percentile(&latencies, 50)),
-            micros(percentile(&latencies, 95)),
-            micros(percentile(&latencies, 99)),
-            metric_f64(reads) / metric_f64(POINT_SAMPLES),
+            "BENCH run_miss_io runs={runs} reads_per_op={:.4} read_bytes_per_op={:.1} \
+             majflt_per_op={:.4}",
+            metric_f64(reads) / metric_f64(miss_ids.len()),
+            metric_f64(io.read_bytes) / metric_f64(miss_ids.len()),
+            metric_f64(io.majflt) / metric_f64(miss_ids.len()),
         );
 
-        for batch in [1_usize, 8, 64, 256] {
+        // Each batch size gets a disjoint slice of distinct ids.
+        let mut cursor = 0_usize;
+        for batch in BATCH_SIZES {
+            let take = BATCHES.saturating_mul(batch);
+            let end = cursor.saturating_add(take).min(batch_hit_indices.len());
+            let hit_batch: Vec<RunId> = batch_hit_indices[cursor..end]
+                .iter()
+                .map(|index| keys[*index])
+                .collect();
+            let miss_batch: Vec<RunId> = batch_miss_ids[cursor..end].to_vec();
+            cursor = end;
+
             evict(&store_dir);
-            let (per_batch_us, reads_per_op) = measure_batch(&store, &hit_ids, batch);
+            let (per_batch_us, reads_per_op, io) = measure_batch(&store, &hit_batch, batch);
             println!(
-                "BENCH run_batch_hits runs={runs} batch={batch} per_batch_us={per_batch_us:.1} \
-                 reads_per_op={reads_per_op:.4}"
+                "BENCH run_batch_hits runs={runs} batch={batch} batches={} per_batch_us={per_batch_us:.1} \
+                 per_op_us={:.1} reads_per_op={reads_per_op:.4} read_bytes_per_op={:.1} \
+                 majflt_per_op={:.4}",
+                hit_batch.len().checked_div(batch).unwrap_or(0),
+                per_batch_us / metric_f64(batch),
+                metric_f64(io.read_bytes) / metric_f64(hit_batch.len()),
+                metric_f64(io.majflt) / metric_f64(hit_batch.len()),
             );
+
             evict(&store_dir);
-            let (per_batch_us, reads_per_op) = measure_batch(&store, &bucket_miss_ids, batch);
+            let (per_batch_us, reads_per_op, io) = measure_batch(&store, &miss_batch, batch);
             println!(
-                "BENCH run_batch_misses runs={runs} batch={batch} per_batch_us={per_batch_us:.1} \
-                 reads_per_op={reads_per_op:.4}"
+                "BENCH run_batch_misses runs={runs} batch={batch} batches={} per_batch_us={per_batch_us:.1} \
+                 per_op_us={:.1} reads_per_op={reads_per_op:.4} read_bytes_per_op={:.1} \
+                 majflt_per_op={:.4}",
+                miss_batch.len().checked_div(batch).unwrap_or(0),
+                per_batch_us / metric_f64(batch),
+                metric_f64(io.read_bytes) / metric_f64(miss_batch.len()),
+                metric_f64(io.majflt) / metric_f64(miss_batch.len()),
             );
         }
         drop(store);
         let _ = fs::remove_dir_all(&store_dir);
     }
+    let _ = fs::remove_file(dir.join("pack.bin"));
     eprintln!("BENCH done");
 }
