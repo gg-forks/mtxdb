@@ -1419,3 +1419,26 @@ fn reload_adopts_a_new_manifest_and_reuses_unchanged_runs() {
     );
     drop(writer);
 }
+
+/// A view opened without writing must refuse every mutating call, and a writer
+/// must refuse a reload that would drop its memtable.
+#[test]
+fn only_a_read_only_view_may_reload_and_only_a_writer_may_write() {
+    let dir = TempDir::new();
+    let mut writer = create(&dir);
+    put(&mut writer, 1, 1, 10);
+    writer.flush(1).expect("flush");
+    assert!(matches!(writer.reload(), Err(RunStoreError::NotReadOnly)));
+    drop(writer);
+
+    let mut view = RunStore::open_read_only(&dir.store(), COLLECTION, 8).expect("read-only open");
+    assert!(matches!(
+        view.apply(id(2), put_record(2, 20)),
+        Err(RunStoreError::ReadOnly)
+    ));
+    assert!(matches!(view.apply_clear(2), Err(RunStoreError::ReadOnly)));
+    assert!(matches!(view.flush(2), Err(RunStoreError::ReadOnly)));
+    assert!(matches!(view.compact(), Err(RunStoreError::ReadOnly)));
+    assert!(matches!(view.clear(2), Err(RunStoreError::ReadOnly)));
+    assert_eq!(read(&view, 1), Some(10), "the view still reads");
+}

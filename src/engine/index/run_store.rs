@@ -78,6 +78,10 @@ pub enum RunStoreError {
     },
     /// A publication failed part-way. Reopen the store to learn its state.
     Poisoned,
+    /// The operation needs a writable store, but this view is read-only.
+    ReadOnly,
+    /// The operation needs a read-only view, but this store is writable.
+    NotReadOnly,
 }
 
 impl fmt::Display for RunStoreError {
@@ -94,6 +98,8 @@ impl fmt::Display for RunStoreError {
                 "flush through LSN {through} is below the covered LSN {covered}"
             ),
             Self::Poisoned => f.write_str("run store must be reopened after a failed publication"),
+            Self::ReadOnly => f.write_str("run store is read-only"),
+            Self::NotReadOnly => f.write_str("run store reload needs a read-only view"),
         }
     }
 }
@@ -516,6 +522,10 @@ pub struct RunStore {
     /// delete's manifest is published.
     pending_clears: BTreeSet<u64>,
     poisoned: bool,
+    /// Opened by [`RunStore::open_read_only`]. Its directory may be shared
+    /// with a writer, so no mutating method may touch it, and only a view like
+    /// this may [`RunStore::reload`].
+    read_only: bool,
     #[cfg(test)]
     crash_at: Option<CrashAt>,
     #[cfg(test)]
@@ -556,10 +566,15 @@ impl RunStore {
         if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             sync_dir(parent)?;
         }
-        Ok(Self::assemble(dir, manifest, Vec::new()))
+        Ok(Self::assemble(dir, manifest, Vec::new(), false))
     }
 
-    fn assemble(dir: &Path, manifest: Manifest, runs: Vec<Arc<SortedRun>>) -> Self {
+    fn assemble(
+        dir: &Path,
+        manifest: Manifest,
+        runs: Vec<Arc<SortedRun>>,
+        read_only: bool,
+    ) -> Self {
         Self {
             dir: dir.to_path_buf(),
             manifest,
@@ -568,6 +583,7 @@ impl RunStore {
             older: HashMap::new(),
             pending_clears: BTreeSet::new(),
             poisoned: false,
+            read_only,
             #[cfg(test)]
             crash_at: None,
             #[cfg(test)]
@@ -626,7 +642,7 @@ impl RunStore {
         for name in stale {
             fs::remove_file(dir.join(name))?;
         }
-        Ok(Self::assemble(dir, manifest, runs))
+        Ok(Self::assemble(dir, manifest, runs, false))
     }
 
     /// Open a non-mutating view of the newest manifest.
@@ -650,7 +666,7 @@ impl RunStore {
         value_len: u16,
     ) -> Result<Self, RunStoreError> {
         let (manifest, runs) = read_view_with_retry(dir, collection_id, value_len, &[])?;
-        Ok(Self::assemble(dir, manifest, runs))
+        Ok(Self::assemble(dir, manifest, runs, true))
     }
 
     /// Adopt a newer manifest, reusing every run whose file is unchanged.
@@ -664,6 +680,9 @@ impl RunStore {
     /// # Errors
     /// Same as [`Self::open_read_only`].
     pub fn reload(&mut self) -> Result<bool, RunStoreError> {
+        if !self.read_only {
+            return Err(RunStoreError::NotReadOnly);
+        }
         let names = file_names(&self.dir)?;
         let Some(generation) = newest_manifest(&names) else {
             return Err(RunStoreError::NoManifest);
@@ -751,6 +770,14 @@ impl RunStore {
         Ok(())
     }
 
+    fn ensure_writable(&self) -> Result<(), RunStoreError> {
+        self.ensure_usable()?;
+        if self.read_only {
+            return Err(RunStoreError::ReadOnly);
+        }
+        Ok(())
+    }
+
     /// Apply a committed write, live or replayed, to the memtable. Writes need
     /// not arrive in commit order: a newer version is retained so a flush below
     /// it can still publish the older durable version.
@@ -758,7 +785,7 @@ impl RunStore {
     /// # Errors
     /// Returns a value-length error, or [`RunStoreError::Poisoned`].
     pub fn apply(&mut self, id: RunId, record: RunRecord) -> Result<Applied, RunStoreError> {
-        self.ensure_usable()?;
+        self.ensure_writable()?;
         if let RunOp::Put(value) = &record.op {
             let expected = usize::from(self.manifest.value_len);
             if value.len() != expected {
@@ -819,7 +846,7 @@ impl RunStore {
     /// # Errors
     /// Returns [`RunStoreError::Poisoned`].
     pub fn apply_clear(&mut self, lsn: u64) -> Result<Applied, RunStoreError> {
-        self.ensure_usable()?;
+        self.ensure_writable()?;
         // Includes the covered LSN itself: replaying that delete would hide
         // the writes that followed it in its group and are already in a run.
         if lsn <= self.manifest.covered_lsn {
@@ -953,7 +980,7 @@ impl RunStore {
     /// Returns [`RunStoreError::CoverageBackwards`] without changing anything.
     /// Any failure while publishing poisons the store.
     pub fn flush(&mut self, through: u64) -> Result<(), RunStoreError> {
-        self.ensure_usable()?;
+        self.ensure_writable()?;
         let covered = self.manifest.covered_lsn;
         if through < covered {
             return Err(RunStoreError::CoverageBackwards { through, covered });
@@ -1136,7 +1163,7 @@ impl RunStore {
     /// published leaves the store usable; a failure after it poisons the
     /// store.
     pub fn compact(&mut self) -> Result<(), RunStoreError> {
-        self.ensure_usable()?;
+        self.ensure_writable()?;
         // A pending delete makes the runs dead; the flush that publishes it
         // drops them.
         if self.runs.len() < 2 || !self.pending_clears.is_empty() {
@@ -1182,7 +1209,7 @@ impl RunStore {
     {
         let (dir, collection_id, value_len, range, numbers, inputs, retention, pause, fail_stage) = {
             let locked = store.read();
-            locked.ensure_usable()?;
+            locked.ensure_writable()?;
             if !locked.pending_clears.is_empty() {
                 return Ok(None);
             }
