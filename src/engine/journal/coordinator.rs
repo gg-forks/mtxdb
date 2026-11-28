@@ -338,6 +338,62 @@ impl JournalCoordinator {
         *entry = (*entry).max(floor);
     }
 
+    /// Number of live per-record entries tracked for one collection.
+    #[must_use]
+    pub(crate) fn record_version_count(&self, pool: ShardType, collection_id: [u8; 16]) -> usize {
+        self.record_versions
+            .lock()
+            .get(&(pool, collection_id))
+            .map_or(0, |entry| entry.nodes.len())
+    }
+
+    /// Forget every record version at or below `prune_through` and raise the
+    /// collection's absent-record floor to it.
+    ///
+    /// The floor rise and the eviction happen under the publication lock, so a
+    /// concurrent conditional commit validates against one side or the other.
+    /// The caller must not pass a position above durable coverage: a live read
+    /// must still see a boundary at or above the floor, or it retries forever.
+    ///
+    /// Returns the number of evicted record entries.
+    pub(crate) fn prune_record_versions(
+        &self,
+        pool: ShardType,
+        collection_id: [u8; 16],
+        prune_through: u64,
+    ) -> usize {
+        if prune_through == 0 {
+            return 0;
+        }
+        let _publication = self.publication.lock();
+        let new_floor = {
+            let mut floors = self.version_floor.lock();
+            let floor = floors.entry((pool, collection_id)).or_insert(0);
+            *floor = (*floor).max(prune_through);
+            *floor
+        };
+        let mut map = self.record_versions.lock();
+        let (evicted, empty) = {
+            let Some(entry) = map.get_mut(&(pool, collection_id)) else {
+                return 0;
+            };
+            let before = entry.nodes.len();
+            entry.nodes.retain(|_, version| *version > new_floor);
+            let evicted = before.saturating_sub(entry.nodes.len());
+            if entry.deleted_at.is_some_and(|deleted| deleted <= new_floor) {
+                entry.deleted_at = None;
+            }
+            (
+                evicted,
+                entry.nodes.is_empty() && entry.deleted_at.is_none(),
+            )
+        };
+        if empty {
+            map.remove(&(pool, collection_id));
+        }
+        evicted
+    }
+
     /// The version of a node this process actually has an entry for, ignoring
     /// the collection delete LSN. Used by the read path so an old delete does
     /// not hide a newer floor.

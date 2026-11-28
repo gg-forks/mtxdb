@@ -155,6 +155,11 @@ impl RunBinding {
         })
     }
 
+    /// The collection this binding stores.
+    pub(crate) fn collection_id(&self) -> [u8; 16] {
+        self.collection_id
+    }
+
     /// The store, for reads.
     pub(crate) fn store(&self) -> &RwLock<RunStore> {
         &self.store

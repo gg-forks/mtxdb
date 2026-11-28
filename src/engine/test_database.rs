@@ -5183,6 +5183,167 @@ fn a_run_only_collection_reclaims_its_log_history_after_sync() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Pruning covered run versions must leave cold keys readable at the floor,
+/// keep the map from being reseeded, and accept a token from that same read.
+#[test]
+fn pruned_run_versions_keep_cold_reads_small_and_updates_writable() {
+    let root = test_root("run_prune_versions");
+    let collection = [0x46; 16];
+    let key_a = node(1);
+    let key_b = node(2);
+    let policies = run_collection_policies(collection);
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    for key in [key_a, key_b] {
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, key, &data(b"value!!!"))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let (_, before) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key_a, key_b])
+        .unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+    let evicted = db
+        .coordinator()
+        .prune_record_versions(ShardType::State, collection, before[1]);
+    assert!(evicted >= 1);
+    assert_eq!(
+        db.coordinator()
+            .record_version_count(ShardType::State, collection),
+        0
+    );
+
+    let (records, versions) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key_a])
+        .unwrap();
+    assert!(records[0].is_some());
+    assert_eq!(
+        db.coordinator()
+            .record_version_count(ShardType::State, collection),
+        0,
+        "a cold read must not seed the version map"
+    );
+    let update = db.begin_transaction();
+    update
+        .expect_record_version(ShardType::State, collection, key_a, versions[0])
+        .unwrap();
+    update
+        .put(ShardType::State, collection, key_a, &data(b"updated!"))
+        .unwrap();
+    update.commit().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A delete and an older put must both stay rejectable after pruning clears
+/// the delete metadata and raises the collection floor.
+#[test]
+fn pruned_run_versions_reject_stale_and_absent_tokens() {
+    let root = test_root("run_prune_delete");
+    let collection = [0x47; 16];
+    let key = node(1);
+    let policies = run_collection_policies(collection);
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let put = db.begin_transaction();
+    put.put(ShardType::State, collection, key, &data(b"present!"))
+        .unwrap();
+    put.commit().unwrap();
+    let (_, put_versions) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    let delete = db.begin_transaction();
+    delete
+        .delete_collection(ShardType::State, collection)
+        .unwrap();
+    delete.commit().unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+    let floor = db.coordinator().committed_lsn();
+    db.coordinator()
+        .prune_record_versions(ShardType::State, collection, floor);
+
+    let (records, versions) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    assert!(records[0].is_none());
+    assert_eq!(versions[0], floor);
+    for stale in [put_versions[0], 0] {
+        let txn = db.begin_transaction();
+        txn.expect_record_version(ShardType::State, collection, key, stale)
+            .unwrap();
+        txn.put(ShardType::State, collection, key, &data(b"stale!!!"))
+            .unwrap();
+        assert!(matches!(
+            txn.commit(),
+            Err(crate::storage::StorageError::StaleRead { .. })
+        ));
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A reader holding the old floor must fail after a prune raises it, then
+/// succeed after rereading the new token.
+#[test]
+fn pruned_run_versions_recover_on_reread() {
+    let root = test_root("run_prune_reread");
+    let collection = [0x48; 16];
+    let key_a = node(1);
+    let key_b = node(2);
+    let policies = run_collection_policies(collection);
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let first = db.begin_transaction();
+    first
+        .put(ShardType::State, collection, key_a, &data(b"first!!!"))
+        .unwrap();
+    first.commit().unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+    let (_, old) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key_a])
+        .unwrap();
+
+    let later = db.begin_transaction();
+    later
+        .put(ShardType::State, collection, key_b, &data(b"later!!!"))
+        .unwrap();
+    later.commit().unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+    let floor = db.pool(ShardType::State).durable_coverage();
+    db.coordinator()
+        .prune_record_versions(ShardType::State, collection, floor);
+
+    let stale = db.begin_transaction();
+    stale
+        .expect_record_version(ShardType::State, collection, key_a, old[0])
+        .unwrap();
+    stale
+        .put(ShardType::State, collection, key_a, &data(b"retry!!!"))
+        .unwrap();
+    assert!(matches!(
+        stale.commit(),
+        Err(crate::storage::StorageError::StaleRead { .. })
+    ));
+
+    let (_, fresh) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key_a])
+        .unwrap();
+    let retry = db.begin_transaction();
+    retry
+        .expect_record_version(ShardType::State, collection, key_a, fresh[0])
+        .unwrap();
+    retry
+        .put(ShardType::State, collection, key_a, &data(b"retry!!!"))
+        .unwrap();
+    retry.commit().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A sync that runs while a group is published but not yet applied must not
 /// publish that group's LSN as run coverage: the run store does not hold it.
 #[test]

@@ -6400,7 +6400,9 @@ impl StorageEngine for PackfileStorage {
             // checkpoint tail sampled its run limit. Pack-only pools already
             // reported through the tail, so leave them untouched.
             if !self.run_bindings.read().is_empty() {
-                let _ = self.publish_effective_coverage();
+                if let Ok(effective) = self.publish_effective_coverage() {
+                    self.prune_run_versions(effective);
+                }
             }
         }
         timings.failed = result.is_err();
@@ -6461,6 +6463,28 @@ impl PackfileStorage {
             binding.flush(through)?;
         }
         Ok(())
+    }
+
+    /// Forget run-backed record versions covered by `through`.
+    ///
+    /// Pruning bumps the collection's absent-record floor, so it is gated on a
+    /// population threshold: tiny flushes must not force unrelated conditional
+    /// writers to reread and retry. `through` must not exceed durable coverage.
+    fn prune_run_versions(&self, through: u64) {
+        const PRUNE_THRESHOLD: usize = 1024;
+        let Some(pool) = pool_from_tag(self.journal_pool.load(Ordering::Acquire)) else {
+            return;
+        };
+        let Some(journal) = self.journal() else {
+            return;
+        };
+        let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
+        for binding in bindings {
+            let collection_id = binding.collection_id();
+            if journal.record_version_count(pool, collection_id) > PRUNE_THRESHOLD {
+                journal.prune_record_versions(pool, collection_id, through);
+            }
+        }
     }
 
     /// Check collection existence using the historical boolean API.
@@ -6792,7 +6816,9 @@ impl PackfileStorage {
             // checkpoint tail sampled its run limit. Pack-only pools already
             // reported through the tail, so leave them untouched.
             if !self.run_bindings.read().is_empty() {
-                let _ = self.publish_effective_coverage();
+                if let Ok(effective) = self.publish_effective_coverage() {
+                    self.prune_run_versions(effective);
+                }
             }
         }
         timings.failed = result.is_err();
