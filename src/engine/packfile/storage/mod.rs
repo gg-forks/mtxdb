@@ -2658,7 +2658,7 @@ impl PackfileStorage {
     /// The smallest published coverage among this pool's run stores, or
     /// `None` when it has none. Returning `Option` keeps a sentinel like
     /// `u64::MAX` from being reported to the log by mistake.
-    fn run_coverage_limit(&self) -> Option<u64> {
+    pub(crate) fn run_coverage_limit(&self) -> Option<u64> {
         self.run_bindings
             .read()
             .values()
@@ -8034,7 +8034,11 @@ impl PackfileStorage {
         // table, so shared-WAL reclaim no longer needs a full checkpoint to
         // preserve logical clocks. The same ordering still applies: packs
         // durable, then the batch (table and claim) durable, then reclaim.
-        if journal_needs_reclaim
+        // A run-only advance needs the versions file and coverage persisted,
+        // but not a whole-index rewrite. The coverage delta batch does exactly
+        // that and advances `durable_coverage`; fall through to the full
+        // checkpoint only when no usable delta base exists.
+        if (journal_needs_reclaim || run_ahead)
             && !rotating
             && self.delta_base_is_usable()
             && self.packs_match_checkpoint_table()

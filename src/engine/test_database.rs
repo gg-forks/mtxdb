@@ -5381,6 +5381,11 @@ fn a_sync_does_not_publish_a_waiting_run_write() {
         0,
         "the waiting group has not reached the run store"
     );
+    assert_eq!(
+        db.pool(ShardType::State).run_coverage_limit(),
+        Some(0),
+        "the waiting group has not reached the run binding"
+    );
     assert!(
         db.coordinator().reclaimed_history_through(ShardType::State) < waiting_lsn,
         "reclaim must not pass a group the run store has not applied"
