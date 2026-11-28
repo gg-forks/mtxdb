@@ -1296,3 +1296,126 @@ fn a_pre_publication_merge_failure_leaves_the_store_usable() {
     assert_eq!(read(&store, 2), Some(20), "an old value survives reopen");
     assert_eq!(read(&store, 4), Some(40), "the later write survives reopen");
 }
+
+/// File names and their bytes, to prove an open changed nothing.
+fn snapshot(dir: &TempDir) -> Vec<(String, Vec<u8>)> {
+    let mut files = dir
+        .files()
+        .into_iter()
+        .map(|name| {
+            let bytes = fs::read(dir.store().join(&name)).expect("read file");
+            (name, bytes)
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+#[test]
+fn open_read_only_ignores_leftovers_and_writes_nothing() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    put(&mut store, 2, 2, 20);
+    store.flush(2).expect("flush");
+    // Unflushed writes are not in any run, so a fresh view cannot see them.
+    put(&mut store, 3, 3, 30);
+    drop(store);
+
+    // Leftovers a writer would delete, plus a run it would reject: none of
+    // them may make a read-only view write or fail.
+    let next = reopen(&dir).manifest.next_run;
+    fs::write(dir.store().join("compact-1234-0.run"), b"staged").expect("stage");
+    fs::write(
+        dir.store()
+            .join(format!("run-{:020}.run", next.saturating_add(5))),
+        b"unlisted",
+    )
+    .expect("unlisted run");
+    fs::write(dir.store().join("manifest-0000000000000000000"), b"old").expect("old manifest");
+    let before = snapshot(&dir);
+
+    let view = RunStore::open_read_only(&dir.store(), COLLECTION, 8).expect("read-only open");
+    assert_eq!(read(&view, 1), Some(10));
+    assert_eq!(read(&view, 2), Some(20));
+    assert_eq!(read(&view, 3), None, "unflushed writes are invisible");
+    assert_eq!(view.run_count(), 1);
+    drop(view);
+
+    assert_eq!(snapshot(&dir), before, "the view changed nothing on disk");
+    // The same directory still fails a writer open, so the view's tolerance of
+    // those files is not hiding damage a writer would accept.
+    assert!(matches!(
+        RunStore::open(&dir.store(), COLLECTION, 8),
+        Err(RunStoreError::Corrupt("a run is newer than the manifest"))
+    ));
+}
+
+#[test]
+fn open_read_only_rejects_a_different_collection_or_width() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    drop(store);
+
+    assert!(matches!(
+        RunStore::open_read_only(&dir.store(), [8; 16], 8),
+        Err(RunStoreError::Mismatch("collection id"))
+    ));
+    assert!(matches!(
+        RunStore::open_read_only(&dir.store(), COLLECTION, 16),
+        Err(RunStoreError::Mismatch("value length"))
+    ));
+}
+
+#[test]
+fn reload_adopts_a_new_manifest_and_reuses_unchanged_runs() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    drop(store);
+
+    let mut view = RunStore::open_read_only(&dir.store(), COLLECTION, 8).expect("read-only open");
+    let first = Arc::clone(&view.runs[0]);
+    assert_eq!(read(&view, 1), Some(10));
+    assert_eq!(view.coverage_lsn(), 1);
+    assert!(!view.reload().expect("idle reload"), "no new manifest yet");
+
+    let mut writer = reopen(&dir);
+    put(&mut writer, 2, 2, 20);
+    writer.flush(2).expect("flush");
+    assert!(
+        view.reload().expect("reload"),
+        "the new manifest is adopted"
+    );
+    assert_eq!(read(&view, 1), Some(10), "the older run is still readable");
+    assert_eq!(read(&view, 2), Some(20), "the new run is visible");
+    assert_eq!(view.coverage_lsn(), 2);
+    assert!(
+        Arc::ptr_eq(&first, &view.runs[0]),
+        "an unchanged run keeps its mapping and index"
+    );
+    assert!(!view.reload().expect("idle reload"), "the view is current");
+
+    for (n, lsn) in [(3_u8, 3_u64), (4, 4)] {
+        put(&mut writer, n, lsn, u64::from(n) * 10);
+        writer.flush(lsn).expect("flush");
+    }
+    writer.compact().expect("compact");
+    assert!(view.reload().expect("reload after compaction"));
+    assert_eq!(view.run_count(), 1, "the merged run replaces the old ones");
+    for n in 1..=4_u8 {
+        assert_eq!(
+            read(&view, n),
+            Some(u64::from(n) * 10),
+            "id {n} survives the merge"
+        );
+    }
+    assert!(
+        view.runs.iter().all(|run| !Arc::ptr_eq(run, &first)),
+        "the merged run is reopened, not reused"
+    );
+    drop(writer);
+}

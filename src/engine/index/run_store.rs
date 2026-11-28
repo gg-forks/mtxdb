@@ -392,6 +392,85 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     crate::shard::sync_directory(dir)
 }
 
+/// How many times a read-only view retries when a writer unlinks a file it
+/// listed. Compaction and publication each remove at most a few older files,
+/// so a handful of retries outlasts a normal writer burst.
+const READ_VIEW_ATTEMPTS: u32 = 4;
+
+fn newest_manifest(names: &[String]) -> Option<u64> {
+    names
+        .iter()
+        .filter_map(|name| parse_numbered(name, MANIFEST_PREFIX, ""))
+        .max()
+}
+
+/// Verify the newest manifest in `names` and open every run it names, without
+/// writing anything. `reuse` supplies runs the caller already holds by number;
+/// a row that still describes the same file keeps its mapping and populated
+/// index.
+fn read_view_from(
+    dir: &Path,
+    collection_id: [u8; 16],
+    value_len: u16,
+    names: &[String],
+    reuse: &[(u64, Arc<SortedRun>)],
+) -> Result<(Manifest, Vec<Arc<SortedRun>>), RunStoreError> {
+    use RunStoreError::{Corrupt, Mismatch};
+
+    let generation = newest_manifest(names).ok_or(RunStoreError::NoManifest)?;
+    let manifest = Manifest::decode(&fs::read(manifest_path(dir, generation))?)?;
+    if manifest.generation != generation {
+        return Err(Corrupt("manifest generation differs from its name"));
+    }
+    if manifest.collection_id != collection_id {
+        return Err(Mismatch("collection id"));
+    }
+    if manifest.value_len != value_len {
+        return Err(Mismatch("value length"));
+    }
+    let mut runs = Vec::with_capacity(manifest.runs.len());
+    for row in &manifest.runs {
+        let reused = reuse
+            .iter()
+            .find(|(number, _)| *number == row.number)
+            .filter(|(number, run)| RunRow::describe(*number, run) == *row)
+            .map(|(_, run)| Arc::clone(run));
+        let run = match reused {
+            Some(run) => run,
+            None => Arc::new(SortedRun::open(&run_path(dir, row.number))?),
+        };
+        if run.collection_id() != collection_id
+            || run.value_len() != value_len
+            || RunRow::describe(row.number, &run) != *row
+        {
+            return Err(Corrupt("a run differs from its manifest row"));
+        }
+        runs.push(run);
+    }
+    Ok((manifest, runs))
+}
+
+fn read_view_with_retry(
+    dir: &Path,
+    collection_id: [u8; 16],
+    value_len: u16,
+    reuse: &[(u64, Arc<SortedRun>)],
+) -> Result<(Manifest, Vec<Arc<SortedRun>>), RunStoreError> {
+    let mut attempt = 0;
+    loop {
+        let names = file_names(dir)?;
+        match read_view_from(dir, collection_id, value_len, &names, reuse) {
+            Ok(view) => return Ok(view),
+            Err(RunStoreError::Io(error))
+                if error.kind() == io::ErrorKind::NotFound && attempt < READ_VIEW_ATTEMPTS =>
+            {
+                attempt = attempt.saturating_add(1);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Durably publish `manifest` under its generation without replacing anything.
 fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<(), RunStoreError> {
     let path = manifest_path(dir, manifest.generation);
@@ -516,35 +595,10 @@ impl RunStore {
         collection_id: [u8; 16],
         value_len: u16,
     ) -> Result<Self, RunStoreError> {
-        use RunStoreError::{Corrupt, Mismatch};
+        use RunStoreError::Corrupt;
 
         let names = file_names(dir)?;
-        let generation = names
-            .iter()
-            .filter_map(|name| parse_numbered(name, MANIFEST_PREFIX, ""))
-            .max()
-            .ok_or(RunStoreError::NoManifest)?;
-        let manifest = Manifest::decode(&fs::read(manifest_path(dir, generation))?)?;
-        if manifest.generation != generation {
-            return Err(Corrupt("manifest generation differs from its name"));
-        }
-        if manifest.collection_id != collection_id {
-            return Err(Mismatch("collection id"));
-        }
-        if manifest.value_len != value_len {
-            return Err(Mismatch("value length"));
-        }
-        let mut runs = Vec::with_capacity(manifest.runs.len());
-        for row in &manifest.runs {
-            let run = SortedRun::open(&run_path(dir, row.number))?;
-            if run.collection_id() != collection_id
-                || run.value_len() != value_len
-                || RunRow::describe(row.number, &run) != *row
-            {
-                return Err(Corrupt("a run differs from its manifest row"));
-            }
-            runs.push(Arc::new(run));
-        }
+        let (manifest, runs) = read_view_from(dir, collection_id, value_len, &names, &[])?;
 
         // An interrupted publication can leave only the next run number
         // unlisted. A higher one means this manifest is not the newest there
@@ -560,7 +614,8 @@ impl RunStore {
                 }
                 stale.push(name);
             } else if is_own_temp(name)
-                || parse_numbered(name, MANIFEST_PREFIX, "").is_some_and(|older| older < generation)
+                || parse_numbered(name, MANIFEST_PREFIX, "")
+                    .is_some_and(|older| older < manifest.generation)
             {
                 stale.push(name);
             }
@@ -572,6 +627,69 @@ impl RunStore {
             fs::remove_file(dir.join(name))?;
         }
         Ok(Self::assemble(dir, manifest, runs))
+    }
+
+    /// Open a non-mutating view of the newest manifest.
+    ///
+    /// Unlike [`Self::open`], this never syncs, unlinks, or publishes, so the
+    /// directory may be shared with a writer. Unlisted runs, staging files and
+    /// older manifests are ignored rather than removed. A writer may publish a
+    /// new manifest and unlink a run this view is opening; those races retry
+    /// against the newer manifest and then fail with the last error.
+    ///
+    /// The returned store has no memtable: its reads see only what the runs
+    /// and their manifest hold.
+    ///
+    /// # Errors
+    /// Returns [`RunStoreError::NoManifest`], [`RunStoreError::Corrupt`],
+    /// [`RunStoreError::Mismatch`], a run error or an I/O error, including
+    /// `NotFound` when the directory keeps changing through every retry.
+    pub fn open_read_only(
+        dir: &Path,
+        collection_id: [u8; 16],
+        value_len: u16,
+    ) -> Result<Self, RunStoreError> {
+        let (manifest, runs) = read_view_with_retry(dir, collection_id, value_len, &[])?;
+        Ok(Self::assemble(dir, manifest, runs))
+    }
+
+    /// Adopt a newer manifest, reusing every run whose file is unchanged.
+    /// Returns `false` when the directory still shows the manifest this view
+    /// already holds.
+    ///
+    /// Only a [read-only](Self::open_read_only) view may reload: a writer's
+    /// memtable and pending clears are not represented in a manifest, so
+    /// replacing its runs underneath them would lose live state.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_read_only`].
+    pub fn reload(&mut self) -> Result<bool, RunStoreError> {
+        let names = file_names(&self.dir)?;
+        let Some(generation) = newest_manifest(&names) else {
+            return Err(RunStoreError::NoManifest);
+        };
+        if generation <= self.manifest.generation {
+            return Ok(false);
+        }
+        let reuse: Vec<(u64, Arc<SortedRun>)> = self
+            .manifest
+            .runs
+            .iter()
+            .map(|row| row.number)
+            .zip(self.runs.iter().cloned())
+            .collect();
+        let (manifest, runs) = read_view_with_retry(
+            &self.dir,
+            self.manifest.collection_id,
+            self.manifest.value_len,
+            &reuse,
+        )?;
+        if manifest.generation <= self.manifest.generation {
+            return Ok(false);
+        }
+        self.manifest = manifest;
+        self.runs = runs;
+        Ok(true)
     }
 
     /// The LSN through which every write applied to this collection is in a
