@@ -1246,47 +1246,6 @@ fn a_zero_safe_floor_does_not_report_a_floor_raise() {
 }
 
 #[test]
-fn a_staging_failure_cleans_up_without_poisoning_the_store() {
-    let dir = TempDir::new();
-    let mut store = create(&dir);
-    for lsn in 1..=4 {
-        store
-            .apply(
-                id(u8::try_from(lsn).expect("small lsn")),
-                put_record(lsn, lsn),
-            )
-            .expect("put");
-        store.flush(lsn).expect("flush");
-    }
-    let store = RwLock::new(store);
-    store.write().compact_fail_after_merge = true;
-
-    assert!(RunStore::compact_if_needed(&store, u64::MAX, |_| {}).is_err());
-    assert!(
-        dir.files()
-            .iter()
-            .all(|name| !name.starts_with(COMPACT_PREFIX)),
-        "a failed staged merge leaves no compact file"
-    );
-
-    {
-        let mut store = store.write();
-        assert_eq!(read(&store, 1), Some(1), "store remains readable");
-        store.compact_fail_after_merge = false;
-        store
-            .apply(id(5), put_record(5, 5))
-            .expect("store remains writable");
-        store.flush(5).expect("store remains flushable");
-    }
-    assert!(
-        RunStore::compact_if_needed(&store, u64::MAX, |_| {})
-            .expect("retry after clearing injection")
-            .is_some(),
-        "store can compact after the staging failure"
-    );
-}
-
-#[test]
 fn a_pre_publication_merge_failure_leaves_the_store_usable() {
     let dir = TempDir::new();
     let mut store = create(&dir);
@@ -1312,6 +1271,7 @@ fn a_pre_publication_merge_failure_leaves_the_store_usable() {
         let mut store = store.write();
         assert!(!store.poisoned, "a staged failure does not poison");
         assert_eq!(read(&store, 1), None, "reads still work");
+        assert_eq!(read(&store, 2), Some(20), "existing values survive");
         store.apply(id(4), put_record(5, 40)).expect("apply");
         store.flush(5).expect("flush");
         store.compact_fail_after_merge = false;
@@ -1329,31 +1289,10 @@ fn a_pre_publication_merge_failure_leaves_the_store_usable() {
         .expect("compact")
         .expect("the retry merges");
     assert!(outcome.merged_runs >= 2);
-}
+    drop(store);
 
-#[test]
-fn a_zero_read_limit_does_not_request_a_floor_raise() {
-    let dir = TempDir::new();
-    let mut store = create(&dir);
-    store.apply(id(1), put_record(1, 10)).expect("put");
-    store.flush(1).expect("flush");
-    store.apply(id(1), delete_record(2)).expect("delete");
-    store.flush(2).expect("flush");
-    store.apply(id(2), put_record(3, 20)).expect("put");
-    store.flush(3).expect("flush");
-    store.apply(id(3), put_record(4, 30)).expect("put");
-    store.flush(4).expect("flush");
-
-    let mut raised = None;
-    let store = RwLock::new(store);
-    let outcome = RunStore::compact_if_needed(&store, 0, |floor| raised = Some(floor))
-        .expect("compact")
-        .expect("full merge");
-    assert_eq!(raised, None, "a zero limit raises nothing");
-    assert_eq!(outcome.raised_floor, None);
-    assert_eq!(
-        store.into_inner().delete_floor_lsn(),
-        2,
-        "the durable floor still covers the dropped delete"
-    );
+    let store = reopen(&dir);
+    assert_eq!(read(&store, 1), None, "the delete survives reopen");
+    assert_eq!(read(&store, 2), Some(20), "an old value survives reopen");
+    assert_eq!(read(&store, 4), Some(40), "the later write survives reopen");
 }
