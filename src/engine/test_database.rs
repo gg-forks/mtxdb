@@ -5744,6 +5744,24 @@ fn expect_stale_run_write(
     ));
 }
 
+fn assert_delete_is_retained_in_wal(db: &Database, collection: [u8; 16], key: NodeId) {
+    let wal = Journal::scan_read_only(db.layout().shared_wal_path()).unwrap();
+    assert!(
+        wal.groups.iter().any(|group| {
+            group.entries.iter().any(|entry| {
+                matches!(
+                    &entry.mutation,
+                    crate::journal::Mutation::RemoveRecord {
+                        collection_id: id,
+                        node_id,
+                    } if *id == collection && *node_id == key
+                )
+            })
+        }),
+        "the delete mutation must still be present in the retained WAL"
+    );
+}
+
 /// A compaction can drop a delete above durable pack coverage when the runs
 /// are flushed ahead of the packs. Reopening must replay the retained WAL,
 /// lift the read boundary to the manifest floor, and keep versioned reads
@@ -5754,7 +5772,6 @@ fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
     let collection = [0x4c; 16];
     let key = node(1);
     let other = node(2);
-    let another = node(3);
     let policies = run_collection_policies(collection);
     let db = Database::open_with_policies(root.clone(), policies).unwrap();
     let first = db.begin_transaction();
@@ -5764,10 +5781,6 @@ fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
     first.commit().unwrap();
     db.pool(ShardType::State).sync_all().unwrap();
     let pack_lsn = db.pool(ShardType::State).durable_coverage();
-    let (_, before_delete) = db
-        .pool(ShardType::State)
-        .get_with_record_versions(&collection, &[key])
-        .unwrap();
     // Flush runs, never checkpoint packs: pack durability stays at pack_lsn.
     let txn = db.begin_transaction();
     txn.put(ShardType::State, collection, key, &data(b"second!!"))
@@ -5776,22 +5789,27 @@ fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
     flush_run_wal_without_pack_checkpoint(&db);
 
     let txn = db.begin_transaction();
+    txn.put(ShardType::State, collection, other, &data(b"other!!!"))
+        .unwrap();
+    txn.commit().unwrap();
+    flush_run_wal_without_pack_checkpoint(&db);
+
+    let (_, before_delete) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    let txn = db.begin_transaction();
     txn.remove(ShardType::State, collection, key).unwrap();
     txn.commit().unwrap();
     let delete_lsn = db.coordinator().committed_lsn();
     flush_run_wal_without_pack_checkpoint(&db);
 
-    for (id, value) in [(other, &b"other!!!"[..]), (another, &b"another!"[..])] {
-        let txn = db.begin_transaction();
-        txn.put(ShardType::State, collection, id, &data(value))
-            .unwrap();
-        txn.commit().unwrap();
-        flush_run_wal_without_pack_checkpoint(&db);
-    }
-
     let pool = db.pool(ShardType::State);
     let runs_before = pool.run_count_for_test();
-    assert!(runs_before >= 4, "the merge needs several runs");
+    assert_eq!(
+        runs_before, 4,
+        "four separately flushed commits make four runs"
+    );
     assert!(
         pool.run_delete_floor_for_test().unwrap_or(0) < delete_lsn,
         "the delete is still in the runs before compaction"
@@ -5800,6 +5818,7 @@ fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
         db.coordinator().reclaimed_history_through(ShardType::State) < delete_lsn,
         "the delete's group must still be in the WAL"
     );
+    assert_delete_is_retained_in_wal(&db, collection, key);
     assert!(
         pack_lsn < delete_lsn && pool.durable_coverage() < delete_lsn,
         "the packs must stay below the dropped delete"
@@ -5814,9 +5833,10 @@ fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
         "the runs must cover the delete"
     );
     pool.compact_runs().unwrap();
-    assert!(
-        pool.run_count_for_test() < runs_before,
-        "compaction merged runs"
+    assert_eq!(
+        pool.run_count_for_test(),
+        1,
+        "compaction merged all four runs"
     );
     assert!(
         pool.run_delete_floor_for_test().unwrap() >= delete_lsn,
