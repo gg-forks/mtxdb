@@ -5789,29 +5789,37 @@ fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
         flush_run_wal_without_pack_checkpoint(&db);
     }
 
-    db.pool(ShardType::State).compact_runs().unwrap();
+    let pool = db.pool(ShardType::State);
+    let runs_before = pool.run_count_for_test();
+    assert!(runs_before >= 4, "the merge needs several runs");
     assert!(
-        pack_lsn < delete_lsn,
-        "the initial checkpoint must sit below the delete"
+        pool.run_delete_floor_for_test().unwrap_or(0) < delete_lsn,
+        "the delete is still in the runs before compaction"
     );
     assert!(
-        db.pool(ShardType::State).durable_coverage() < delete_lsn,
-        "the test must reach a pack position below the dropped delete"
+        db.coordinator().reclaimed_history_through(ShardType::State) < delete_lsn,
+        "the delete's group must still be in the WAL"
+    );
+    assert!(
+        pack_lsn < delete_lsn && pool.durable_coverage() < delete_lsn,
+        "the packs must stay below the dropped delete"
     );
     assert_eq!(
-        db.pool(ShardType::State).durable_coverage(),
+        pool.durable_coverage(),
         pack_lsn,
-        "flushing only the run bindings must not advance pack coverage"
+        "flushing only runs must not advance pack coverage"
     );
     assert!(
-        db.pool(ShardType::State).run_coverage_limit().unwrap() >= delete_lsn,
+        pool.run_coverage_limit().unwrap() >= delete_lsn,
         "the runs must cover the delete"
     );
+    pool.compact_runs().unwrap();
     assert!(
-        db.pool(ShardType::State)
-            .run_delete_floor_for_test()
-            .unwrap()
-            >= delete_lsn,
+        pool.run_count_for_test() < runs_before,
+        "compaction merged runs"
+    );
+    assert!(
+        pool.run_delete_floor_for_test().unwrap() >= delete_lsn,
         "the manifest records the dropped delete"
     );
     drop(db);

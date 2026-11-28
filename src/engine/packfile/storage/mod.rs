@@ -6446,6 +6446,16 @@ impl PackfileStorage {
         self.flush_run_bindings()
     }
 
+    /// Live runs across this pool's run manifests.
+    #[cfg(test)]
+    pub(crate) fn run_count_for_test(&self) -> usize {
+        self.run_bindings
+            .read()
+            .values()
+            .map(|binding| binding.store().read().run_count())
+            .sum()
+    }
+
     /// The largest delete floor across this pool's run manifests.
     #[cfg(test)]
     pub(crate) fn run_delete_floor_for_test(&self) -> Option<u64> {
