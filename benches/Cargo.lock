@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "ahash"
-version = "0.8.14"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
+checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "getrandom",
@@ -35,9 +35,9 @@ dependencies = [
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "base64"
@@ -651,6 +651,7 @@ name = "mtxdb-benches"
 version = "0.1.0-beta.1"
 dependencies = [
  "base64 0.22.1",
+ "blake3",
  "bytes",
  "crc32fast",
  "fjall",
@@ -805,7 +806,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rezzy"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#45955e41ccaebb6f88ec2ceaec36082f7ff1f986"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -819,7 +820,7 @@ dependencies = [
 [[package]]
 name = "rezzy-json"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#45955e41ccaebb6f88ec2ceaec36082f7ff1f986"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
 dependencies = [
  "ryu",
 ]
@@ -827,7 +828,7 @@ dependencies = [
 [[package]]
 name = "rezzy-log"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#45955e41ccaebb6f88ec2ceaec36082f7ff1f986"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
 dependencies = [
  "tracing",
 ]
@@ -835,7 +836,7 @@ dependencies = [
 [[package]]
 name = "rezzy-recon"
 version = "0.6.0-rc.1"
-source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#45955e41ccaebb6f88ec2ceaec36082f7ff1f986"
+source = "git+https://gitlab.com/wombat-foundation/rezzy.git?branch=dev#2dbfc57c529ebea2aff6f2118971815f7daced7f"
 dependencies = [
  "base64 0.23.1",
  "blake3",

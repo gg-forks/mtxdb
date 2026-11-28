@@ -20,8 +20,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use bytes::Bytes;
-use mtxdb::storage::{NodeData, NodeId, StorageEngine};
 use mtxdb::ordered_index::{OrderedIndex, ScopedSeqKey, ORDERED_LEAF_CAP};
+use mtxdb::storage::{NodeData, NodeId, StorageEngine};
 use mtxdb::PackfileStorage;
 
 const EVENT_COLLECTION: [u8; 16] = *b"timeline-events!";

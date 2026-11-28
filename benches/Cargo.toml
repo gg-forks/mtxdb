@@ -24,6 +24,7 @@ publish = false
 # benches are run. Windows has neither a system libsqlite3 nor pkg-config, so
 # it overrides this with the `bundled` feature below.
 bytes = "1.5"
+blake3 = "1.8.7"
 crc32fast = "1.4"
 memmap2 = "0.9"
 fjall = "2.11.2"
@@ -221,4 +222,10 @@ harness = false
 [[bench]]
 name = "bitmap_membership"
 path = "bitmap_membership.rs"
+harness = false
+
+# Gate benchmark: standalone RunStore vs a resident BucketIndex.
+[[bench]]
+name = "run_store_vs_bucket"
+path = "run_store_vs_bucket.rs"
 harness = false
