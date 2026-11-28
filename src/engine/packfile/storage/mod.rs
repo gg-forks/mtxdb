@@ -6834,23 +6834,29 @@ impl PackfileStorage {
     /// Returns a merged run or I/O error. A failure after the new run or
     /// manifest is published leaves that binding unusable until reopening.
     pub fn compact_runs(&self) -> Result<(), StorageError> {
-        let Some(pool) = pool_from_tag(self.journal_pool.load(Ordering::Acquire)) else {
-            return Ok(());
-        };
-        let Some(journal) = self.journal() else {
-            return Ok(());
-        };
+        let pool = pool_from_tag(self.journal_pool.load(Ordering::Acquire));
+        let journal = self.journal();
         // Combined coverage is what this handle has published; its own applied
         // position and the earliest unpublished group may still be lower.
-        let safe_floor = self
+        // Untagged or journal-free stores can compact too; they simply have no
+        // coordinator floor to raise.
+        let mut safe_floor = self
             .durable_coverage()
-            .min(self.materialized_lsn.load(Ordering::Acquire))
-            .min(journal.unmaterialized_floor());
-        let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
-        for binding in bindings {
-            binding.compact_if_needed(safe_floor, Some((journal.as_ref(), pool)))?;
+            .min(self.materialized_lsn.load(Ordering::Acquire));
+        if let Some(journal) = journal.as_ref() {
+            safe_floor = safe_floor.min(journal.unmaterialized_floor());
         }
-        Ok(())
+        let coordinator = journal.as_deref().zip(pool);
+        let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
+        let mut first_error = None;
+        for binding in bindings {
+            if let Err(error) = binding.compact_if_needed(safe_floor, coordinator) {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Sync all open shards to disk (full pool, not just dirty).

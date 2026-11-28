@@ -596,6 +596,11 @@ impl RunStore {
         self.runs.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_compact_fail_after_merge_for_test(&mut self, enabled: bool) {
+        self.compact_fail_after_merge = enabled;
+    }
+
     /// Entries in the memtable. The caller bounds it by flushing.
     #[must_use]
     pub fn memtable_len(&self) -> usize {

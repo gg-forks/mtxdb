@@ -1257,7 +1257,7 @@ fn a_pre_publication_merge_failure_leaves_the_store_usable() {
     store.flush(3).expect("flush");
     store.apply(id(3), put_record(4, 30)).expect("put");
     store.flush(4).expect("flush");
-    store.compact_fail_after_merge = true;
+    store.set_compact_fail_after_merge_for_test(true);
 
     let store = RwLock::new(store);
     assert!(
@@ -1274,7 +1274,7 @@ fn a_pre_publication_merge_failure_leaves_the_store_usable() {
         assert_eq!(read(&store, 2), Some(20), "existing values survive");
         store.apply(id(4), put_record(5, 40)).expect("apply");
         store.flush(5).expect("flush");
-        store.compact_fail_after_merge = false;
+        store.set_compact_fail_after_merge_for_test(false);
     }
     assert_eq!(
         dir.files()

@@ -15446,3 +15446,133 @@ fn a_lagging_run_store_clamps_published_coverage() {
     drop(store);
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn fill_run_binding(binding: &super::RunBinding, collection: [u8; 16], start: u8) {
+    for offset in 0..4_u8 {
+        let lsn = u64::from(offset).saturating_add(1);
+        let id = [start.wrapping_add(offset); 16];
+        binding
+            .apply(
+                lsn,
+                &crate::journal::Mutation::Put {
+                    collection_id: collection,
+                    node_id: id,
+                    payload: vec![start.wrapping_add(offset); 8],
+                },
+            )
+            .unwrap();
+        binding.flush(lsn).unwrap();
+    }
+}
+
+#[test]
+fn compact_runs_continues_after_one_binding_fails() {
+    let dir = test_dir("compact_runs_error_isolation");
+    let pool_dir = dir.join("pool");
+    let other_dir = dir.join("other");
+    let failed_id = [0xa1; 16];
+    let healthy_id = [0xb2; 16];
+    let store = PackfileStorage::open(pool_dir.clone()).unwrap();
+    store
+        .attach_run_collection(
+            super::runs::RunCollectionConfig {
+                collection_id: failed_id,
+                value_len: 8,
+            },
+            PoolFacts::default(),
+        )
+        .unwrap();
+    fill_run_binding(&store.run_binding(&failed_id).unwrap(), failed_id, 0x11);
+
+    let healthy = super::runs::RunBinding::open(
+        &other_dir,
+        super::runs::RunCollectionConfig {
+            collection_id: healthy_id,
+            value_len: 8,
+        },
+        PoolFacts::default(),
+    )
+    .unwrap();
+    fill_run_binding(&healthy, healthy_id, 0x11);
+    store
+        .run_bindings
+        .write()
+        .insert(healthy_id, Arc::new(healthy));
+
+    // Choose the first collection in map iteration order to fail, so a
+    // short-circuiting implementation cannot pass by compacting the healthy
+    // binding first.
+    let (first_id, second_id) = {
+        let bindings = store.run_bindings.read();
+        let mut ids = bindings.keys().copied();
+        (ids.next().unwrap(), ids.next().unwrap())
+    };
+    store
+        .run_binding(&first_id)
+        .unwrap()
+        .store()
+        .write()
+        .set_compact_fail_after_merge_for_test(true);
+
+    assert!(
+        store
+            .compact_runs()
+            .unwrap_err()
+            .to_string()
+            .contains("injected"),
+        "the stage failure is returned"
+    );
+    assert_eq!(
+        store
+            .run_binding(&first_id)
+            .unwrap()
+            .store()
+            .read()
+            .run_count(),
+        4,
+        "the injected pre-publication failure leaves its runs intact"
+    );
+    let healthy = store.run_binding(&second_id).unwrap();
+    assert_eq!(healthy.store().read().run_count(), 1);
+    assert_eq!(healthy.get(&[0x11; 16]).unwrap().unwrap().lsn, 1);
+    healthy
+        .apply(
+            5,
+            &crate::journal::Mutation::Put {
+                collection_id: second_id,
+                node_id: [0x31; 16],
+                payload: b"newvalue".to_vec(),
+            },
+        )
+        .unwrap();
+    healthy.flush(5).unwrap();
+    assert_eq!(healthy.get(&[0x31; 16]).unwrap().unwrap().lsn, 5);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compact_runs_handles_an_untagged_pool() {
+    let dir = test_dir("compact_runs_untagged");
+    let pool_dir = dir.join("pool");
+    let collection = [0xc3; 16];
+    let store = PackfileStorage::open(pool_dir.clone()).unwrap();
+    store
+        .attach_run_collection(
+            super::runs::RunCollectionConfig {
+                collection_id: collection,
+                value_len: 8,
+            },
+            PoolFacts::default(),
+        )
+        .unwrap();
+    let binding = store.run_binding(&collection).unwrap();
+    fill_run_binding(&binding, collection, 0x41);
+    assert_eq!(binding.store().read().run_count(), 4);
+
+    store.compact_runs().unwrap();
+    assert_eq!(binding.store().read().run_count(), 1);
+    assert_eq!(binding.get(&[0x41; 16]).unwrap().unwrap().lsn, 1);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
