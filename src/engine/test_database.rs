@@ -4884,6 +4884,16 @@ fn a_missing_run_key_does_not_rebuild_the_pack_index() {
     // The database writer turns refresh-on-miss off; turn it back on so the
     // test would fail if a run miss still escalated to a pack rebuild.
     db.pool(ShardType::State).set_refresh_on_miss(true);
+    // Advance the pool's durable fingerprint with a pack-backed collection, so
+    // a missing run key is not skipped by the "nothing changed" shortcut.
+    db.pool(ShardType::State)
+        .put(
+            &[0x55; 16],
+            &[0x66; 16],
+            &NodeData::new(bytes::Bytes::from_static(b"x")),
+        )
+        .unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
     let before = db.pool(ShardType::State).stats().index_rebuild_count;
     let missing = db
         .pool(ShardType::State)
@@ -4995,5 +5005,58 @@ fn a_run_record_uses_the_effective_version_for_conditional_writes() {
         stale.commit(),
         Err(crate::storage::StorageError::StaleRead { .. })
     ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_reopened_run_record_uses_the_floor_token() {
+    let root = test_root("run_reopen_floor");
+    let collection = [0x42; 16];
+    let key = [0x11; 16];
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
+                collection_id: collection,
+                value_len: 8,
+            }),
+            ..PoolPolicy::default()
+        },
+    );
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(
+            ShardType::State,
+            collection,
+            key,
+            &NodeData::new(bytes::Bytes::from_static(b"11111111")),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let (data, versions) = db
+            .pool(ShardType::State)
+            .get_with_record_versions(&collection, &[key])
+            .unwrap();
+        assert!(data[0].is_some(), "replay restores the run record");
+        assert!(
+            versions[0] > 0,
+            "the retained log still supplies the exact token after reopen"
+        );
+        let txn = db.begin_transaction();
+        txn.expect_record_version(ShardType::State, collection, key, versions[0])
+            .unwrap();
+        txn.put(
+            ShardType::State,
+            collection,
+            key,
+            &NodeData::new(bytes::Bytes::from_static(b"22222222")),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

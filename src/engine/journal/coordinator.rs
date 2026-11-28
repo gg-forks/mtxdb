@@ -265,22 +265,6 @@ impl JournalCoordinator {
             .unwrap_or(0)
     }
 
-    /// Version of one record: the LSN of the group that last wrote it, or the
-    /// collection's delete LSN when it was removed. `None` means the live map
-    /// has no entry, so the caller must seed it from durable state (the
-    /// record's frame metadata) before validating a conditional write.
-    #[must_use]
-    pub(crate) fn record_version(
-        &self,
-        pool: ShardType,
-        collection_id: &[u8; 16],
-        node_id: &[u8; 16],
-    ) -> Option<u64> {
-        let map = self.record_versions.lock();
-        let entry = map.get(&(pool, *collection_id))?;
-        entry.nodes.get(node_id).copied().or(entry.deleted_at)
-    }
-
     /// Seed a cold record's version from durable state (its frame metadata).
     /// Never overwrites a live entry, and a collection that was deleted
     /// resolves an absent record to its delete LSN rather than the seed.
@@ -354,6 +338,43 @@ impl JournalCoordinator {
         *entry = (*entry).max(floor);
     }
 
+    /// The version of a node this process actually has an entry for, ignoring
+    /// the collection delete LSN. Used by the read path so an old delete does
+    /// not hide a newer floor.
+    #[must_use]
+    pub(crate) fn node_record_version(
+        &self,
+        pool: ShardType,
+        collection_id: &[u8; 16],
+        node_id: &[u8; 16],
+    ) -> Option<u64> {
+        self.record_versions
+            .lock()
+            .get(&(pool, *collection_id))?
+            .nodes
+            .get(node_id)
+            .copied()
+    }
+
+    /// The token an unlisted key resolves to: the newer of the collection
+    /// delete LSN and the version floor. A delete older than the floor must
+    /// not let a stale expectation pass.
+    #[must_use]
+    pub(crate) fn effective_floor(&self, pool: ShardType, collection_id: &[u8; 16]) -> u64 {
+        let deleted = self
+            .record_versions
+            .lock()
+            .get(&(pool, *collection_id))
+            .and_then(|entry| entry.deleted_at);
+        let floor = self
+            .version_floor
+            .lock()
+            .get(&(pool, *collection_id))
+            .copied()
+            .unwrap_or(0);
+        floor.max(deleted.unwrap_or(0))
+    }
+
     /// The token a conditional write should expect for one record.
     ///
     /// A key this process changed resolves to its remembered version. Any
@@ -367,45 +388,8 @@ impl JournalCoordinator {
         collection_id: &[u8; 16],
         node_id: &[u8; 16],
     ) -> u64 {
-        let deleted = {
-            let map = self.record_versions.lock();
-            match map.get(&(pool, *collection_id)) {
-                Some(entry) => {
-                    if let Some(version) = entry.nodes.get(node_id) {
-                        return *version;
-                    }
-                    entry.deleted_at
-                }
-                None => None,
-            }
-        };
-        let floor = self
-            .version_floor
-            .lock()
-            .get(&(pool, *collection_id))
-            .copied()
-            .unwrap_or(0);
-        floor.max(deleted.unwrap_or(0))
-    }
-
-    /// Version of a record known to be absent: its live entry or delete LSN,
-    /// raised by the collection baseline. The floor wins when it is newer, so
-    /// an old delete LSN cannot hide a newer pruned value.
-    #[must_use]
-    pub(crate) fn absent_record_version(
-        &self,
-        pool: ShardType,
-        collection_id: &[u8; 16],
-        node_id: &[u8; 16],
-    ) -> u64 {
-        let floor = self
-            .version_floor
-            .lock()
-            .get(&(pool, *collection_id))
-            .copied()
-            .unwrap_or(0);
-        self.record_version(pool, collection_id, node_id)
-            .map_or(floor, |version| version.max(floor))
+        self.node_record_version(pool, collection_id, node_id)
+            .unwrap_or_else(|| self.effective_floor(pool, collection_id))
     }
 
     /// Highest committed group `last_lsn` that carried at least one frame for

@@ -1497,16 +1497,24 @@ impl PackfileStorage {
             // run and never seed the version map from a read.
             let version = if run_backed {
                 journal.effective_record_version(pool, collection_id, id)
+            } else if let Some(version) = journal.node_record_version(pool, collection_id, id) {
+                version
             } else {
-                let mut version = journal.record_version(pool, collection_id, id);
-                if version.is_none() && data[index].is_some() {
-                    // A durable pack record the live map does not know: seed
-                    // its token from the frame's own write LSN (journal-less
-                    // frames carry none, read as version 0).
-                    let lsn = self.record_last_write_lsn(collection_id, id)?.unwrap_or(0);
-                    version = Some(journal.seed_record_version(pool, *collection_id, *id, lsn));
+                // An unlisted pack key resolves to the newer of the floor and
+                // an old collection delete. A cold record may add its exact
+                // frame LSN on top, but never below that floor.
+                let floor = journal.effective_floor(pool, collection_id);
+                if data[index].is_some() {
+                    let lsn = self
+                        .record_last_write_lsn(collection_id, id)?
+                        .unwrap_or(0)
+                        .max(floor);
+                    journal
+                        .seed_record_version(pool, *collection_id, *id, lsn)
+                        .max(floor)
+                } else {
+                    floor
                 }
-                version.unwrap_or_else(|| journal.absent_record_version(pool, collection_id, id))
             };
             if version > boundary {
                 return Ok(None);

@@ -399,6 +399,8 @@ impl PackfileStorage {
             journal: self.journal(),
             pool_tag: self.journal_pool.load(Ordering::Acquire),
             durable_coverage: Arc::clone(&self.durable_coverage),
+            persisted_journal_lsn: Arc::clone(&self.persisted_journal_lsn),
+            journal_lsn_lock: Arc::clone(&self.journal_lsn_lock),
             run_limit: self.run_coverage_limit().unwrap_or(u64::MAX),
             #[cfg(test)]
             hook: self.checkpoint_tail_hook.lock().take(),

@@ -360,19 +360,19 @@ fn absent_record_resolves_to_checkpoint_baseline_after_reopen() {
     let record = [2_u8; 16];
 
     assert_eq!(
-        coordinator.absent_record_version(ShardType::State, &collection, &record),
+        coordinator.effective_record_version(ShardType::State, &collection, &record),
         0,
         "a never-written collection reads 0"
     );
 
     coordinator.restore_collection_versions(ShardType::State, &[(collection, 9)]);
     assert_eq!(
-        coordinator.absent_record_version(ShardType::State, &collection, &record),
+        coordinator.effective_record_version(ShardType::State, &collection, &record),
         9,
         "the reclaimed history leaves the checkpoint baseline"
     );
     assert_eq!(
-        coordinator.absent_record_version(ShardType::State, &[3_u8; 16], &record),
+        coordinator.effective_record_version(ShardType::State, &[3_u8; 16], &record),
         0,
         "other collections are unaffected"
     );
@@ -380,7 +380,7 @@ fn absent_record_resolves_to_checkpoint_baseline_after_reopen() {
     // move an absent record's token.
     coordinator.restore_collection_versions(ShardType::State, &[(collection, 4)]);
     assert_eq!(
-        coordinator.absent_record_version(ShardType::State, &collection, &record),
+        coordinator.effective_record_version(ShardType::State, &collection, &record),
         9
     );
     fs::remove_file(path).unwrap();

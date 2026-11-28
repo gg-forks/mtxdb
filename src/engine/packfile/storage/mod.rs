@@ -2395,6 +2395,11 @@ pub struct PackfileStorage {
     /// after the image is durable and cannot borrow the store; the cost is one
     /// small allocation per pool.
     durable_coverage: Arc<AtomicU64>,
+    /// Highest effective LSN actually written to `<pool>/journal.lsn`.
+    /// Monotonic: a stale checkpoint tail or run flush can never regress it.
+    persisted_journal_lsn: Arc<AtomicU64>,
+    /// Serializes `journal.lsn` writes and coverage reports.
+    journal_lsn_lock: Arc<parking_lot::Mutex<()>>,
     /// The checkpoint tail running on its own thread, if one is (see
     /// [`CheckpointTail`]). At most one at a time; joined before a synchronous
     /// checkpoint, at close, and when the WAL nears its cap.
@@ -2646,6 +2651,26 @@ impl PackfileStorage {
             .values()
             .map(|binding| binding.covered_lsn())
             .min()
+    }
+
+    /// Persist the effective coverage to `<pool>/journal.lsn` and report it to
+    /// the shared log. Serialized and monotonic: a stale checkpoint tail or a
+    /// late run flush can neither regress the file nor the reported coverage.
+    pub(super) fn publish_effective_coverage(&self) -> Result<u64, StorageError> {
+        let _guard = self.journal_lsn_lock.lock();
+        let persisted = self.persisted_journal_lsn.load(Ordering::Acquire);
+        let effective = self.durable_coverage().max(persisted);
+        if effective > persisted {
+            write_journal_lsn_file(&self.base_dir, &self.persisted_journal_lsn, effective)?;
+        }
+        if let Some(journal) = self.journal() {
+            let _ = report_coverage_and_reclaim_via(
+                &journal,
+                self.journal_pool.load(Ordering::Acquire),
+                effective,
+            );
+        }
+        Ok(effective)
     }
 
     /// Open the configured run-backed collection for this pool, failing closed
@@ -6349,6 +6374,12 @@ impl StorageEngine for PackfileStorage {
         let result = self.sync_durability(true, &mut timings);
         if result.is_ok() {
             self.persist_index_checkpoint_or_delta(&mut timings);
+            // A run flush may have advanced the effective coverage after the
+            // checkpoint tail sampled its run limit. Pack-only pools already
+            // reported through the tail, so leave them untouched.
+            if !self.run_bindings.read().is_empty() {
+                let _ = self.publish_effective_coverage();
+            }
         }
         timings.failed = result.is_err();
         self.finish_sync_pending_age(pending_generation);
@@ -6699,6 +6730,12 @@ impl PackfileStorage {
         let result = self.sync_durability(false, &mut timings);
         if result.is_ok() {
             self.persist_index_checkpoint_or_delta(&mut timings);
+            // A run flush may have advanced the effective coverage after the
+            // checkpoint tail sampled its run limit. Pack-only pools already
+            // reported through the tail, so leave them untouched.
+            if !self.run_bindings.read().is_empty() {
+                let _ = self.publish_effective_coverage();
+            }
         }
         timings.failed = result.is_err();
         self.finish_sync_pending_age(pending_generation);
@@ -8805,6 +8842,8 @@ struct CheckpointTail {
     journal: Option<Arc<JournalCoordinator>>,
     pool_tag: u8,
     durable_coverage: Arc<AtomicU64>,
+    persisted_journal_lsn: Arc<AtomicU64>,
+    journal_lsn_lock: Arc<parking_lot::Mutex<()>>,
     /// The minimum run-store coverage, sampled when the tail was created, or
     /// `u64::MAX` when the pool has no runs. The log may not be told more than
     /// this even though the packs cover `covered_lsn`.
@@ -8880,14 +8919,17 @@ impl CheckpointTail {
         // is durable in the packs. A failed compaction costs disk, not
         // correctness.
         if let (Some(journal), Some(pack_lsn)) = (&self.journal, self.covered_lsn) {
-            let lsn_started = std::time::Instant::now();
-            // Persist only what both stores hold, but advance the in-memory
-            // pack position unclamped: otherwise a pack at 500 with a run at
-            // 100 would freeze the pack atomic at 100, and a later run flush
-            // could not unlock reclaim without another pack checkpoint.
-            let effective = pack_lsn.min(self.run_limit);
-            write_journal_lsn_file(&self.base_dir, &self.durable_coverage, effective)?;
             self.durable_coverage.fetch_max(pack_lsn, Ordering::AcqRel);
+            let lsn_started = std::time::Instant::now();
+            let _guard = self.journal_lsn_lock.lock();
+            let persisted = self.persisted_journal_lsn.load(Ordering::Acquire);
+            // Persist only what both stores hold, but never regress the file:
+            // a stale tail that sampled an older run limit must not overwrite
+            // a newer effective value written by a run flush.
+            let effective = pack_lsn.min(self.run_limit).max(persisted);
+            if effective > persisted {
+                write_journal_lsn_file(&self.base_dir, &self.persisted_journal_lsn, effective)?;
+            }
             done.journal_lsn = lsn_started.elapsed();
             let reclaim_started = std::time::Instant::now();
             let _ = report_coverage_and_reclaim_via(journal, self.pool_tag, effective);

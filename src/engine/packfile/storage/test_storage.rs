@@ -14116,6 +14116,8 @@ fn checkpoint_tail_sweeps_rejected_epochs_but_keeps_the_live_epoch() {
         journal: None,
         pool_tag: 0,
         durable_coverage: Arc::new(AtomicU64::new(0)),
+        persisted_journal_lsn: Arc::new(AtomicU64::new(0)),
+        journal_lsn_lock: Arc::new(parking_lot::Mutex::new(())),
         run_limit: u64::MAX,
         hook: Some(TailHook {
             gate: wait_for_tail,

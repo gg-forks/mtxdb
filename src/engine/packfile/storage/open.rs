@@ -813,6 +813,8 @@ impl PackfileStorage {
             read_covered_lsn,
             materialized_lsn: AtomicU64::new(read_covered),
             durable_coverage: Arc::new(AtomicU64::new(durable_coverage)),
+            persisted_journal_lsn: Arc::new(AtomicU64::new(durable_coverage)),
+            journal_lsn_lock: Arc::new(parking_lot::Mutex::new(())),
             checkpoint_worker: parking_lot::Mutex::new(None),
             background_checkpoint: AtomicBool::new(false),
             #[cfg(test)]
