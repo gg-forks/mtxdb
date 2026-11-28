@@ -5,6 +5,8 @@ pub mod collection;
 pub mod delta;
 pub mod format;
 pub mod redo;
+pub mod run_store;
+pub mod sorted_run;
 pub mod table;
 pub mod versions;
 

@@ -1389,8 +1389,9 @@ pub struct ReadPlanPolicy {
     /// scan/compaction reads. Measurements are from one rotational HDD and one
     /// cheap SATA SSD; `NVMe` and other drives are untested.
     pub random_advice: bool,
-    /// Use a separate `MADV_RANDOM` mapping for single-record point reads.
-    /// Sequential scans and multi-record reads keep the normal mapping.
+    /// Use the separate `MADV_RANDOM` mapping for point reads, including candidate
+    /// reads in multi-key `get_many` calls. Sequential scans and repack keep
+    /// the normal mapping.
     pub point_random_mmap: bool,
     /// Use the separate `MADV_RANDOM` mapping for ordered-index node reads
     /// only, leaving event bodies and other single-record reads on the normal
@@ -2922,7 +2923,7 @@ impl PackfileStorage {
         *self.read_plan.read()
     }
 
-    /// Select a separate random-advised mapping for single-record reads.
+    /// Select a separate random-advised mapping for point and batch reads.
     /// Sequential readers keep their normal mapping.
     pub fn set_point_random_mmap(&self, enabled: bool) {
         self.read_plan.write().point_random_mmap = enabled;
@@ -6084,10 +6085,9 @@ impl StorageEngine for PackfileStorage {
             to_fetch.sort_unstable_by_key(|(_, candidates)| candidates[0]);
 
             let policy = self.read_plan_policy();
-            let point_one = ids.len() == 1
-                && (policy.point_random_mmap
-                    || (policy.point_random_mmap_index
-                        && self.index_collections.read().contains(collection_id)));
+            let point_reads = policy.point_random_mmap
+                || (policy.point_random_mmap_index
+                    && self.index_collections.read().contains(collection_id));
             let plan_wanted = policy.wants(usize::try_from(candidates_seen).unwrap_or(usize::MAX));
 
             // Suppress readahead for a scattered batch when asked. This is
@@ -6148,7 +6148,7 @@ impl StorageEngine for PackfileStorage {
                     candidates,
                     &pinned,
                     track,
-                    ids.len() == 1 && point_one,
+                    point_reads,
                 )?;
             }
 

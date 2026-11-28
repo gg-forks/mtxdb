@@ -1,0 +1,613 @@
+use super::*;
+use crate::journal::{Journal, JournalCoordinator, Mutation};
+use crate::layout::ShardType;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const COLLECTION: [u8; 16] = [7; 16];
+
+/// A directory removed on drop. The store lives in `store/` below it.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "mtxdb-run-store-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create test directory");
+        Self(path)
+    }
+
+    fn store(&self) -> PathBuf {
+        self.0.join("store")
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut names = file_names(&self.store()).expect("list store");
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn id(n: u8) -> RunId {
+    [n; 16]
+}
+
+fn value(v: u64) -> Vec<u8> {
+    v.to_be_bytes().to_vec()
+}
+
+fn put_record(lsn: u64, v: u64) -> RunRecord {
+    RunRecord {
+        lsn,
+        op: RunOp::Put(value(v)),
+    }
+}
+
+fn delete_record(lsn: u64) -> RunRecord {
+    RunRecord {
+        lsn,
+        op: RunOp::Delete,
+    }
+}
+
+fn create(dir: &TempDir) -> RunStore {
+    RunStore::create(&dir.store(), COLLECTION, 8).expect("create store")
+}
+
+fn reopen(dir: &TempDir) -> RunStore {
+    RunStore::open(&dir.store(), COLLECTION, 8).expect("open store")
+}
+
+fn put(store: &mut RunStore, n: u8, lsn: u64, v: u64) {
+    assert_eq!(
+        store.apply(id(n), put_record(lsn, v)).expect("apply put"),
+        Applied::Stored,
+        "put stored"
+    );
+}
+
+fn delete(store: &mut RunStore, n: u8, lsn: u64) {
+    assert_eq!(
+        store
+            .apply(id(n), delete_record(lsn))
+            .expect("apply delete"),
+        Applied::Stored,
+        "delete stored"
+    );
+}
+
+/// The id's value, whether it is held by the memtable or a run.
+fn read(store: &RunStore, n: u8) -> Option<u64> {
+    match store.get(&id(n)).expect("get")?.op {
+        RunOp::Put(bytes) => Some(u64::from_be_bytes(bytes.try_into().expect("width"))),
+        RunOp::Delete => None,
+    }
+}
+
+/// Replay every surviving journal mutation of the collection into `store`.
+fn replay(store: &mut RunStore, journal: &Path) {
+    let scan = Journal::scan_read_only(journal).expect("scan journal");
+    for entry in scan.groups.iter().flat_map(|group| &group.entries) {
+        let (node_id, op) = match &entry.mutation {
+            Mutation::Put {
+                collection_id,
+                node_id,
+                payload,
+            } if *collection_id == COLLECTION => (*node_id, RunOp::Put(payload.clone())),
+            Mutation::RemoveRecord {
+                collection_id,
+                node_id,
+            } if *collection_id == COLLECTION => (*node_id, RunOp::Delete),
+            _ => continue,
+        };
+        store
+            .apply(node_id, RunRecord { lsn: entry.lsn, op })
+            .expect("replay");
+    }
+}
+
+/// Publish one durable group and apply it to the store, as the engine would.
+fn commit(coordinator: &JournalCoordinator, store: &mut RunStore, mutation: Mutation) -> u64 {
+    let receipt = coordinator
+        .publish_group_tagged(ShardType::State, std::slice::from_ref(&mutation))
+        .expect("publish");
+    coordinator.transaction_materialized(receipt.first_lsn);
+    coordinator.sync().expect("sync");
+    let (node_id, op) = match mutation {
+        Mutation::Put {
+            node_id, payload, ..
+        } => (node_id, RunOp::Put(payload)),
+        Mutation::RemoveRecord { node_id, .. } => (node_id, RunOp::Delete),
+        Mutation::DeleteCollection { .. } => panic!("not used here"),
+    };
+    store
+        .apply(
+            node_id,
+            RunRecord {
+                lsn: receipt.last_lsn,
+                op,
+            },
+        )
+        .expect("apply");
+    receipt.last_lsn
+}
+
+fn journal_put(n: u8, v: u64) -> Mutation {
+    Mutation::Put {
+        collection_id: COLLECTION,
+        node_id: id(n),
+        payload: value(v),
+    }
+}
+
+/// Real journal reclaim, driven only by what the store says it covers, then a
+/// restart that loses the memtable.
+#[test]
+fn wal_reclaim_never_passes_the_published_coverage() {
+    let dir = TempDir::new();
+    let path = dir.0.join("journal");
+    let (journal, scan) = Journal::open_shared(&path).expect("open journal");
+    let coordinator = JournalCoordinator::new(journal, &scan);
+    let mut store = create(&dir);
+
+    commit(&coordinator, &mut store, journal_put(1, 10));
+    let flushed = commit(&coordinator, &mut store, journal_put(2, 20));
+    store.flush(flushed).expect("flush");
+
+    // These two are only in the memtable and the journal.
+    commit(&coordinator, &mut store, journal_put(3, 30));
+    commit(
+        &coordinator,
+        &mut store,
+        Mutation::RemoveRecord {
+            collection_id: COLLECTION,
+            node_id: id(1),
+        },
+    );
+
+    coordinator.report_pool_coverage(ShardType::State, store.coverage_lsn());
+    coordinator.reclaim_shared().expect("reclaim");
+    drop(store);
+
+    let mut store = reopen(&dir);
+    replay(&mut store, &path);
+    assert_eq!(read(&store, 1), None, "the unflushed delete survives");
+    assert_eq!(read(&store, 2), Some(20), "the flushed put survives");
+    assert_eq!(read(&store, 3), Some(30), "the unflushed put survives");
+
+    let scan = Journal::scan_read_only(&path).expect("scan journal");
+    assert_eq!(
+        scan.base_lsn,
+        flushed + 1,
+        "reclaim removed exactly the covered groups"
+    );
+}
+
+fn apply_all(store: &mut RunStore, writes: &[(u8, RunRecord)]) {
+    for (n, record) in writes {
+        store.apply(id(*n), record.clone()).expect("apply");
+    }
+}
+
+#[test]
+fn a_new_store_has_a_manifest_and_covers_nothing() {
+    let dir = TempDir::new();
+    let store = create(&dir);
+    assert_eq!(store.coverage_lsn(), 0, "nothing covered");
+    assert_eq!(store.run_count(), 0, "no runs");
+    drop(store);
+    assert_eq!(dir.files(), ["manifest-00000000000000000001"], "files");
+    assert_eq!(reopen(&dir).coverage_lsn(), 0, "reopen");
+    assert!(
+        matches!(
+            RunStore::create(&dir.store(), COLLECTION, 8),
+            Err(RunStoreError::NotEmpty)
+        ),
+        "create refuses an existing store"
+    );
+}
+
+#[test]
+fn open_refuses_a_directory_without_a_manifest() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.store()).expect("create directory");
+    assert!(
+        matches!(
+            RunStore::open(&dir.store(), COLLECTION, 8),
+            Err(RunStoreError::NoManifest)
+        ),
+        "no repair at open"
+    );
+    assert!(dir.files().is_empty(), "open created nothing");
+}
+
+#[test]
+fn writes_do_not_advance_coverage_until_flushed() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 5, 10);
+    assert_eq!(store.coverage_lsn(), 0, "memtable is not coverage");
+    assert!(
+        matches!(
+            store.flush(4),
+            Err(RunStoreError::UnflushedAbove {
+                through: 4,
+                newest: 5
+            })
+        ),
+        "a boundary below a held write"
+    );
+    store.flush(7).expect("flush");
+    assert_eq!(store.coverage_lsn(), 7, "covered");
+    assert_eq!(store.memtable_len(), 0, "memtable emptied");
+    assert!(
+        matches!(
+            store.flush(6),
+            Err(RunStoreError::CoverageBackwards {
+                through: 6,
+                covered: 7
+            })
+        ),
+        "coverage cannot move back"
+    );
+    // Other collections' writes move the log on; coverage must follow.
+    store.flush(20).expect("advance with nothing to write");
+    assert_eq!((store.coverage_lsn(), store.run_count()), (20, 1), "idle");
+    drop(store);
+    assert_eq!(reopen(&dir).coverage_lsn(), 20, "durable coverage");
+}
+
+#[test]
+fn newer_sources_shadow_older_ones_and_deletes_hide_values() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    put(&mut store, 2, 2, 20);
+    put(&mut store, 3, 3, 30);
+    store.flush(3).expect("flush");
+    put(&mut store, 1, 4, 11);
+    delete(&mut store, 2, 5);
+    store.flush(5).expect("flush");
+    put(&mut store, 4, 6, 40);
+
+    let ids: Vec<RunId> = [4, 3, 2, 1, 9, 3].map(id).to_vec();
+    let expected = vec![
+        Some(put_record(6, 40)),
+        Some(put_record(3, 30)),
+        Some(delete_record(5)),
+        Some(put_record(4, 11)),
+        None,
+        Some(put_record(3, 30)),
+    ];
+    assert_eq!(store.get_many(&ids).expect("get many"), expected, "batch");
+    for (wanted, expected) in ids.iter().zip(&expected) {
+        assert_eq!(&store.get(wanted).expect("get"), expected, "point");
+    }
+}
+
+#[test]
+fn covered_and_older_writes_cannot_resurrect_values() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    delete(&mut store, 1, 2);
+    store.flush(2).expect("flush");
+    store.compact().expect("compact");
+    assert_eq!(
+        store.get(&id(1)).expect("get"),
+        None,
+        "compaction dropped the delete"
+    );
+    assert_eq!(
+        store.apply(id(1), put_record(1, 10)).expect("replay"),
+        Applied::AlreadyCovered,
+        "replayed covered put"
+    );
+    assert_eq!(read(&store, 1), None, "not resurrected");
+
+    put(&mut store, 2, 9, 90);
+    assert_eq!(
+        store.apply(id(2), put_record(8, 80)).expect("older write"),
+        Applied::Superseded,
+        "older than the memtable"
+    );
+    // The later mutation of one group has the same LSN and wins.
+    put(&mut store, 2, 9, 91);
+    assert_eq!(read(&store, 2), Some(91), "later call wins");
+}
+
+#[test]
+fn compaction_keeps_values_and_coverage_and_can_empty_the_store() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    for round in 0..4_u8 {
+        let lsn = u64::from(round) + 1;
+        put(&mut store, round, lsn, lsn);
+        store.flush(lsn).expect("flush");
+    }
+    put(&mut store, 9, 5, 99);
+    store.compact().expect("compact");
+    assert_eq!((store.run_count(), store.coverage_lsn()), (1, 4), "merged");
+    assert_eq!(read(&store, 9), Some(99), "memtable untouched");
+    assert_eq!(dir.files().len(), 2, "one run and one manifest");
+
+    for round in 0..4_u8 {
+        delete(&mut store, round, 10 + u64::from(round));
+    }
+    delete(&mut store, 9, 20);
+    store.flush(20).expect("flush deletes");
+    store.compact().expect("compact to nothing");
+    assert_eq!((store.run_count(), store.coverage_lsn()), (0, 20), "empty");
+    drop(store);
+    assert_eq!(reopen(&dir).run_count(), 0, "reopen empty");
+}
+
+#[test]
+fn a_crash_during_flush_loses_nothing_after_replay() {
+    for point in [CrashAt::RunPublished, CrashAt::ManifestPublished] {
+        let dir = TempDir::new();
+        let mut store = create(&dir);
+        put(&mut store, 1, 1, 10);
+        store.flush(1).expect("flush");
+        let uncovered = [(1, delete_record(2)), (2, put_record(3, 30))];
+        apply_all(&mut store, &uncovered);
+        store.crash_at = Some(point);
+        assert!(store.flush(3).is_err(), "{point:?}: injected failure");
+        assert!(
+            matches!(store.get(&id(1)), Err(RunStoreError::Poisoned)),
+            "{point:?}: poisoned"
+        );
+        // The failed store must not have told the log to forget anything.
+        assert_eq!(store.coverage_lsn(), 1, "{point:?}: coverage unmoved");
+        drop(store);
+
+        let mut store = reopen(&dir);
+        let published = point == CrashAt::ManifestPublished;
+        assert_eq!(
+            store.coverage_lsn(),
+            if published { 3 } else { 1 },
+            "{point:?}: coverage after restart"
+        );
+        // The whole log, covered writes included.
+        apply_all(&mut store, &[(1, put_record(1, 10))]);
+        apply_all(&mut store, &uncovered);
+        assert_eq!(read(&store, 1), None, "{point:?}: delete holds");
+        assert_eq!(read(&store, 2), Some(30), "{point:?}: put holds");
+        store.flush(3).expect("flush after restart");
+        assert_eq!(
+            dir.files().len(),
+            3,
+            "{point:?}: two runs and one manifest: {:?}",
+            dir.files()
+        );
+    }
+}
+
+#[test]
+fn a_crash_during_compaction_changes_no_values() {
+    for point in [CrashAt::RunPublished, CrashAt::ManifestPublished] {
+        let dir = TempDir::new();
+        let mut store = create(&dir);
+        put(&mut store, 1, 1, 10);
+        put(&mut store, 2, 2, 20);
+        store.flush(2).expect("flush");
+        delete(&mut store, 1, 3);
+        store.flush(3).expect("flush");
+        store.crash_at = Some(point);
+        assert!(store.compact().is_err(), "{point:?}: injected failure");
+        drop(store);
+
+        let store = reopen(&dir);
+        assert_eq!(store.coverage_lsn(), 3, "{point:?}: coverage");
+        assert_eq!(read(&store, 1), None, "{point:?}: delete holds");
+        assert_eq!(read(&store, 2), Some(20), "{point:?}: value holds");
+        let runs = if point == CrashAt::ManifestPublished {
+            1
+        } else {
+            2
+        };
+        assert_eq!(store.run_count(), runs, "{point:?}: run set");
+        assert_eq!(dir.files().len(), runs + 1, "{point:?}: no leftovers");
+    }
+}
+
+#[test]
+fn open_removes_only_its_own_leftovers() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    drop(store);
+    let kept = ["notes.tmp", "run-1.run", "manifest-old"];
+    for name in kept.iter().copied().chain([
+        "run-00000000000000000002.run.tmp",
+        "manifest-00000000000000000003.tmp",
+    ]) {
+        fs::write(dir.store().join(name), b"x").expect("write file");
+    }
+    drop(reopen(&dir));
+    let mut expected: Vec<String> = kept.iter().map(ToString::to_string).collect();
+    expected.push("manifest-00000000000000000002".to_owned());
+    expected.push("run-00000000000000000001.run".to_owned());
+    expected.sort();
+    assert_eq!(dir.files(), expected, "files");
+}
+
+/// A damaged store must fail to open and keep every file for inspection.
+fn assert_open_fails_untouched(dir: &TempDir, what: &str) {
+    let before = dir.files();
+    let result = RunStore::open(&dir.store(), COLLECTION, 8);
+    assert!(result.is_err(), "{what}: opened {result:?}");
+    assert_eq!(dir.files(), before, "{what}: files changed");
+}
+
+/// Two published runs, plus a leftover temporary file that a successful open
+/// would remove.
+fn two_run_store() -> TempDir {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    put(&mut store, 2, 2, 20);
+    store.flush(2).expect("flush");
+    drop(store);
+    fs::write(dir.store().join("run-00000000000000000003.run.tmp"), b"x").expect("leftover");
+    dir
+}
+
+#[test]
+fn every_damaged_manifest_byte_fails_the_open() {
+    let dir = two_run_store();
+    let path = dir.store().join("manifest-00000000000000000003");
+    let original = fs::read(&path).expect("read manifest");
+    for position in 0..original.len() {
+        let mut damaged = original.clone();
+        damaged[position] ^= 1;
+        fs::write(&path, &damaged).expect("damage manifest");
+        assert_open_fails_untouched(&dir, &format!("byte {position}"));
+    }
+    for len in 0..original.len() {
+        fs::write(&path, &original[..len]).expect("truncate manifest");
+        assert_open_fails_untouched(&dir, &format!("length {len}"));
+    }
+}
+
+#[test]
+fn a_damaged_newest_manifest_is_not_replaced_by_an_older_one() {
+    let dir = two_run_store();
+    let older = dir.store().join("manifest-00000000000000000002");
+    // An older generation that survived because its removal failed.
+    fs::write(&older, b"anything").expect("older manifest");
+    fs::write(
+        dir.store().join("manifest-00000000000000000003"),
+        b"damaged",
+    )
+    .expect("damage newest");
+    assert_open_fails_untouched(&dir, "damaged newest");
+}
+
+#[test]
+fn missing_swapped_or_unexpected_runs_fail_the_open() {
+    let first = "run-00000000000000000001.run";
+    let second = "run-00000000000000000002.run";
+
+    let dir = two_run_store();
+    fs::remove_file(dir.store().join(first)).expect("remove run");
+    assert_open_fails_untouched(&dir, "missing run");
+
+    let dir = two_run_store();
+    fs::copy(dir.store().join(second), dir.store().join(first)).expect("swap run");
+    assert_open_fails_untouched(&dir, "another run under this name");
+
+    let dir = two_run_store();
+    fs::write(dir.store().join("run-00000000000000000004.run"), b"x").expect("future run");
+    assert_open_fails_untouched(&dir, "a run newer than the manifest");
+
+    let dir = two_run_store();
+    assert!(
+        matches!(
+            RunStore::open(&dir.store(), [9; 16], 8),
+            Err(RunStoreError::Mismatch("collection id"))
+        ),
+        "wrong collection"
+    );
+    assert!(
+        matches!(
+            RunStore::open(&dir.store(), COLLECTION, 4),
+            Err(RunStoreError::Mismatch("value length"))
+        ),
+        "wrong value length"
+    );
+}
+
+#[test]
+fn a_damaged_run_block_is_an_error_not_a_miss_or_an_older_value() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    put(&mut store, 1, 2, 11);
+    store.flush(2).expect("flush");
+    drop(store);
+    let newest = dir.store().join("run-00000000000000000002.run");
+    let mut bytes = fs::read(&newest).expect("read run");
+    bytes[64] ^= 1; // the first entry
+    fs::write(&newest, &bytes).expect("damage block");
+
+    let mut store = reopen(&dir);
+    assert!(store.get(&id(1)).is_err(), "point read");
+    assert!(store.get_many(&[id(1)]).is_err(), "batch read");
+    assert!(store.compact().is_err(), "compaction");
+}
+
+/// Random writes, flushes, compactions and restarts, checked against a map.
+#[test]
+fn matches_a_map_through_flushes_compactions_and_restarts() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    let mut model: HashMap<u8, u64> = HashMap::new();
+    let mut uncovered: Vec<(u8, RunRecord)> = Vec::new();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let (mut flushes, mut compactions, mut restarts) = (0, 0, 0);
+    for lsn in 1..=3_000_u64 {
+        let n = u8::try_from(next() % 24).expect("small id");
+        let record = if next() % 4 == 0 {
+            model.remove(&n);
+            delete_record(lsn)
+        } else {
+            model.insert(n, lsn);
+            put_record(lsn, lsn)
+        };
+        store.apply(id(n), record.clone()).expect("apply");
+        uncovered.push((n, record));
+        match next() % 20 {
+            0 => {
+                store.flush(lsn).expect("flush");
+                uncovered.clear();
+                flushes += 1;
+            }
+            1 => {
+                store.compact().expect("compact");
+                compactions += 1;
+            }
+            2 => {
+                drop(store);
+                store = reopen(&dir);
+                apply_all(&mut store, &uncovered);
+                restarts += 1;
+            }
+            _ => continue,
+        }
+        let ids: Vec<RunId> = (0..24).map(id).collect();
+        let found = store.get_many(&ids).expect("get many");
+        for (n, found) in (0..24_u8).zip(found) {
+            let found = found.and_then(|record| match record.op {
+                RunOp::Put(bytes) => Some(u64::from_be_bytes(bytes.try_into().expect("width"))),
+                RunOp::Delete => None,
+            });
+            assert_eq!(found, model.get(&n).copied(), "id {n} after LSN {lsn}");
+        }
+    }
+    assert!(
+        flushes > 50 && compactions > 50 && restarts > 50,
+        "each path ran: {flushes} {compactions} {restarts}"
+    );
+}

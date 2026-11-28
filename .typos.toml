@@ -1,6 +1,8 @@
 [default.extend-words]
 mis = "mis"
 ede = "ede"
+# "ab" / "ba" name the two argument orders in sorted-run merge tests, not a typo.
+ba = "ba"
 
 [files]
 extend-exclude = ["mtxdb-cli/tests/fixtures/*.jsonl"]

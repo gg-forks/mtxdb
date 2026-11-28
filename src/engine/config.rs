@@ -41,8 +41,8 @@ pub struct RuntimeConfig {
     pub txn_stage_limit_bytes: usize,
     /// Enable the opt-in read-path counters and latency accounting.
     pub stats_enabled: bool,
-    /// Serve single-record reads from a separate random-advised mapping, in
-    /// every pool the config opens. See
+    /// Serve point reads, including `get_many` candidates, from a separate
+    /// random-advised mapping in every pool the config opens. See
     /// [`crate::packfile::storage::PackfileStorage::set_point_random_mmap`].
     /// Setting a read-plan policy afterwards replaces this value.
     pub point_random_mmap: bool,
