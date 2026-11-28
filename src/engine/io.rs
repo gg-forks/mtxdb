@@ -208,6 +208,56 @@ pub(crate) fn advise_sequential(file: &File) {
     }
 }
 
+/// Tell the kernel that this descriptor's reads are scattered random lookups,
+/// which suppresses the sequential readahead that otherwise multiplies every
+/// small positioned read into a megabyte of I/O on a spinning disk.
+pub(crate) fn advise_random(file: &File) {
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_RANDOM: i32 = 1;
+        // SAFETY: the descriptor is valid for the duration of the call; the
+        // function is an advisory hint and does not affect correctness.
+        let _ = unsafe { posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+    }
+}
+
+/// Ask the kernel to begin filling the page cache for a range that is about to
+/// be read, so a batch of coalesced reads is queued together instead of one
+/// seek at a time.
+pub(crate) fn advise_willneed(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_WILLNEED: i32 = 3;
+        let Ok(offset) = i64::try_from(offset) else {
+            return;
+        };
+        let Ok(len) = i64::try_from(len) else {
+            return;
+        };
+        // SAFETY: the descriptor is valid for the duration of the call; the
+        // function is an advisory hint and does not affect correctness.
+        let _ = unsafe { posix_fadvise(file.as_raw_fd(), offset, len, POSIX_FADV_WILLNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len);
+    }
+}
+
 /// Open a file for pack scanning with the platform's sequential-read hint.
 ///
 /// # Errors

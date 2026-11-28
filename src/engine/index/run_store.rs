@@ -703,7 +703,8 @@ impl RunStore {
 
     /// Publish the exact state of every id at LSN `through` and advance
     /// coverage to it. For an id overwritten after the boundary, the newest
-    /// version at or below it comes from [`Self::older`], so a durable write
+    /// version at or below it comes from history retained by
+    /// [`crate::engine::index::run_store::RunStore::apply`], so a durable write
     /// is never dropped because a newer one is still only in the log. Entries
     /// newer than `through` stay live in the memtable.
     ///
@@ -725,20 +726,39 @@ impl RunStore {
         // source irrelevant to this snapshot.
         let effective_clear = self.pending_clears.range(..=through).next_back().copied();
         let min_lsn = effective_clear.unwrap_or(0);
+        // Move entries out rather than cloning the whole memtable: a flush is
+        // often the largest allocation in the process, and it is supposed to
+        // cap memory, not double it.
         let mut flushable = BTreeMap::new();
-        for (id, latest) in &self.memtable {
-            let at_boundary = if latest.lsn <= through {
-                Some(latest)
-            } else {
-                self.older
-                    .get(id)
-                    .and_then(|history| history.iter().rev().find(|record| record.lsn <= through))
-            };
-            if let Some(record) = at_boundary.filter(|record| record.lsn >= min_lsn) {
-                flushable.insert(*id, record.clone());
+        let mut keep = BTreeMap::new();
+        let mut discarded = Vec::new();
+        for (id, latest) in std::mem::take(&mut self.memtable) {
+            if latest.lsn <= through {
+                if latest.lsn >= min_lsn {
+                    flushable.insert(id, latest);
+                } else {
+                    // Hidden by a pending collection delete. Restore it only
+                    // if the publication fails: the store is poisoned then and
+                    // the log will replay it anyway.
+                    discarded.push((id, latest));
+                }
+                continue;
             }
+            // A newer write stays live; publish the version that was durable
+            // at the boundary, if any. Only this rare overwritten case clones.
+            if let Some(record) = self
+                .older
+                .get(&id)
+                .and_then(|history| history.iter().rev().find(|record| record.lsn <= through))
+            {
+                if record.lsn >= min_lsn {
+                    flushable.insert(id, record.clone());
+                }
+            }
+            keep.insert(id, latest);
         }
         if effective_clear.is_none() && flushable.is_empty() && through == covered {
+            self.memtable = keep;
             return Ok(());
         }
         let result = self.publish_flush(through, effective_clear, &flushable);
@@ -750,7 +770,7 @@ impl RunStore {
                         let _ = fs::remove_file(run_path(&self.dir, row.number));
                     }
                 }
-                self.memtable.retain(|_, record| record.lsn > through);
+                self.memtable = keep;
                 self.older.retain(|_, history| {
                     history.retain(|record| record.lsn > through);
                     !history.is_empty()
@@ -759,6 +779,11 @@ impl RunStore {
                 Ok(())
             }
             Err(error) => {
+                keep.extend(flushable);
+                for (id, record) in discarded {
+                    keep.insert(id, record);
+                }
+                self.memtable = keep;
                 self.poisoned = true;
                 Err(error)
             }

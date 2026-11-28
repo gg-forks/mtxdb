@@ -618,7 +618,12 @@ fn record_zero_selects(selects: &mut Vec<u64>, first_rank: u64, start: u64, coun
 /// disk.
 #[derive(Debug)]
 pub struct SortedRun {
+    /// Lookup descriptor, advised random: point reads must not drag in
+    /// readahead on a spinning disk.
     file: File,
+    /// A second descriptor, advised sequential, used only by [`Self::entries`]
+    /// and merges so compaction keeps full streaming throughput.
+    sequential: File,
     collection_id: [u8; 16],
     shape: Shape,
     entry_count: u64,
@@ -648,6 +653,9 @@ impl SortedRun {
         use SortedRunError::Corrupt;
 
         let file = File::open(path)?;
+        crate::io::advise_random(&file);
+        let sequential = File::open(path)?;
+        crate::io::advise_sequential(&sequential);
         let file_len = file.metadata()?.len();
         if file_len < HEADER_LEN as u64 {
             return Err(Corrupt("shorter than the header"));
@@ -710,6 +718,7 @@ impl SortedRun {
 
         let mut run = Self {
             file,
+            sequential,
             collection_id,
             shape,
             entry_count,
@@ -949,6 +958,10 @@ impl SortedRun {
     }
 
     fn read_slots(&self, slots: Range<u64>) -> Result<Vec<u8>, SortedRunError> {
+        self.read_slots_on(&self.file, slots)
+    }
+
+    fn read_slots_on(&self, file: &File, slots: Range<u64>) -> Result<Vec<u8>, SortedRunError> {
         let stride = self.shape.stride() as u64;
         let len = slots.end.saturating_sub(slots.start).saturating_mul(stride);
         let mut bytes = vec![0_u8; usize::try_from(len).expect("read length fits")];
@@ -956,7 +969,7 @@ impl SortedRun {
             .start
             .saturating_mul(stride)
             .saturating_add(HEADER_LEN as u64);
-        read_exact_at(&self.file, &mut bytes, offset)?;
+        read_exact_at(file, &mut bytes, offset)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         Ok(bytes)
     }
@@ -1082,6 +1095,7 @@ impl SortedRun {
         wanted.sort_unstable_by_key(|(slots, _)| (slots.start, slots.end));
 
         let stride = self.shape.stride() as u64;
+        let mut groups: Vec<(Range<u64>, usize, usize)> = Vec::new();
         let mut first = 0;
         while first < wanted.len() {
             let start = wanted[first].0.start;
@@ -1100,14 +1114,31 @@ impl SortedRun {
                 end = end.max(slots.end);
                 next = next.saturating_add(1);
             }
-            let bytes = self.read_slots(start..end)?;
+            groups.push((start..end, first, next));
+            first = next;
+        }
+        // Ask for every joined range before reading any of them, so a batch
+        // presents one queue of I/O instead of a seek per coalesced group.
+        for (range, _, _) in &groups {
+            let len = range.end.saturating_sub(range.start).saturating_mul(stride);
+            crate::io::advise_willneed(
+                &self.file,
+                range
+                    .start
+                    .saturating_mul(stride)
+                    .saturating_add(HEADER_LEN as u64),
+                len,
+            );
+        }
+        for (range, first, next) in groups {
+            let start = range.start;
+            let bytes = self.read_slots(range)?;
             for (slots, position) in &wanted[first..next] {
                 let skip =
                     usize::try_from(slots.start.saturating_sub(start).saturating_mul(stride))
                         .expect("offset within the read");
                 results[*position] = self.scan(&ids[*position], slots.clone(), &bytes[skip..])?;
             }
-            first = next;
         }
         Ok(results)
     }
@@ -1117,6 +1148,7 @@ impl SortedRun {
     pub fn entries(&self) -> RunEntries<'_> {
         RunEntries {
             run: self,
+            sequential: &self.sequential,
             slot: 0,
             bit: 0,
             bucket: 0,
@@ -1183,6 +1215,9 @@ impl SortedRun {
 #[derive(Debug)]
 pub struct RunEntries<'a> {
     run: &'a SortedRun,
+    /// The sequential-advised descriptor; iteration must not disturb the
+    /// random hint on the lookup descriptor.
+    sequential: &'a File,
     slot: u64,
     /// Next bitmap position, and the bucket it belongs to.
     bit: u64,
@@ -1210,7 +1245,7 @@ impl RunEntries<'_> {
                 .slot
                 .saturating_add(ITER_CHUNK)
                 .min(self.run.entry_count);
-            self.chunk = self.run.read_slots(self.slot..end)?;
+            self.chunk = self.run.read_slots_on(self.sequential, self.slot..end)?;
             self.chunk_start = self.slot;
             at = 0;
         }
