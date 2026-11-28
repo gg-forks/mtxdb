@@ -64,6 +64,13 @@ pub struct PoolPolicy {
     /// only for workloads whose own durability schedule already ends in a
     /// sync, such as a bulk import.
     pub append_policy: crate::shard::AppendPolicy,
+    /// Keep one collection of this pool in sorted runs instead of packs.
+    ///
+    /// `None` (the default) writes every collection to packs. Setting it makes
+    /// the pool authoritative from runs for that collection: open fails closed
+    /// if the run store is missing over existing data, reads do not fall back
+    /// to packs, and the shared log may only reclaim what the runs cover.
+    pub run_collection: Option<crate::packfile::storage::RunCollectionConfig>,
 }
 
 impl Default for PoolPolicy {
@@ -74,6 +81,7 @@ impl Default for PoolPolicy {
             ordering: crate::record_class::OrderingPolicy::None,
             max_shard_bytes: None,
             append_policy: crate::shard::AppendPolicy::Eager,
+            run_collection: None,
         }
     }
 }

@@ -46,6 +46,7 @@ mod repack;
 // Not attached to the pool yet; the allow goes when it is.
 #[allow(dead_code)]
 mod runs;
+pub use runs::RunCollectionConfig;
 mod scan;
 pub use removal::{RemovalCounts, RemovalStats};
 

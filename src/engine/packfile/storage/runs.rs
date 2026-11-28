@@ -24,11 +24,11 @@ const RUNS_DIR: &str = "runs";
 
 /// The one collection of a pool whose values live in sorted runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RunCollectionConfig {
+pub struct RunCollectionConfig {
     /// The collection kept out of the packs.
-    pub(crate) collection_id: [u8; 16],
+    pub collection_id: [u8; 16],
     /// The width of every value in it.
-    pub(crate) value_len: u16,
+    pub value_len: u16,
 }
 
 /// What the pool and the shared log know at open, before any run store is
