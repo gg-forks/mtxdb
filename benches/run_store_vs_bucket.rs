@@ -12,8 +12,8 @@
 //!
 //! The comparison is deliberately fair:
 //!
-//! - A bucket hit is `BucketIndex::lookup` plus the same 29-byte record read a
-//!   packfile-backed hit pays, from a pack file opened `POSIX_FADV_RANDOM`.
+//! - A bucket hit is `BucketIndex::lookup` plus the same 33-byte entry read a
+//!   run hit pays, from a pack file opened `POSIX_FADV_RANDOM`.
 //! - Point samples and batches draw distinct ids, and only whole batches are
 //!   timed, so a warm repeated key cannot dominate a result.
 //! - Store memory comes from a fresh child process that only opens the store,
@@ -38,8 +38,11 @@ use rustix::fs::{fadvise, Advice};
 
 const COLLECTION: [u8; 16] = [0x5a; 16];
 const VALUE_LEN: u16 = 8;
-/// One pack record: the value plus the frame overhead the real read pays.
-const RECORD_LEN: usize = 29;
+/// Bytes in one run entry with an 8-byte value: a 12-byte id suffix, an 8-byte
+/// LSN, a 1-byte kind, the 8-byte value and a 4-byte CRC. A 13-byte suffix
+/// (when the bucket and tag leave 97 bits) makes it 34; the baseline uses the
+/// smaller figure for all run shapes so it cannot understate the comparison.
+const RECORD_LEN: usize = 33;
 const POINT_SAMPLES: usize = 10_000;
 const BATCHES: usize = 200;
 const BATCH_SIZES: [usize; 4] = [1, 8, 64, 256];
@@ -338,6 +341,278 @@ fn measure_batch(store: &RunStore, ids: &[RunId], batch: usize) -> (f64, f64, Io
     )
 }
 
+/// A bench-local copy of `SortedRun::open` that omits the eager tag-order scan.
+///
+/// Production `open()` must always scan: a lookup narrows its search with the
+/// tag bounds, so unsorted tags could hide a live id without reading any entry,
+/// and the metadata checksum cannot prove the writer sorted them. This copy
+/// exists only to price that scan. Keep it in step with
+/// `src/engine/index/sorted_run.rs` if the on-disk format changes.
+mod fast_open {
+    use std::fs::{self, File};
+    use std::hint::black_box;
+    use std::io;
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+
+    const HEADER_LEN: usize = 64;
+    const CRC_AT: usize = 56;
+    const ID_LEN: usize = 16;
+    const ENTRY_CRC_LEN: usize = 4;
+    const MAX_VALUE_LEN: u16 = 1024;
+    const MAX_BUCKET_BITS: u32 = 28;
+    const SELECT_STRIDE: u64 = 256;
+    const MAGIC: [u8; 8] = *b"MTXRUN01";
+    const VERSION: u32 = 1;
+
+    #[derive(Clone, Copy)]
+    struct Shape {
+        bucket_bits: u32,
+        tag_bits: u32,
+        value_len: u16,
+    }
+
+    impl Shape {
+        fn rest_bits(self) -> u32 {
+            128_u32
+                .saturating_sub(self.bucket_bits)
+                .saturating_sub(self.tag_bits)
+        }
+
+        fn suffix_len(self) -> usize {
+            self.rest_bits().div_ceil(8) as usize
+        }
+
+        fn tag_len(self) -> usize {
+            (self.tag_bits / 8) as usize
+        }
+
+        fn stride(self) -> usize {
+            self.suffix_len()
+                .saturating_add(8 + 1 + ENTRY_CRC_LEN)
+                .saturating_add(usize::from(self.value_len))
+        }
+
+        fn buckets(self) -> u64 {
+            1_u64 << self.bucket_bits
+        }
+    }
+
+    /// Open every `*.run` in `dir` the way `RunStore::open` does, minus the
+    /// tag-order pass, and return the total entry count as a sanity check.
+    pub(crate) fn open_store(dir: &Path) -> io::Result<u64> {
+        let mut entries = 0_u64;
+        for item in fs::read_dir(dir)? {
+            let path = item?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("run") {
+                continue;
+            }
+            entries = entries.saturating_add(open_run(&path)?);
+        }
+        Ok(entries)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_run(path: &Path) -> io::Result<u64> {
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < HEADER_LEN as u64 {
+            return corrupt("shorter than the header");
+        }
+        let mut header = [0_u8; HEADER_LEN];
+        file.read_exact_at(&mut header, 0)?;
+        if header[0..8] != MAGIC {
+            return corrupt("magic");
+        }
+        if le_u32(&header[8..12]) != VERSION {
+            return corrupt("version");
+        }
+        let shape = Shape {
+            value_len: le_u16(&header[12..14]),
+            bucket_bits: le_u32(&header[16..20]),
+            tag_bits: le_u32(&header[20..24]),
+        };
+        let entry_count = le_u64(&header[24..32]);
+        let meta_offset = le_u64(&header[32..40]);
+        let meta_len = le_u64(&header[40..48]);
+        if le_u16(&header[14..16]) != 0 || le_u32(&header[60..64]) != 0 {
+            return corrupt("reserved field");
+        }
+        if shape.value_len == 0
+            || shape.value_len > MAX_VALUE_LEN
+            || shape.bucket_bits > MAX_BUCKET_BITS
+            || !matches!(shape.tag_bits, 8 | 16)
+            || entry_count == 0
+        {
+            return corrupt("header parameters");
+        }
+        let data_end = entry_count
+            .checked_mul(shape.stride() as u64)
+            .and_then(|len| len.checked_add(HEADER_LEN as u64));
+        if data_end != Some(meta_offset) || meta_offset.checked_add(meta_len) != Some(file_len) {
+            return corrupt("metadata bounds");
+        }
+        let bitmap_bits = entry_count.saturating_add(shape.buckets());
+        let word_count = bitmap_bits.div_ceil(64);
+        let expected_meta_len = entry_count
+            .checked_mul(shape.tag_len() as u64)
+            .and_then(|tags| tags.checked_add(word_count.saturating_mul(8)))
+            .and_then(|len| len.checked_add(ID_LEN as u64));
+        if expected_meta_len != Some(meta_len) {
+            return corrupt("metadata length");
+        }
+        let meta_len = usize::try_from(meta_len).map_err(|_| invalid("metadata length"))?;
+        let bitmap_words = usize::try_from(word_count).map_err(|_| invalid("metadata length"))?;
+        let mut meta = vec![0_u8; meta_len];
+        file.read_exact_at(&mut meta, meta_offset)?;
+
+        let mut zeroed = header;
+        zeroed[CRC_AT..CRC_AT + 4].fill(0);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&zeroed);
+        hasher.update(&meta);
+        if hasher.finalize() != le_u32(&header[CRC_AT..CRC_AT + 4]) {
+            return corrupt("metadata checksum");
+        }
+
+        let mut selects: Vec<u64> = Vec::with_capacity(
+            usize::try_from(shape.buckets().div_ceil(SELECT_STRIDE)).unwrap_or(0),
+        );
+        let (mut entries, mut zeros) = (0_u64, 0_u64);
+        let words = bitmap_words as u64;
+        let mut word_index = 0_u64;
+        while word_index < words {
+            let word_start = word_index.saturating_mul(64);
+            if word_start >= bitmap_bits {
+                break;
+            }
+            let bits_in_word = bitmap_bits.saturating_sub(word_start).min(64);
+            let mask = if bits_in_word == 64 {
+                u64::MAX
+            } else {
+                let shift = u32::try_from(bits_in_word).expect("bits fit u32");
+                1_u64
+                    .checked_shl(shift)
+                    .expect("partial word shifts by less than 64")
+                    .saturating_sub(1)
+            };
+            let Some(word) = word_at(&meta, usize::try_from(word_index).expect("word fits")) else {
+                return corrupt("bitmap length");
+            };
+            let mut remaining = word & mask;
+            let mut cursor = 0_u64;
+            loop {
+                if remaining == 0 {
+                    if cursor < bits_in_word {
+                        zeros = zeros.saturating_add(record_zero_selects(
+                            &mut selects,
+                            zeros,
+                            word_start.saturating_add(cursor),
+                            bits_in_word.saturating_sub(cursor),
+                        ));
+                    }
+                    break;
+                }
+                let offset = u64::from(remaining.trailing_zeros());
+                if offset > cursor {
+                    zeros = zeros.saturating_add(record_zero_selects(
+                        &mut selects,
+                        zeros,
+                        word_start.saturating_add(cursor),
+                        offset.saturating_sub(cursor),
+                    ));
+                }
+                if entries == entry_count {
+                    return corrupt("bitmap entry count");
+                }
+                entries = entries.saturating_add(1);
+                remaining &= remaining.saturating_sub(1);
+                cursor = offset.saturating_add(1);
+            }
+            word_index = word_index.saturating_add(1);
+        }
+
+        let ends_closed = bitmap_bits
+            .checked_sub(1)
+            .is_some_and(|last| !bit(&meta, bitmap_words, last));
+        let split = usize::try_from(bitmap_bits / 64).expect("word offset fits");
+        let tail = bitmap_bits % 64;
+        let mut padding_clear =
+            tail == 0 || word_at(&meta, split).is_none_or(|word| word & (u64::MAX << tail) == 0);
+        if padding_clear {
+            let after = if tail == 0 {
+                split
+            } else {
+                split.saturating_add(1)
+            };
+            padding_clear = (after..bitmap_words)
+                .all(|index| word_at(&meta, index).is_some_and(|word| word == 0));
+        }
+        if entries != entry_count || zeros != shape.buckets() || !ends_closed || !padding_clear {
+            return corrupt("bitmap shape");
+        }
+        // Keep the select construction: it is part of the real open, so it
+        // must be part of the comparison.
+        black_box(&selects);
+        Ok(entry_count)
+    }
+
+    fn word_at(meta: &[u8], index: usize) -> Option<u64> {
+        let start = ID_LEN.checked_add(index.checked_mul(8)?)?;
+        let bytes = meta.get(start..start.checked_add(8)?)?;
+        Some(u64::from_le_bytes(
+            bytes.try_into().expect("eight-byte bitmap word"),
+        ))
+    }
+
+    fn bit(meta: &[u8], words: usize, position: u64) -> bool {
+        usize::try_from(position / 64)
+            .ok()
+            .filter(|word| *word < words)
+            .and_then(|word| word_at(meta, word))
+            .is_some_and(|word| word >> (position % 64) & 1 == 1)
+    }
+
+    fn record_zero_selects(selects: &mut Vec<u64>, first_rank: u64, start: u64, count: u64) -> u64 {
+        if count == 0 {
+            return 0;
+        }
+        let remainder = first_rank
+            .checked_rem(SELECT_STRIDE)
+            .expect("nonzero stride");
+        let mut offset = if remainder == 0 {
+            0
+        } else {
+            SELECT_STRIDE.saturating_sub(remainder)
+        };
+        while offset < count {
+            selects.push(start.saturating_add(offset));
+            offset = offset.saturating_add(SELECT_STRIDE);
+        }
+        count
+    }
+
+    fn le_u16(bytes: &[u8]) -> u16 {
+        u16::from_le_bytes(bytes.try_into().expect("two-byte field"))
+    }
+
+    fn le_u32(bytes: &[u8]) -> u32 {
+        u32::from_le_bytes(bytes.try_into().expect("four-byte field"))
+    }
+
+    fn le_u64(bytes: &[u8]) -> u64 {
+        u64::from_le_bytes(bytes.try_into().expect("eight-byte field"))
+    }
+
+    fn invalid(what: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, what)
+    }
+
+    fn corrupt<T>(what: &'static str) -> io::Result<T> {
+        Err(invalid(what))
+    }
+}
+
 /// Child mode: open the store in a fresh process and report its memory.
 fn open_only(dir: &Path) {
     let runs = env::var("MTXDB_RUN_BENCH_RUNS").unwrap_or_else(|_| "?".to_owned());
@@ -498,14 +773,17 @@ fn main() {
         evict(&store_dir);
         memory_probe(&store_dir, runs);
 
-        // The same open with the eager tag-order scan skipped, so its cost is
-        // visible next to the validated path rather than inferred.
+        // A bench-local open that skips only the tag-order scan, so the scan's
+        // cost is visible next to the validated path rather than inferred.
         evict(&store_dir);
         let fast_started = Instant::now();
-        let fast = RunStore::open_with_validation(&store_dir, COLLECTION, VALUE_LEN, false)
-            .expect("open run store without the tag scan");
+        let fast_entries = fast_open::open_store(&store_dir).expect("open without the tag scan");
         let fast_elapsed = fast_started.elapsed();
-        drop(fast);
+        assert_eq!(
+            fast_entries,
+            u64::try_from(n).expect("entry count fits u64"),
+            "the bench-local open saw {fast_entries} entries"
+        );
         println!(
             "BENCH run_open_fast runs={runs} open_ms={:.2}",
             micros(fast_elapsed) / 1000.0,

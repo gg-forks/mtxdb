@@ -398,25 +398,15 @@ impl RunStore {
     /// # Errors
     /// Returns [`RunStoreError::NoManifest`], [`RunStoreError::Corrupt`],
     /// [`RunStoreError::Mismatch`], a run error or an I/O error.
+    ///
+    /// Every run's tag order is checked here on purpose: a lookup narrows its
+    /// search with the tag bounds, so unsorted tags could make an existing id
+    /// look absent without reading any entry, and the metadata checksum cannot
+    /// prove the tags were sorted when written.
     pub fn open(
         dir: &Path,
         collection_id: [u8; 16],
         value_len: u16,
-    ) -> Result<Self, RunStoreError> {
-        Self::open_with_validation(dir, collection_id, value_len, true)
-    }
-
-    /// [`Self::open`], optionally skipping each run's eager tag-order scan.
-    /// The manifest rows, run headers and metadata checksums are still checked;
-    /// only the pass that re-checks tag order across every entry is skipped.
-    ///
-    /// # Errors
-    /// As [`Self::open`].
-    pub fn open_with_validation(
-        dir: &Path,
-        collection_id: [u8; 16],
-        value_len: u16,
-        validate_tags: bool,
     ) -> Result<Self, RunStoreError> {
         use RunStoreError::{Corrupt, Mismatch};
 
@@ -438,7 +428,7 @@ impl RunStore {
         }
         let mut runs = Vec::with_capacity(manifest.runs.len());
         for row in &manifest.runs {
-            let run = SortedRun::open_with_validation(&run_path(dir, row.number), validate_tags)?;
+            let run = SortedRun::open(&run_path(dir, row.number))?;
             if run.collection_id() != collection_id
                 || run.value_len() != value_len
                 || RunRow::describe(row.number, &run) != *row
@@ -794,9 +784,17 @@ impl RunStore {
                 Ok(())
             }
             Err(error) => {
-                keep.extend(flushable);
+                // The store is poisoned: `get`, `get_many`, `iter_live`,
+                // `flush` and `apply` all refuse from here, and a reopen starts
+                // from the last published manifest plus log replay. Restore the
+                // moved entries only so the dropped `memtable` is not silently
+                // lost, and never overwrite a newer in-memory version with the
+                // older boundary version that was only staged for the run.
+                for (id, record) in flushable {
+                    keep.entry(id).or_insert(record);
+                }
                 for (id, record) in discarded {
-                    keep.insert(id, record);
+                    keep.entry(id).or_insert(record);
                 }
                 self.memtable = keep;
                 self.poisoned = true;

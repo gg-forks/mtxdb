@@ -83,8 +83,9 @@ const MAX_SCAN: u64 = 64;
 const COALESCE_GAP: u64 = 4096;
 /// Largest joined batch read, in bytes.
 const MAX_READ: u64 = 256 * 1024;
-/// Entries read at a time while iterating.
-const ITER_CHUNK: u64 = 256;
+/// Target bytes for one sequential iteration read. Chunking by bytes, not
+/// slots, keeps a run with a large value from reading megabytes at a time.
+const ITER_CHUNK_BYTES: u64 = 128 * 1024;
 
 /// Identity of an entry.
 pub type RunId = [u8; ID_LEN];
@@ -649,27 +650,22 @@ impl SortedRun {
     ///
     /// # Panics
     /// Does not panic: the fixed-width conversions follow the length checks.
+    ///
+    /// The eager tag-order scan is part of open on purpose: [`Self::get`]
+    /// narrows a search with the tag bounds, so unsorted tags could make it
+    /// report an existing id as missing **without reading any entry**. The
+    /// metadata checksum proves the bytes are the ones the writer stored, not
+    /// that the writer sorted them. The benchmark keeps its own copy of this
+    /// open for measuring the scan's cost; the library never skips it.
     pub fn open(path: &Path) -> Result<Self, SortedRunError> {
-        Self::open_with_validation(path, true)
-    }
-
-    /// [`Self::open`], optionally skipping the eager per-entry tag-order scan.
-    ///
-    /// The metadata checksum still authenticates every index byte, and reads
-    /// verify each bucket they touch, so the scan only re-checks an invariant
-    /// this crate's writer already guarantees. Skipping it is a measured
-    /// trade, not a format change.
-    ///
-    /// # Errors
-    /// As [`Self::open`].
-    ///
-    /// # Panics
-    /// Does not panic: the fixed-width conversions follow the length checks.
-    pub fn open_with_validation(path: &Path, validate_tags: bool) -> Result<Self, SortedRunError> {
         use SortedRunError::Corrupt;
 
         let file = File::open(path)?;
-        crate::io::advise_random(&file);
+        // Deliberately *not* advised random yet: `RANDOM` sets `FMODE_RANDOM`
+        // on the file description, which also turns off sequential page-fault
+        // readahead for mappings of this descriptor. The checksum and
+        // `index_bitmap` below fault the metadata tail in sequentially, so the
+        // advice goes on only after they have run.
         let sequential = File::open(path)?;
         crate::io::advise_sequential(&sequential);
         let file_len = file.metadata()?.len();
@@ -726,6 +722,11 @@ impl SortedRun {
             .checked_add(bitmap_words.saturating_mul(8))
             .ok_or(Corrupt("metadata length"))?;
         let meta = map_metadata(&file, meta_offset, meta_len)?;
+        // Open walks the whole mapping twice (checksum, then bitmap scan).
+        // Ask for one sequential prefetch instead of letting each fault pull a
+        // readahead window past the mapping; at eight runs that overshoot was
+        // 3.5x the metadata size.
+        let _ = meta.advise(memmap2::Advice::WillNeed);
         if meta_crc(&header, &meta) != le_u32(&header[CRC_AT..CRC_AT + 4]) {
             return Err(Corrupt("metadata checksum"));
         }
@@ -750,7 +751,11 @@ impl SortedRun {
             ),
             reads: AtomicU64::new(0),
         };
-        run.index_bitmap(bitmap_bits, validate_tags)?;
+        run.index_bitmap(bitmap_bits)?;
+        // The metadata mapping has been faulted in sequentially. From here the
+        // descriptor is used for scattered point reads, so suppress readahead
+        // on it (and on the mapping, which shares this file description).
+        crate::io::advise_random(&run.file);
         Ok(run)
     }
 
@@ -773,17 +778,11 @@ impl SortedRun {
     }
 
     /// Check the bitmap against the header, check that tags rise within each
-    /// bucket, and remember the select positions.
-    /// Validate the bitmap and remember one select position per
-    /// [`SELECT_STRIDE`] zeros.
+    /// bucket, and remember one select position per [`SELECT_STRIDE`] zeros.
     ///
     /// Scan whole words, not bits: a 10M-entry run has ~27M bitmap positions,
     /// and a per-bit loop makes every cold open pay for all of them.
-    fn index_bitmap(
-        &mut self,
-        bitmap_bits: u64,
-        validate_tags: bool,
-    ) -> Result<(), SortedRunError> {
+    fn index_bitmap(&mut self, bitmap_bits: u64) -> Result<(), SortedRunError> {
         use SortedRunError::Corrupt;
 
         let (mut entries, mut zeros) = (0_u64, 0_u64);
@@ -837,13 +836,11 @@ impl SortedRun {
                 if entries == self.entry_count {
                     return Err(Corrupt("bitmap entry count"));
                 }
-                if validate_tags {
-                    let tag = self.tag(entries);
-                    if previous_tag.is_some_and(|previous| previous > tag) {
-                        return Err(Corrupt("tag order"));
-                    }
-                    previous_tag = Some(tag);
+                let tag = self.tag(entries);
+                if previous_tag.is_some_and(|previous| previous > tag) {
+                    return Err(Corrupt("tag order"));
                 }
+                previous_tag = Some(tag);
                 entries = entries.saturating_add(1);
                 remaining &= remaining.saturating_sub(1);
                 cursor = offset.saturating_add(1);
@@ -1263,9 +1260,14 @@ impl RunEntries<'_> {
             .expect("chunk offset fits")
             .saturating_mul(stride);
         if at >= self.chunk.len() {
+            let bytes_per_entry = u64::try_from(stride).expect("stride fits u64").max(1);
+            let per_chunk = ITER_CHUNK_BYTES
+                .checked_div(bytes_per_entry)
+                .unwrap_or(1)
+                .max(1);
             let end = self
                 .slot
-                .saturating_add(ITER_CHUNK)
+                .saturating_add(per_chunk.max(1))
                 .min(self.run.entry_count);
             self.chunk = self.run.read_slots_on(self.sequential, self.slot..end)?;
             self.chunk_start = self.slot;
