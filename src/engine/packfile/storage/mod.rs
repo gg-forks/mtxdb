@@ -43,6 +43,9 @@ mod open;
 mod recovery;
 mod removal;
 mod repack;
+// Not attached to the pool yet; the allow goes when it is.
+#[allow(dead_code)]
+mod runs;
 mod scan;
 pub use removal::{RemovalCounts, RemovalStats};
 
