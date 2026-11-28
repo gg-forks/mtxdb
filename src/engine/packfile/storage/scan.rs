@@ -13,7 +13,7 @@ use super::{
 };
 
 /// Overlay puts, removed ids, and whether the collection was deleted.
-type ScanOverlay = (HashMap<NodeId, NodeData>, HashSet<NodeId>, bool);
+pub(super) type ScanOverlay = (HashMap<NodeId, NodeData>, HashSet<NodeId>, bool);
 
 impl PackfileStorage {
     /// Stream every live record of one collection from a single consistent
@@ -67,10 +67,12 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         binding: &RunBinding,
     ) -> Result<CollectionScan<'_>, StorageError> {
-        // Runs first: the overlay read afterwards is at least as new for every
-        // id it holds, so letting it win cannot restore an older value.
+        // Runs first. Only overlay entries newer than the runs' coverage may
+        // override them: a reader's overlay starts at its pack checkpoint,
+        // which can lag the runs, so older entries there already live in the
+        // runs and may precede a newer run record for the same id.
         let durable = binding.live_entries()?;
-        let (puts, removes, deleted) = self.scan_overlay(collection_id)?;
+        let (puts, removes, deleted) = self.scan_overlay(collection_id, binding.covered_lsn())?;
         let mut work: Vec<ScanWork> = if deleted {
             Vec::new()
         } else {
@@ -368,25 +370,43 @@ impl PackfileStorage {
     /// Snapshot the read-committed overlay once: committed-but-unflushed puts
     /// and removes, plus the per-collection delete boundary a reader's stale
     /// state may not yet cover.
-    fn scan_overlay(&self, collection_id: &[u8; 16]) -> Result<ScanOverlay, StorageError> {
+    ///
+    /// Entries at or below `above_lsn` are dropped. A read-only handle's
+    /// overlay starts at its pack checkpoint, which can lag the runs, so those
+    /// entries are already in the runs and must not shadow a newer run record.
+    pub(super) fn scan_overlay(
+        &self,
+        collection_id: &[u8; 16],
+        above_lsn: u64,
+    ) -> Result<ScanOverlay, StorageError> {
         let guard = self.refresh_read_journal()?;
         Ok(match guard.as_ref() {
             Some(journal) => {
-                let deleted = journal.delete_lsn.contains_key(collection_id);
+                let deleted = journal
+                    .delete_lsn
+                    .get(collection_id)
+                    .is_some_and(|lsn| *lsn > above_lsn);
                 let puts: HashMap<NodeId, NodeData> = journal
                     .puts
                     .get(collection_id)
                     .map(|committed| {
                         committed
                             .iter()
-                            .map(|(id, (payload, _lsn))| (*id, NodeData::new(payload.clone())))
+                            .filter(|(_, (_, lsn))| *lsn > above_lsn)
+                            .map(|(id, (payload, _))| (*id, NodeData::new(payload.clone())))
                             .collect()
                     })
                     .unwrap_or_default();
                 let removes: HashSet<NodeId> = journal
                     .removes
                     .get(collection_id)
-                    .map(|entries| entries.keys().copied().collect())
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|(_, lsn)| **lsn > above_lsn)
+                            .map(|(id, _)| *id)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 (puts, removes, deleted)
             }
@@ -402,7 +422,10 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         put_guard: &mut Option<MutexGuard<'_, ()>>,
     ) -> Result<CollectionScan<'_>, StorageError> {
-        let (overlay_puts, overlay_removes, overlay_deletes) = self.scan_overlay(collection_id)?;
+        // A pack-backed collection has no run coverage to clamp against; the
+        // overlay's own checkpoint pruning is the only bound.
+        let (overlay_puts, overlay_removes, overlay_deletes) =
+            self.scan_overlay(collection_id, 0)?;
 
         self.scan_collection_with_overlay(
             collection_id,

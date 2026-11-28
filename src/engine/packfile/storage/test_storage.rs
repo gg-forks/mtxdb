@@ -15576,3 +15576,110 @@ fn compact_runs_handles_an_untagged_pool() {
     drop(store);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scan_overlay_drops_entries_the_runs_already_cover() {
+    let dir = test_dir("scan_overlay_run_coverage");
+    let wal = dir.join("wal.bin");
+    let collection = [0x56_u8; 16];
+
+    // A read-only open needs a durable record to find a checkpoint.
+    let seed = PackfileStorage::open(dir.clone()).unwrap();
+    seed.put(
+        &[0x97_u8; 16],
+        &[0x97_u8; 16],
+        &NodeData::new(bytes::Bytes::from_static(b"seed")),
+    )
+    .unwrap();
+    seed.sync().unwrap();
+    drop(seed);
+
+    let (mut journal, _) = Journal::open(&wal).unwrap();
+    journal
+        .append_group(&[JournalMutation::Put {
+            collection_id: collection,
+            node_id: [1; 16],
+            payload: b"one".to_vec(),
+        }])
+        .unwrap();
+    journal
+        .append_group(&[JournalMutation::Put {
+            collection_id: collection,
+            node_id: [2; 16],
+            payload: b"two".to_vec(),
+        }])
+        .unwrap();
+    journal
+        .append_group(&[JournalMutation::RemoveRecord {
+            collection_id: collection,
+            node_id: [1; 16],
+        }])
+        .unwrap();
+    drop(journal);
+
+    let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
+    store.enable_read_journal(&wal).unwrap();
+
+    let (puts, removes, deleted) = store.scan_overlay(&collection, 0).unwrap();
+    assert_eq!(puts.len(), 1);
+    assert!(puts.contains_key(&[2; 16]));
+    assert_eq!(removes.len(), 1);
+    assert!(removes.contains(&[1; 16]));
+    assert!(!deleted);
+
+    let (puts, removes, _) = store.scan_overlay(&collection, 2).unwrap();
+    assert!(
+        puts.is_empty(),
+        "a put at the run coverage is already in the runs"
+    );
+    assert_eq!(removes.len(), 1, "the remove is newer than the coverage");
+
+    let (puts, removes, _) = store.scan_overlay(&collection, 3).unwrap();
+    assert!(puts.is_empty());
+    assert!(removes.is_empty(), "the remove is exactly the coverage");
+}
+
+#[test]
+fn scan_overlay_drops_a_collection_delete_the_runs_cover() {
+    let dir = test_dir("scan_overlay_covered_delete");
+    let wal = dir.join("wal.bin");
+    let collection = [0x58_u8; 16];
+
+    let seed = PackfileStorage::open(dir.clone()).unwrap();
+    seed.put(
+        &[0x96_u8; 16],
+        &[0x96_u8; 16],
+        &NodeData::new(bytes::Bytes::from_static(b"seed")),
+    )
+    .unwrap();
+    seed.sync().unwrap();
+    drop(seed);
+
+    let (mut journal, _) = Journal::open(&wal).unwrap();
+    journal
+        .append_group(&[JournalMutation::DeleteCollection {
+            collection_id: collection,
+        }])
+        .unwrap();
+    journal
+        .append_group(&[JournalMutation::Put {
+            collection_id: collection,
+            node_id: [4; 16],
+            payload: b"four".to_vec(),
+        }])
+        .unwrap();
+    drop(journal);
+
+    let store = PackfileStorage::open_read_only(dir.clone()).unwrap();
+    store.enable_read_journal(&wal).unwrap();
+
+    let (puts, _, deleted) = store.scan_overlay(&collection, 1).unwrap();
+    assert!(
+        !deleted,
+        "a delete at the run coverage is already reflected in the runs"
+    );
+    assert!(puts.contains_key(&[4; 16]), "a later put still applies");
+
+    let (_, _, deleted) = store.scan_overlay(&collection, 0).unwrap();
+    assert!(deleted, "a delete above the coverage still hides the runs");
+}
