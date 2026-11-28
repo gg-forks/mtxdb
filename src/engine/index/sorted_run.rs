@@ -52,7 +52,6 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -279,7 +278,42 @@ fn sync_parent(path: &Path) -> io::Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    File::open(parent)?.sync_all()
+    crate::shard::sync_directory(parent)
+}
+
+/// Positioned read of exactly `buf.len()` bytes at `offset`.
+///
+/// Unix has `FileExt::read_exact_at`; Windows has no exact variant, so loop
+/// over `seek_read` (which also takes the offset, leaving the file pointer
+/// untouched and keeping concurrent readers lock-free).
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt as _;
+        let mut buf = buf;
+        let mut offset = offset;
+        while !buf.is_empty() {
+            let written = file.seek_read(buf, offset)?;
+            if written == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
+            }
+            buf = &mut buf[written..];
+            offset = offset.saturating_add(written as u64);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // Fallback for exotic targets: `&File` implements `Read`/`Seek`, but
+        // this shares the file cursor, so it is not safe for concurrent reads.
+        let mut file = file;
+        io::Seek::seek(&mut file, io::SeekFrom::Start(offset))?;
+        io::Read::read_exact(&mut file, buf)
+    }
 }
 
 fn entry_crc(id: &RunId, body: &[u8]) -> u32 {
@@ -574,7 +608,7 @@ impl SortedRun {
             return Err(Corrupt("shorter than the header"));
         }
         let mut header = [0_u8; HEADER_LEN];
-        file.read_exact_at(&mut header, 0)?;
+        read_exact_at(&file, &mut header, 0)?;
         if header[0..8] != SORTED_RUN_MAGIC {
             return Err(Corrupt("magic"));
         }
@@ -619,7 +653,7 @@ impl SortedRun {
         }
         let meta_len = usize::try_from(meta_len).map_err(|_| Corrupt("metadata length"))?;
         let mut meta = vec![0_u8; meta_len];
-        file.read_exact_at(&mut meta, meta_offset)?;
+        read_exact_at(&file, &mut meta, meta_offset)?;
         if meta_crc(&header, &meta) != le_u32(&header[CRC_AT..CRC_AT + 4]) {
             return Err(Corrupt("metadata checksum"));
         }
@@ -741,12 +775,30 @@ impl SortedRun {
 
     /// The entry slots of `bucket`.
     fn bucket_slots(&self, bucket: u64) -> Range<u64> {
-        // Before zero number `k` there are `k` zeros; the rest are entries.
-        let end = self.select_zero(bucket).saturating_sub(bucket);
-        let start = bucket.checked_sub(1).map_or(0, |previous| {
-            self.select_zero(previous).saturating_sub(previous)
-        });
-        start..end
+        // The bucket's ones start after zero number `bucket - 1`. Before them
+        // there are `bucket` zeros; every other earlier bit is an entry.
+        let first_bit = bucket
+            .checked_sub(1)
+            .map_or(0, |previous| self.select_zero(previous).saturating_add(1));
+        let start = first_bit.saturating_sub(bucket);
+        start..start.saturating_add(self.ones_from(first_bit))
+    }
+
+    /// Length of the run of one-bits at `position`. The bitmap ends in a zero.
+    fn ones_from(&self, position: u64) -> u64 {
+        let mut word = usize::try_from(position / 64).expect("word index fits");
+        let mut shift = position % 64;
+        let mut count = 0_u64;
+        loop {
+            // Shifting in zeros keeps the result within the word.
+            let ones = u64::from((!(self.bitmap[word] >> shift)).trailing_zeros());
+            count = count.saturating_add(ones);
+            if ones < 64_u64.saturating_sub(shift) {
+                return count;
+            }
+            word = word.saturating_add(1);
+            shift = 0;
+        }
     }
 
     /// First slot in `slots` whose tag is not below (`past` false) or is above
@@ -781,7 +833,7 @@ impl SortedRun {
             .start
             .saturating_mul(stride)
             .saturating_add(HEADER_LEN as u64);
-        self.file.read_exact_at(&mut bytes, offset)?;
+        read_exact_at(&self.file, &mut bytes, offset)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         Ok(bytes)
     }

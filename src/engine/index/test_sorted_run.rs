@@ -445,19 +445,26 @@ fn every_single_byte_flip_is_detected() {
     let dir = TempDir::new();
     let entries: Vec<RunEntry> = sample().into_iter().take(9).collect();
     let crowded: Vec<RunEntry> = (0..9).map(|n| plain_put(crowded_id(n), 5)).collect();
-    for (name, expected, entries) in [
-        ("spread.run", 9, &entries),
-        ("narrow.run", WIDE_TAG_BELOW, &entries),
-        ("crowded.run", 9, &crowded),
+    for (name, tag_bits, entries) in [
+        ("spread.run", 16, &entries),
+        ("narrow.run", 8, &entries),
+        ("crowded.run", 16, &crowded),
+        ("crowded-narrow.run", 8, &crowded),
     ] {
         let path = dir.path(name);
-        // A large estimate makes a large, sparse bitmap; keep that case small.
-        let expected = if expected == WIDE_TAG_BELOW {
-            1 << 9
-        } else {
-            expected
-        };
-        write_run(&path, expected, entries);
+        // Small runs get 16-bit tags. Override that before the first push, so
+        // 8-bit tags are covered without a bitmap sized for a million entries.
+        let mut writer = writer(&path, 9);
+        writer.shape.tag_bits = tag_bits;
+        for entry in entries {
+            writer.push(entry).expect("push entry");
+        }
+        writer.finish().expect("finish run").expect("non-empty run");
+        assert_eq!(
+            SortedRun::open(&path).expect("open run").shape.tag_bits,
+            tag_bits,
+            "{name}: tag width"
+        );
         let original = fs::read(&path).expect("read run");
         let wanted: Vec<RunId> = entries.iter().map(|entry| entry.id).collect();
         for position in 0..original.len() {

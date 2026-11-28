@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -293,7 +293,7 @@ fn file_names(dir: &Path) -> io::Result<Vec<String>> {
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    crate::shard::sync_directory(dir)
 }
 
 /// Durably publish `manifest` under its generation without replacing anything.
