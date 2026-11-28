@@ -6048,8 +6048,9 @@ fn a_run_backed_scan_honors_a_published_collection_delete() {
     );
     release.send(()).unwrap();
     handle.join().unwrap();
+    *db.materialize_pause_hook.lock() = None;
 
-    commit_run_puts(&db, collection, &[(1, b"old-again")]);
+    commit_run_puts(&db, collection, &[(1, b"oldagain")]);
     db.pool(ShardType::State).sync_all().unwrap();
     let (release, handle) = pause_materialization(&db, collection, true);
     assert_eq!(
@@ -6059,6 +6060,7 @@ fn a_run_backed_scan_honors_a_published_collection_delete() {
     );
     release.send(()).unwrap();
     handle.join().unwrap();
+    *db.materialize_pause_hook.lock() = None;
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
