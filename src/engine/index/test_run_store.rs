@@ -1441,4 +1441,11 @@ fn only_a_read_only_view_may_reload_and_only_a_writer_may_write() {
     assert!(matches!(view.compact(), Err(RunStoreError::ReadOnly)));
     assert!(matches!(view.clear(2), Err(RunStoreError::ReadOnly)));
     assert_eq!(read(&view, 1), Some(10), "the view still reads");
+
+    // The shared compaction entry point a writer's sync uses must refuse too.
+    let locked = parking_lot::RwLock::new(view);
+    assert!(matches!(
+        RunStore::compact_if_needed(&locked, 0, |_| {}),
+        Err(RunStoreError::ReadOnly)
+    ));
 }
