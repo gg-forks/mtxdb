@@ -316,6 +316,23 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     }
 }
 
+/// Map a run's metadata tail read-only.
+///
+/// The mapping is shared by every process that opens the run, and the file is
+/// immutable once published, so no copy is needed.
+#[allow(unsafe_code)]
+fn map_metadata(file: &File, offset: u64, len: usize) -> io::Result<memmap2::Mmap> {
+    // SAFETY: `offset..offset+len` was just bounded against the file length by
+    // the caller, the file is only ever read after publication, and the
+    // mapping keeps the pages alive for its own lifetime.
+    unsafe {
+        memmap2::MmapOptions::new()
+            .offset(offset)
+            .len(len)
+            .map(file)
+    }
+}
+
 fn entry_crc(id: &RunId, body: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(id);
@@ -569,10 +586,36 @@ fn le_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().expect("eight-byte field"))
 }
 
+/// Record the position of every zero bit whose rank is a multiple of
+/// [`SELECT_STRIDE`]. `first_rank` is the rank of the zero at `start`, and
+/// `count` is the number of consecutive zeros beginning there. Returns
+/// `count` so the caller can advance its zero counter.
+fn record_zero_selects(selects: &mut Vec<u64>, first_rank: u64, start: u64, count: u64) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    let remainder = first_rank
+        .checked_rem(SELECT_STRIDE)
+        .expect("the select stride is nonzero");
+    let mut offset = if remainder == 0 {
+        0
+    } else {
+        SELECT_STRIDE.saturating_sub(remainder)
+    };
+    while offset < count {
+        selects.push(start.saturating_add(offset));
+        offset = offset.saturating_add(SELECT_STRIDE);
+    }
+    count
+}
+
 /// A published run opened for reading.
 ///
-/// The index is held in memory: one tag per entry, the bucket bitmap, and one
-/// remembered position per 256 buckets. Entry data stays on disk.
+/// The collection id, bucket bitmap and tags are a read-only mapping of the
+/// run's metadata tail, so every process sharing the file shares one copy in
+/// the page cache instead of copying it into private heap. Only the select
+/// positions are derived at open and held per process. Entry data stays on
+/// disk.
 #[derive(Debug)]
 pub struct SortedRun {
     file: File,
@@ -582,10 +625,12 @@ pub struct SortedRun {
     max_lsn: u64,
     file_len: u64,
     meta_crc: u32,
-    bitmap: Vec<u64>,
+    /// `meta_offset..file_len`: collection id, bitmap words, then tags.
+    meta: memmap2::Mmap,
+    bitmap_words: usize,
+    tags_offset: usize,
     /// `selects[i]` is the position of zero bit number `i * SELECT_STRIDE`.
     selects: Vec<u64>,
-    tags: Vec<u8>,
     reads: AtomicU64,
 }
 
@@ -652,24 +697,16 @@ impl SortedRun {
             return Err(Corrupt("metadata length"));
         }
         let meta_len = usize::try_from(meta_len).map_err(|_| Corrupt("metadata length"))?;
-        let mut meta = vec![0_u8; meta_len];
-        read_exact_at(&file, &mut meta, meta_offset)?;
+        let bitmap_words = usize::try_from(word_count).map_err(|_| Corrupt("metadata length"))?;
+        let tags_offset = ID_LEN
+            .checked_add(bitmap_words.saturating_mul(8))
+            .ok_or(Corrupt("metadata length"))?;
+        let meta = map_metadata(&file, meta_offset, meta_len)?;
         if meta_crc(&header, &meta) != le_u32(&header[CRC_AT..CRC_AT + 4]) {
             return Err(Corrupt("metadata checksum"));
         }
 
         let collection_id: [u8; 16] = meta[..ID_LEN].try_into().expect("collection id width");
-        let words_end = usize::try_from(word_count.saturating_mul(8))
-            .ok()
-            .and_then(|len| len.checked_add(ID_LEN))
-            .ok_or(Corrupt("metadata length"))?;
-        let bitmap: Vec<u64> = meta[ID_LEN..words_end]
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|word| u64::from_le_bytes(*word))
-            .collect();
-        let tags = meta[words_end..].to_vec();
 
         let mut run = Self {
             file,
@@ -679,24 +716,95 @@ impl SortedRun {
             max_lsn,
             file_len,
             meta_crc: le_u32(&header[CRC_AT..CRC_AT + 4]),
-            bitmap,
-            selects: Vec::new(),
-            tags,
+            meta,
+            bitmap_words,
+            tags_offset,
+            // Exactly one checkpoint per `SELECT_STRIDE` zeros.
+            selects: Vec::with_capacity(
+                usize::try_from(shape.buckets().div_ceil(SELECT_STRIDE)).unwrap_or(0),
+            ),
             reads: AtomicU64::new(0),
         };
         run.index_bitmap(bitmap_bits)?;
         Ok(run)
     }
 
+    /// The run's metadata, mapped read-only and shared through the page cache.
+    #[must_use]
+    pub fn mapped_bytes(&self) -> u64 {
+        self.meta.len() as u64
+    }
+
+    fn word_at(&self, index: usize) -> Option<u64> {
+        let start = ID_LEN.checked_add(index.checked_mul(8)?)?;
+        let bytes = self.meta.get(start..start.checked_add(8)?)?;
+        Some(u64::from_le_bytes(
+            bytes.try_into().expect("eight-byte bitmap word"),
+        ))
+    }
+
+    fn word(&self, index: usize) -> u64 {
+        self.word_at(index).expect("validated bitmap word")
+    }
+
     /// Check the bitmap against the header, check that tags rise within each
     /// bucket, and remember the select positions.
+    /// Validate the bitmap and remember one select position per
+    /// [`SELECT_STRIDE`] zeros.
+    ///
+    /// Scan whole words, not bits: a 10M-entry run has ~27M bitmap positions,
+    /// and a per-bit loop makes every cold open pay for all of them.
     fn index_bitmap(&mut self, bitmap_bits: u64) -> Result<(), SortedRunError> {
         use SortedRunError::Corrupt;
 
         let (mut entries, mut zeros) = (0_u64, 0_u64);
         let mut previous_tag = None;
-        for position in 0..bitmap_bits {
-            if self.bit(position) {
+        let words = self.bitmap_words as u64;
+        let mut word_index = 0_u64;
+        while word_index < words {
+            let word_start = word_index.saturating_mul(64);
+            if word_start >= bitmap_bits {
+                break;
+            }
+            let bits_in_word = bitmap_bits.saturating_sub(word_start).min(64);
+            let mask = if bits_in_word == 64 {
+                u64::MAX
+            } else {
+                let shift = u32::try_from(bits_in_word).expect("bits in a word fit u32");
+                1_u64
+                    .checked_shl(shift)
+                    .expect("a partial word shifts by less than 64")
+                    .saturating_sub(1)
+            };
+            let index = usize::try_from(word_index).expect("word fits");
+            let Some(word) = self.word_at(index) else {
+                return Err(Corrupt("bitmap length"));
+            };
+            let mut remaining = word & mask;
+            let mut cursor = 0_u64;
+            loop {
+                if remaining == 0 {
+                    if cursor < bits_in_word {
+                        zeros = zeros.saturating_add(record_zero_selects(
+                            &mut self.selects,
+                            zeros,
+                            word_start.saturating_add(cursor),
+                            bits_in_word.saturating_sub(cursor),
+                        ));
+                        previous_tag = None;
+                    }
+                    break;
+                }
+                let offset = u64::from(remaining.trailing_zeros());
+                if offset > cursor {
+                    zeros = zeros.saturating_add(record_zero_selects(
+                        &mut self.selects,
+                        zeros,
+                        word_start.saturating_add(cursor),
+                        offset.saturating_sub(cursor),
+                    ));
+                    previous_tag = None;
+                }
                 if entries == self.entry_count {
                     return Err(Corrupt("bitmap entry count"));
                 }
@@ -706,19 +814,32 @@ impl SortedRun {
                 }
                 previous_tag = Some(tag);
                 entries = entries.saturating_add(1);
-            } else {
-                if zeros % SELECT_STRIDE == 0 {
-                    self.selects.push(position);
-                }
-                zeros = zeros.saturating_add(1);
-                previous_tag = None;
+                remaining &= remaining.saturating_sub(1);
+                cursor = offset.saturating_add(1);
             }
+            word_index = word_index.saturating_add(1);
         }
+
         let ends_closed = bitmap_bits
             .checked_sub(1)
             .is_some_and(|last| !self.bit(last));
-        let padding_clear =
-            (bitmap_bits..(self.bitmap.len() as u64).saturating_mul(64)).all(|bit| !self.bit(bit));
+        // Every bit past the declared length must be zero. Only the last
+        // partial word needs a mask; the rest are whole words.
+        let split = usize::try_from(bitmap_bits / 64).expect("word offset fits");
+        let tail = bitmap_bits % 64;
+        let mut padding_clear = tail == 0
+            || self
+                .word_at(split)
+                .is_none_or(|word| word & (u64::MAX << tail) == 0);
+        if padding_clear {
+            let after = if tail == 0 {
+                split
+            } else {
+                split.saturating_add(1)
+            };
+            padding_clear = (after..self.bitmap_words)
+                .all(|index| self.word_at(index).is_some_and(|word| word == 0));
+        }
         if entries != self.entry_count
             || zeros != self.shape.buckets()
             || !ends_closed
@@ -732,7 +853,7 @@ impl SortedRun {
     fn bit(&self, position: u64) -> bool {
         usize::try_from(position / 64)
             .ok()
-            .and_then(|word| self.bitmap.get(word))
+            .and_then(|word| self.word_at(word))
             .is_some_and(|word| word >> (position % 64) & 1 == 1)
     }
 
@@ -740,9 +861,11 @@ impl SortedRun {
         let len = self.shape.tag_len();
         let start = usize::try_from(slot)
             .expect("slots fit the tags")
-            .saturating_mul(len);
+            .saturating_mul(len)
+            .saturating_add(self.tags_offset);
+        let end = start.saturating_add(len);
         let mut tag = [0_u8; 2];
-        tag[..len].copy_from_slice(&self.tags[start..start.saturating_add(len)]);
+        tag[..len].copy_from_slice(&self.meta[start..end]);
         u16::from_le_bytes(tag)
     }
 
@@ -756,7 +879,7 @@ impl SortedRun {
         }
         // Look for the `remaining`-th zero after `start`, a word at a time.
         let mut word = usize::try_from(start / 64).expect("word index fits");
-        let mut zeros = !self.bitmap[word] & (u64::MAX << (start % 64)) & !(1 << (start % 64));
+        let mut zeros = !self.word(word) & (u64::MAX << (start % 64)) & !(1 << (start % 64));
         loop {
             let found = u64::from(zeros.count_ones());
             if found >= remaining {
@@ -769,7 +892,7 @@ impl SortedRun {
             }
             remaining = remaining.saturating_sub(found);
             word = word.saturating_add(1);
-            zeros = !self.bitmap[word];
+            zeros = !self.word(word);
         }
     }
 
@@ -791,7 +914,7 @@ impl SortedRun {
         let mut count = 0_u64;
         loop {
             // Shifting in zeros keeps the result within the word.
-            let ones = u64::from((!(self.bitmap[word] >> shift)).trailing_zeros());
+            let ones = u64::from((!(self.word(word) >> shift)).trailing_zeros());
             count = count.saturating_add(ones);
             if ones < 64_u64.saturating_sub(shift) {
                 return count;
@@ -1044,10 +1167,9 @@ impl SortedRun {
     /// Heap bytes held by the in-memory index.
     #[must_use]
     pub fn index_bytes(&self) -> u64 {
-        (self.bitmap.capacity() as u64)
-            .saturating_add(self.selects.capacity() as u64)
-            .saturating_mul(8)
-            .saturating_add(self.tags.capacity() as u64)
+        // The bitmap and tags are mapped, not owned: only the select
+        // checkpoints are private heap now.
+        self.selects.capacity().saturating_mul(8) as u64
     }
 
     /// Entry reads issued since the run was opened.

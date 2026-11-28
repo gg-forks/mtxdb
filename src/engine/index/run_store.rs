@@ -489,10 +489,17 @@ impl RunStore {
         self.memtable.len()
     }
 
-    /// Heap bytes held by every run's in-memory index.
+    /// Private heap bytes held by every run's derived index.
     #[must_use]
     pub fn index_bytes(&self) -> u64 {
         self.runs.iter().map(SortedRun::index_bytes).sum()
+    }
+
+    /// Read-only metadata bytes mapped per run, shared through the page cache
+    /// rather than copied into each process.
+    #[must_use]
+    pub fn mapped_bytes(&self) -> u64 {
+        self.runs.iter().map(SortedRun::mapped_bytes).sum()
     }
 
     /// Entry reads issued against every run since this store was opened.

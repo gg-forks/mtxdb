@@ -282,13 +282,16 @@ fn main() {
         let store = RunStore::open(&store_dir, COLLECTION, VALUE_LEN).expect("open run store");
         let open_elapsed = open_started.elapsed();
         let index_bytes = store.index_bytes();
+        let mapped_bytes = store.mapped_bytes();
         println!(
             "BENCH run n={n} runs={runs} build_ms={:.1} flush_ms={:.1} open_ms={:.2} \
-             index_bytes={index_bytes} index_mib={:.1} rss_mib={:.1}",
+             index_bytes={index_bytes} index_mib={:.2} mapped_bytes={mapped_bytes} \
+             mapped_mib={:.2} rss_mib={:.1}",
             micros(build_elapsed) / 1000.0,
             micros(flush_total) / 1000.0,
             micros(open_elapsed) / 1000.0,
             metric_f64(index_bytes) / (1024.0 * 1024.0),
+            metric_f64(mapped_bytes) / (1024.0 * 1024.0),
             metric_f64(rss_kb().saturating_sub(rss_before)) / 1024.0,
         );
 
