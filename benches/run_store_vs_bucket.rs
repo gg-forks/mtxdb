@@ -489,6 +489,19 @@ fn main() {
         evict(&store_dir);
         memory_probe(&store_dir, runs);
 
+        // The same open with the eager tag-order scan skipped, so its cost is
+        // visible next to the validated path rather than inferred.
+        evict(&store_dir);
+        let fast_started = Instant::now();
+        let fast = RunStore::open_with_validation(&store_dir, COLLECTION, VALUE_LEN, false)
+            .expect("open run store without the tag scan");
+        let fast_elapsed = fast_started.elapsed();
+        drop(fast);
+        println!(
+            "BENCH run_open_fast runs={runs} open_ms={:.2}",
+            micros(fast_elapsed) / 1000.0,
+        );
+
         evict(&store_dir);
         let open_io_before = IoStats::now();
         let open_started = Instant::now();

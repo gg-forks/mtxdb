@@ -403,6 +403,21 @@ impl RunStore {
         collection_id: [u8; 16],
         value_len: u16,
     ) -> Result<Self, RunStoreError> {
+        Self::open_with_validation(dir, collection_id, value_len, true)
+    }
+
+    /// [`Self::open`], optionally skipping each run's eager tag-order scan.
+    /// The manifest rows, run headers and metadata checksums are still checked;
+    /// only the pass that re-checks tag order across every entry is skipped.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_validation(
+        dir: &Path,
+        collection_id: [u8; 16],
+        value_len: u16,
+        validate_tags: bool,
+    ) -> Result<Self, RunStoreError> {
         use RunStoreError::{Corrupt, Mismatch};
 
         let names = file_names(dir)?;
@@ -423,7 +438,7 @@ impl RunStore {
         }
         let mut runs = Vec::with_capacity(manifest.runs.len());
         for row in &manifest.runs {
-            let run = SortedRun::open(&run_path(dir, row.number))?;
+            let run = SortedRun::open_with_validation(&run_path(dir, row.number), validate_tags)?;
             if run.collection_id() != collection_id
                 || run.value_len() != value_len
                 || RunRow::describe(row.number, &run) != *row

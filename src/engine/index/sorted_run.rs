@@ -650,6 +650,22 @@ impl SortedRun {
     /// # Panics
     /// Does not panic: the fixed-width conversions follow the length checks.
     pub fn open(path: &Path) -> Result<Self, SortedRunError> {
+        Self::open_with_validation(path, true)
+    }
+
+    /// [`Self::open`], optionally skipping the eager per-entry tag-order scan.
+    ///
+    /// The metadata checksum still authenticates every index byte, and reads
+    /// verify each bucket they touch, so the scan only re-checks an invariant
+    /// this crate's writer already guarantees. Skipping it is a measured
+    /// trade, not a format change.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    ///
+    /// # Panics
+    /// Does not panic: the fixed-width conversions follow the length checks.
+    pub fn open_with_validation(path: &Path, validate_tags: bool) -> Result<Self, SortedRunError> {
         use SortedRunError::Corrupt;
 
         let file = File::open(path)?;
@@ -734,7 +750,7 @@ impl SortedRun {
             ),
             reads: AtomicU64::new(0),
         };
-        run.index_bitmap(bitmap_bits)?;
+        run.index_bitmap(bitmap_bits, validate_tags)?;
         Ok(run)
     }
 
@@ -763,7 +779,11 @@ impl SortedRun {
     ///
     /// Scan whole words, not bits: a 10M-entry run has ~27M bitmap positions,
     /// and a per-bit loop makes every cold open pay for all of them.
-    fn index_bitmap(&mut self, bitmap_bits: u64) -> Result<(), SortedRunError> {
+    fn index_bitmap(
+        &mut self,
+        bitmap_bits: u64,
+        validate_tags: bool,
+    ) -> Result<(), SortedRunError> {
         use SortedRunError::Corrupt;
 
         let (mut entries, mut zeros) = (0_u64, 0_u64);
@@ -817,11 +837,13 @@ impl SortedRun {
                 if entries == self.entry_count {
                     return Err(Corrupt("bitmap entry count"));
                 }
-                let tag = self.tag(entries);
-                if previous_tag.is_some_and(|previous| previous > tag) {
-                    return Err(Corrupt("tag order"));
+                if validate_tags {
+                    let tag = self.tag(entries);
+                    if previous_tag.is_some_and(|previous| previous > tag) {
+                        return Err(Corrupt("tag order"));
+                    }
+                    previous_tag = Some(tag);
                 }
-                previous_tag = Some(tag);
                 entries = entries.saturating_add(1);
                 remaining &= remaining.saturating_sub(1);
                 cursor = offset.saturating_add(1);

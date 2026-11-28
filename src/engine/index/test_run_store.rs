@@ -955,3 +955,33 @@ fn out_of_order_applies_clears_and_power_cuts_keep_the_durable_prefix() {
         }
     }
 }
+
+#[test]
+fn opening_without_the_tag_scan_matches_the_validated_open() {
+    let dir = TempDir::new();
+    {
+        let mut store = create(&dir);
+        put(&mut store, 1, 1, 11);
+        put(&mut store, 2, 2, 22);
+        store.flush(2).expect("flush");
+        put(&mut store, 1, 3, 33);
+        store.flush(3).expect("flush");
+    }
+    let validated = reopen(&dir);
+    let fast = RunStore::open_with_validation(&dir.store(), COLLECTION, 8, false)
+        .expect("open without the tag scan");
+    for n in 1..=3 {
+        assert_eq!(read(&validated, n), read(&fast, n), "id {n}");
+    }
+    let validated_live: std::collections::BTreeMap<_, _> = validated
+        .iter_live()
+        .expect("iter")
+        .map(|entry| entry.expect("entry"))
+        .collect();
+    let fast_live: std::collections::BTreeMap<_, _> = fast
+        .iter_live()
+        .expect("iter")
+        .map(|entry| entry.expect("entry"))
+        .collect();
+    assert_eq!(validated_live, fast_live);
+}
