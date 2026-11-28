@@ -7953,7 +7953,13 @@ impl PackfileStorage {
         // only reclaimed once every such pool has reported.
         let journal_needs_reclaim = self.journal_needs_reclaim_checkpoint();
         let new_pack_requires_table_refresh = !self.packs_match_checkpoint_table();
-        if new_pack_requires_table_refresh {
+        // A run-only batch advances the run store without touching the pack
+        // index, so the ordinary dirty checks never fire. Its coverage must
+        // still reach the pack side, or `min(pack, run)` pins reclaim forever.
+        let run_ahead = self
+            .run_coverage_limit()
+            .is_some_and(|run| run > self.durable_coverage.load(Ordering::Acquire));
+        if new_pack_requires_table_refresh || run_ahead {
             self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
         }
         if journal_needs_reclaim {
@@ -8039,6 +8045,7 @@ impl PackfileStorage {
                 self.shard_collections_stale.store(true, Ordering::Relaxed);
             }
         } else if journal_needs_reclaim
+            || run_ahead
             || rotating
             || self.delta_state_needs_full_rewrite()
             || new_pack_requires_table_refresh
@@ -8048,6 +8055,7 @@ impl PackfileStorage {
             // fills and commits fail, nor the one that keeps the delta log under
             // its cap.
             if !journal_needs_reclaim
+                && !run_ahead
                 && !rotating
                 && !new_pack_requires_table_refresh
                 && self.should_defer_checkpoint_rewrite()

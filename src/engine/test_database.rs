@@ -5135,6 +5135,26 @@ fn a_run_only_collection_reclaims_its_log_history_after_sync() {
             flushed_lsn,
             "a run-only sync must reclaim the log it flushed"
         );
+
+        // A later run-only batch dirties neither the pack index nor the delta
+        // log; it must still checkpoint so `min(pack, run)` keeps moving.
+        let later = db.begin_transaction();
+        later
+            .put(ShardType::State, collection, key_b, &data(b"BBBBBBBB"))
+            .unwrap();
+        later.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+        let later_lsn = db.coordinator().committed_lsn();
+        assert!(later_lsn > flushed_lsn);
+        assert!(
+            db.pool(ShardType::State).durable_coverage() >= later_lsn,
+            "a second run-only sync must advance pack coverage without a pack write"
+        );
+        assert_eq!(
+            db.coordinator().reclaimed_history_through(ShardType::State),
+            later_lsn,
+            "a second run-only sync must keep reclaim moving"
+        );
     }
     {
         let db = Database::open_with_policies(root.clone(), policies)
@@ -5149,7 +5169,7 @@ fn a_run_only_collection_reclaims_its_log_history_after_sync() {
         );
         assert_eq!(
             records[1].as_ref().map(|record| record.bytes.as_ref()),
-            Some(&b"bbbbbbbb"[..])
+            Some(&b"BBBBBBBB"[..])
         );
         let update = db.begin_transaction();
         update
@@ -5209,12 +5229,13 @@ fn a_sync_does_not_publish_a_waiting_run_write() {
     handle.join().unwrap();
 
     db.pool(ShardType::State).sync_all().unwrap();
-    // The first sync checkpointed before the write applied, so force a
-    // checkpoint to make the pack side cover the now-published run group.
-    db.pool(ShardType::State).force_index_checkpoint().unwrap();
     assert!(
         db.pool(ShardType::State).durable_coverage() >= waiting_lsn,
-        "a later sync may publish the applied group"
+        "a later sync must checkpoint the run-only advance and publish it"
+    );
+    assert!(
+        db.coordinator().reclaimed_history_through(ShardType::State) >= waiting_lsn,
+        "the later sync must reclaim only after the waiting write is durable in runs"
     );
     let run_directory = db
         .layout()
