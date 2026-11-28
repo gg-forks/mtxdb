@@ -6439,6 +6439,23 @@ impl PackfileStorage {
     /// replay. Compaction is deliberately not part of the barrier. It rewrites
     /// every run and a failure poisons the store; a durability barrier should
     /// neither pay that cost nor take that risk on every sync.
+    /// Flush run bindings without checkpointing the packs, so a test can hold
+    /// pack coverage below run coverage.
+    #[cfg(test)]
+    pub(crate) fn flush_run_bindings_for_test(&self) -> Result<(), StorageError> {
+        self.flush_run_bindings()
+    }
+
+    /// The largest delete floor across this pool's run manifests.
+    #[cfg(test)]
+    pub(crate) fn run_delete_floor_for_test(&self) -> Option<u64> {
+        self.run_bindings
+            .read()
+            .values()
+            .map(|binding| binding.delete_floor_lsn())
+            .max()
+    }
+
     fn flush_run_bindings(&self) -> Result<(), StorageError> {
         // Snapshot before touching a binding so no disk I/O holds the map lock.
         let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();

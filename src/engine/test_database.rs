@@ -5718,3 +5718,126 @@ fn run_compaction_raises_the_live_version_floor() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// Fsync the WAL and flush run files without advancing pack coverage.
+fn flush_run_wal_without_pack_checkpoint(db: &Database) {
+    db.coordinator().sync().unwrap();
+    db.pool(ShardType::State)
+        .flush_run_bindings_for_test()
+        .unwrap();
+}
+
+fn expect_stale_run_write(
+    db: &Database,
+    collection: [u8; 16],
+    key: crate::storage::NodeId,
+    token: u64,
+) {
+    let txn = db.begin_transaction();
+    txn.expect_record_version(ShardType::State, collection, key, token)
+        .unwrap();
+    txn.put(ShardType::State, collection, key, &data(b"stale!!!"))
+        .unwrap();
+    assert!(matches!(
+        txn.commit(),
+        Err(crate::storage::StorageError::StaleRead { .. })
+    ));
+}
+
+/// A compaction can drop a delete above durable pack coverage when the runs
+/// are flushed ahead of the packs. Reopening must replay the retained WAL,
+/// lift the read boundary to the manifest floor, and keep versioned reads
+/// usable.
+#[test]
+fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
+    let root = test_root("run_compaction_reopen");
+    let collection = [0x4c; 16];
+    let key = node(1);
+    let other = node(2);
+    let another = node(3);
+    let policies = run_collection_policies(collection);
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let first = db.begin_transaction();
+    first
+        .put(ShardType::State, collection, key, &data(b"first!!!"))
+        .unwrap();
+    first.commit().unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+    let pack_lsn = db.pool(ShardType::State).durable_coverage();
+    let (_, before_delete) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    // Flush runs, never checkpoint packs: pack durability stays at pack_lsn.
+    let txn = db.begin_transaction();
+    txn.put(ShardType::State, collection, key, &data(b"second!!"))
+        .unwrap();
+    txn.commit().unwrap();
+    flush_run_wal_without_pack_checkpoint(&db);
+
+    let txn = db.begin_transaction();
+    txn.remove(ShardType::State, collection, key).unwrap();
+    txn.commit().unwrap();
+    let delete_lsn = db.coordinator().committed_lsn();
+    flush_run_wal_without_pack_checkpoint(&db);
+
+    for (id, value) in [(other, &b"other!!!"[..]), (another, &b"another!"[..])] {
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, id, &data(value))
+            .unwrap();
+        txn.commit().unwrap();
+        flush_run_wal_without_pack_checkpoint(&db);
+    }
+
+    db.pool(ShardType::State).compact_runs().unwrap();
+    assert!(
+        pack_lsn < delete_lsn,
+        "the initial checkpoint must sit below the delete"
+    );
+    assert!(
+        db.pool(ShardType::State).durable_coverage() < delete_lsn,
+        "the test must reach a pack position below the dropped delete"
+    );
+    assert_eq!(
+        db.pool(ShardType::State).durable_coverage(),
+        pack_lsn,
+        "flushing only the run bindings must not advance pack coverage"
+    );
+    assert!(
+        db.pool(ShardType::State).run_coverage_limit().unwrap() >= delete_lsn,
+        "the runs must cover the delete"
+    );
+    assert!(
+        db.pool(ShardType::State)
+            .run_delete_floor_for_test()
+            .unwrap()
+            >= delete_lsn,
+        "the manifest records the dropped delete"
+    );
+    drop(db);
+
+    let db =
+        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap();
+    let (records, versions) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    assert!(records[0].is_none(), "the delete survives reopen");
+    assert!(
+        versions[0] >= delete_lsn,
+        "replay lifted the boundary to the floor"
+    );
+    for stale in [before_delete[0], 0] {
+        expect_stale_run_write(&db, collection, key, stale);
+    }
+    let retry = db.begin_transaction();
+    retry
+        .expect_record_version(ShardType::State, collection, key, versions[0])
+        .unwrap();
+    retry
+        .put(ShardType::State, collection, key, &data(b"retry!!!"))
+        .unwrap();
+    retry.commit().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
