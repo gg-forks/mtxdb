@@ -792,9 +792,11 @@ impl RunStore {
     ///
     /// Unlike [`Self::apply`], a record at or below the current coverage is
     /// kept: a scan can return frames that carry no LSN (`0`) and the scan's
-    /// coverage is recorded separately. Records must arrive newest-last; the
-    /// caller publishes the coverage the scan actually reached, which may be
-    /// later than the newest record after deletes.
+    /// coverage is recorded separately. The caller must pass each key at most
+    /// once, already resolved to its newest frame; a duplicate is rejected.
+    /// LSNs are not compared here because a frame without one sorts below every
+    /// numbered frame, and the caller publishes the coverage the scan actually
+    /// reached, which may be later than the newest record after deletes.
     ///
     /// # Errors
     /// Returns a value-length error, or [`RunStoreError::Poisoned`].
@@ -824,10 +826,20 @@ impl RunStore {
                 .into());
             }
         }
+        if rebuild {
+            // The scan supplies one framed state per key. LSN order cannot
+            // choose a winner here: frames may all carry LSN 0, and an
+            // unjournaled write can follow a numbered one. A repeated key
+            // means the caller did not resolve the newest frame.
+            if self.memtable.contains_key(&id) {
+                return Err(RunStoreError::Corrupt("duplicate key in rebuild"));
+            }
+            self.memtable.insert(id, record);
+            return Ok(Applied::Stored);
+        }
         // A covered write must not come back: a compaction may already have
-        // dropped the delete that replaced it. A rebuild is exempt because its
-        // source is authoritative for every frame it read.
-        if !rebuild && record.lsn <= self.manifest.covered_lsn {
+        // dropped the delete that replaced it.
+        if record.lsn <= self.manifest.covered_lsn {
             return Ok(Applied::AlreadyCovered);
         }
         match self.memtable.get(&id) {

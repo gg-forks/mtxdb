@@ -6039,3 +6039,137 @@ fn snapshot_scans_refuse_a_run_backed_collection() {
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A removal marker can be retired by repacks, but the collection version
+/// persisted in `index.versions` must still reject an outdated write after a
+/// cold reopen. This is the pack-only counterpart of
+/// `a_writer_reopen_replays_up_to_a_compacted_delete_floor`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_retired_removal_marker_leaves_the_persisted_version_floor() {
+    let root = test_root("retired_marker_version_floor");
+    let collection = [0xE1; 16];
+    let removed = node(2);
+    let keep = node(3);
+    let removed_lsn;
+
+    {
+        let db = Database::open(root.clone()).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, keep, &data(b"keep!!!!"))
+            .unwrap();
+        txn.put(ShardType::State, collection, removed, &data(b"gone!!!!"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+
+        let txn = db.begin_transaction();
+        txn.remove(ShardType::State, collection, removed).unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+        let (records, versions) = db
+            .begin_transaction()
+            .get_with_record_versions(ShardType::State, &collection, &[removed])
+            .unwrap();
+        assert!(records[0].is_none());
+        removed_lsn = versions[0];
+        assert!(removed_lsn > 0, "the removal carries its group LSN");
+
+        // Two passes retire the removal marker once no older live frame for
+        // the key remains.
+        db.pool(ShardType::State)
+            .set_live_roots(&collection, vec![keep]);
+        for _ in 0..2 {
+            db.pool(ShardType::State)
+                .repack_collection_reachable(&collection, |_, _| Vec::new())
+                .unwrap();
+            db.pool(ShardType::State).sync_all().unwrap();
+        }
+        assert_eq!(
+            db.pool(ShardType::State)
+                .record_last_write_lsn(&collection, &removed)
+                .unwrap(),
+            None,
+            "the removal marker is retired"
+        );
+        let versions_path = db
+            .layout()
+            .pool_path(ShardType::State)
+            .join("index.versions");
+        let persisted = crate::index::versions::read_versions(&versions_path)
+            .expect("the fixture persisted collection versions");
+        assert!(
+            persisted
+                .versions
+                .iter()
+                .any(|(id, version)| *id == collection && *version >= removed_lsn),
+            "the floor is on disk"
+        );
+    }
+
+    // Drop every version source except index.versions, and the log.
+    let layout = crate::layout::DatabaseLayout::open_read_only(root.clone()).unwrap();
+    let pool_dir = layout.pool_path(ShardType::State);
+    let checkpoint = pool_dir.join("index.checkpoint");
+    if checkpoint.exists() {
+        std::fs::remove_file(&checkpoint).unwrap();
+    }
+    assert!(!checkpoint.exists(), "the checkpoint is removed");
+    for entry in std::fs::read_dir(&pool_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if name.starts_with("index.delta") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    assert!(pool_dir.join("index.versions").is_file());
+    assert!(std::fs::read_dir(&pool_dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("index.delta")
+    }));
+    let wal_path = layout.shared_wal_path();
+    if wal_path.exists() {
+        std::fs::remove_file(&wal_path).unwrap();
+    }
+    assert!(!wal_path.exists(), "the WAL is removed");
+
+    let db = Database::open(root.clone()).unwrap();
+    let (records, versions) = db
+        .begin_transaction()
+        .get_with_record_versions(ShardType::State, &collection, &[removed])
+        .unwrap();
+    assert!(records[0].is_none());
+    assert!(
+        versions[0] >= removed_lsn,
+        "the restored floor covers the removal"
+    );
+    for stale in [0, removed_lsn.saturating_sub(1)] {
+        let txn = db.begin_transaction();
+        txn.expect_record_version(ShardType::State, collection, removed, stale)
+            .unwrap();
+        txn.put(ShardType::State, collection, removed, &data(b"stale!!!"))
+            .unwrap();
+        assert!(
+            matches!(
+                txn.commit(),
+                Err(crate::storage::StorageError::StaleRead { .. })
+            ),
+            "token {stale} must not commit"
+        );
+    }
+    let txn = db.begin_transaction();
+    txn.expect_record_version(ShardType::State, collection, removed, versions[0])
+        .unwrap();
+    txn.put(ShardType::State, collection, removed, &data(b"fresh!!!"))
+        .unwrap();
+    txn.commit().unwrap();
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}

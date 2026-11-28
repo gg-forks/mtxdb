@@ -4785,14 +4785,29 @@ fn rebuild_test_run_from_pack_frames(
         }
     }
 
+    // The durable position the scan is allowed to claim is the pool's pack
+    // coverage, not the newest frame's LSN: one frame above the boundary does
+    // not prove every earlier write reached the packs.
+    let boundary = store.durable_coverage();
     let mut run = RunStore::create(run_dir, collection, 8).unwrap();
     for (id, record) in latest {
+        assert!(
+            record.lsn <= boundary,
+            "frame LSN {} is above the scan boundary {boundary}",
+            record.lsn
+        );
         run.apply_rebuild(id, record).unwrap();
     }
-    // Record the coverage the scan actually reached, not the newest frame's
-    // LSN: an empty or fully deleted collection must still publish coverage.
-    run.flush(store.durable_coverage()).unwrap();
-    run
+    run.flush(boundary).unwrap();
+    assert_eq!(
+        run.memtable_len(),
+        0,
+        "the published run holds every record"
+    );
+    drop(run);
+    // Reopen from disk so the assertions cannot pass from an unflushed
+    // memtable.
+    RunStore::open(run_dir, collection, 8).unwrap()
 }
 
 struct RebuildFixture {
@@ -4800,10 +4815,21 @@ struct RebuildFixture {
     overwritten: [u8; 16],
     current: [u8; 16],
     removed_after: [u8; 16],
+    /// The LSN of the post-recreate removal of `removed_after`.
+    removed_lsn: u64,
 }
 
 /// Write two generations into packs and return what a rebuild must reproduce.
-fn seed_rebuild_fixture(store: &PackfileStorage, collection: [u8; 16]) -> RebuildFixture {
+///
+/// Every write is published through `coordinator` and applied at the group's
+/// last LSN, so the coordinator's collection versions and the persisted
+/// version table are real. A rebuild must not depend on versions the fixture
+/// only made up.
+fn seed_rebuild_fixture(
+    store: &PackfileStorage,
+    coordinator: &JournalCoordinator,
+    collection: [u8; 16],
+) -> RebuildFixture {
     use crate::journal::Mutation;
 
     let first = distinct_id(31);
@@ -4814,10 +4840,18 @@ fn seed_rebuild_fixture(store: &PackfileStorage, collection: [u8; 16]) -> Rebuil
 
     // Transactional applies stamp `last_write_lsn`; a direct put (the legacy
     // record below) leaves it absent, which a rebuild must keep as version 0.
-    let mut lsn = 0_u64;
-    let mut apply = |mutation: Mutation| {
-        lsn = lsn.saturating_add(1);
-        store.apply_transaction_mutation(&mutation, lsn).unwrap();
+    let apply = |mutation: Mutation| -> u64 {
+        let receipt = coordinator
+            .publish_group_tagged(
+                crate::layout::ShardType::State,
+                std::slice::from_ref(&mutation),
+            )
+            .unwrap();
+        store
+            .apply_transaction_mutation(&mutation, receipt.last_lsn)
+            .unwrap();
+        coordinator.transaction_materialized(receipt.first_lsn);
+        receipt.last_lsn
     };
     let put = |id: [u8; 16], value: &'static [u8]| Mutation::Put {
         collection_id: collection,
@@ -4839,7 +4873,7 @@ fn seed_rebuild_fixture(store: &PackfileStorage, collection: [u8; 16]) -> Rebuil
     store.set_live_roots(&collection, vec![first, overwritten]);
     store
         .repack_collection_reachable(&collection, |_id, _value| Vec::new())
-        .unwrap();
+        .unwrap_or_else(|error| panic!("generation-one repack failed: {error:?}"));
     store.sync_all().unwrap();
 
     // Delete the collection, then recreate it. The old generation is fenced.
@@ -4847,7 +4881,7 @@ fn seed_rebuild_fixture(store: &PackfileStorage, collection: [u8; 16]) -> Rebuil
     apply(put(overwritten, b"new-gen!"));
     apply(put(current, b"current!"));
     apply(put(removed_after, b"gone!!!!"));
-    apply(remove(removed_after));
+    let removed_lsn = apply(remove(removed_after));
     store.sync_all().unwrap();
 
     RebuildFixture {
@@ -4855,6 +4889,7 @@ fn seed_rebuild_fixture(store: &PackfileStorage, collection: [u8; 16]) -> Rebuil
         overwritten,
         current,
         removed_after,
+        removed_lsn,
     }
 }
 
@@ -4878,7 +4913,7 @@ fn pack_frames_rebuild_inline_runs_after_remove_delete_recreate_and_repack() {
         store
             .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
             .unwrap();
-        let fixture = seed_rebuild_fixture(&store, collection);
+        let fixture = seed_rebuild_fixture(&store, &coordinator, collection);
         drop(store);
         fixture
     };
@@ -6014,6 +6049,7 @@ fn test_get_many_with_refresh_synced_append_detected() {
 /// fingerprint the refresh itself observed rather than re-reading it.
 #[test]
 #[ignore = "WAL-off cross-process reads are unsupported; the journal overlay is authoritative (see test docs)"]
+#[allow(clippy::too_many_lines)]
 fn deferred_checkpoint_rewrite_leaves_synced_write_invisible() {
     let dir = test_dir("deferred_checkpoint_reader_window");
     let writer = PackfileStorage::open(dir.clone()).unwrap();
@@ -15901,8 +15937,9 @@ fn scan_overlay_drops_a_collection_delete_the_runs_cover() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn repacking_retires_a_removal_marker_before_a_run_index_is_rebuilt() {
-    use crate::journal::JournalCoordinator;
+    use crate::journal::{JournalCoordinator, Mutation, RecordExpectation};
 
     let dir = test_dir("derived_run_rebuild_retired_marker");
     let _cleanup = RemoveDirOnDrop(dir.clone());
@@ -15918,14 +15955,33 @@ fn repacking_retires_a_removal_marker_before_a_run_index_is_rebuilt() {
         store
             .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
             .unwrap();
-        let fixture = seed_rebuild_fixture(&store, collection);
+        let fixture = seed_rebuild_fixture(&store, &coordinator, collection);
         store.sync_all().unwrap();
         drop(store);
         fixture
     };
 
+    // Reopen over a fresh, empty log. The persisted version table is now the
+    // only source of the retired marker's floor.
     fs::remove_file(&wal).unwrap();
+    let persisted = crate::index::versions::read_versions(&pack_dir.join("index.versions"))
+        .expect("the fixture persisted collection versions");
+    assert!(
+        persisted
+            .versions
+            .iter()
+            .any(|(id, version)| *id == collection && *version >= fixture.removed_lsn),
+        "the floor is on disk before the log and the marker are gone"
+    );
+    let (journal, scan) = Journal::open_shared(&wal).unwrap();
+    let repack_coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
     let store = PackfileStorage::open(pack_dir.clone()).unwrap();
+    store
+        .enable_shared_journal(
+            Arc::clone(&repack_coordinator),
+            crate::layout::ShardType::State,
+        )
+        .unwrap();
     store.set_live_roots(&collection, vec![fixture.overwritten, fixture.current]);
     // Two passes: the first drops the overwritten frame the tombstone replaced,
     // the second can then retire the marker itself.
@@ -15947,10 +16003,18 @@ fn repacking_retires_a_removal_marker_before_a_run_index_is_rebuilt() {
         .unwrap()
         .any(|entry| entry.unwrap().0 == fixture.removed_after));
     drop(store);
+    drop(repack_coordinator);
 
+    // Attach a fresh coordinator only now, after retirement, so the rebuild's
+    // coverage comes from the current store, not the pre-retirement one.
+    let store = PackfileStorage::open(pack_dir.clone()).unwrap();
+    let (journal, scan) = Journal::open_shared(&wal).unwrap();
+    let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+    store
+        .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
+        .unwrap();
     // A rebuild after retirement has no tombstone to copy; absence is the
     // answer, and the persisted collection version supplies the floor.
-    let store = PackfileStorage::open(pack_dir).unwrap();
     store.collections_write().remove(&collection);
     let run = rebuild_test_run_from_pack_frames(&store, collection, &dir.join("retired-runs"));
     assert!(run.get(&fixture.removed_after).unwrap().is_none());
@@ -15962,4 +16026,57 @@ fn repacking_retires_a_removal_marker_before_a_run_index_is_rebuilt() {
     assert_eq!(live.len(), 2);
     assert!(live.contains_key(&fixture.overwritten));
     assert!(live.contains_key(&fixture.current));
+    drop(store);
+
+    // Reopen after retirement so the coordinator restores the persisted floor
+    // from disk rather than retaining the pre-repack in-memory version map.
+    // The database-level regression separately proves `index.versions` works
+    // without a checkpoint or delta files.
+    let store = PackfileStorage::open(pack_dir).unwrap();
+    let (journal, scan) = Journal::open_shared(&wal).unwrap();
+    let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+    store
+        .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
+        .unwrap();
+
+    // The floor survived the log and the marker. A conditional write that
+    // still carries an older token must be rejected without publishing.
+    let pool = crate::layout::ShardType::State;
+    let restored = coordinator.effective_record_version(pool, &collection, &fixture.removed_after);
+    assert!(
+        restored >= fixture.removed_lsn,
+        "the persisted collection version supplies a floor at or above {0}",
+        fixture.removed_lsn
+    );
+    let mutations = [Mutation::Put {
+        collection_id: collection,
+        node_id: fixture.removed_after,
+        payload: b"stale!!!!".to_vec(),
+    }];
+    let batches: [(crate::layout::ShardType, &[Mutation]); 1] = [(pool, &mutations)];
+    for expected in [0, fixture.removed_lsn.saturating_sub(1)] {
+        let stale = [RecordExpectation {
+            pool,
+            collection_id: collection,
+            node_id: fixture.removed_after,
+            expected,
+        }];
+        let error = coordinator
+            .publish_tagged_groups_checked(&batches, &[], &stale)
+            .expect_err("a stale record token must not commit");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "token {expected} is below the restored floor"
+        );
+    }
+    let fresh = [RecordExpectation {
+        pool,
+        collection_id: collection,
+        node_id: fixture.removed_after,
+        expected: restored,
+    }];
+    coordinator
+        .publish_tagged_groups_checked(&batches, &[], &fresh)
+        .expect("the restored token commits");
 }

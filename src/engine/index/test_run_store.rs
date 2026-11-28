@@ -1449,3 +1449,20 @@ fn only_a_read_only_view_may_reload_and_only_a_writer_may_write() {
         Err(RunStoreError::ReadOnly)
     ));
 }
+
+/// A rebuild keeps a frame that carries no LSN, but requires the caller to
+/// resolve each key once instead of relying on LSN order.
+#[test]
+fn a_rebuild_keeps_version_zero_and_rejects_a_repeated_key() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    store
+        .apply_rebuild(id(1), put_record(0, 20))
+        .expect("a frame without an LSN is not covered");
+    assert_eq!(read(&store, 1), Some(20));
+    assert!(matches!(
+        store.apply_rebuild(id(1), put_record(5, 50)),
+        Err(RunStoreError::Corrupt("duplicate key in rebuild"))
+    ));
+    assert_eq!(read(&store, 1), Some(20), "the first state is unchanged");
+}
