@@ -15372,3 +15372,77 @@ fn versions_fsync_precedes_wal_reclaim_crash_safe_resident() {
         "coverage must survive a crash before journal.lsn was written",
     );
 }
+
+/// Pack coverage ahead of a lagging run store must never be published on its
+/// own: reclaim could then drop run writes that exist only in the log.
+#[test]
+fn a_lagging_run_store_clamps_published_coverage() {
+    let dir = test_dir("lagging_run_coverage");
+    let wal = dir.join("wal.bin");
+    let pool_dir = dir.join("pool");
+    let (journal, scan) = crate::journal::Journal::open_shared(&wal).unwrap();
+    let coordinator = Arc::new(crate::journal::JournalCoordinator::new(journal, &scan));
+    let store = PackfileStorage::open(pool_dir.clone()).unwrap();
+    store
+        .attach_run_collection(
+            super::runs::RunCollectionConfig {
+                collection_id: [0x66; 16],
+                value_len: 8,
+            },
+            PoolFacts::default(),
+        )
+        .unwrap();
+    store
+        .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
+        .unwrap();
+
+    // Keep a real committed group outstanding in this run collection. The
+    // test simulates a newer pack checkpoint, but the run manifest is still at
+    // zero and none of its writes have been applied there.
+    let mutation = crate::journal::Mutation::Put {
+        collection_id: [0x66; 16],
+        node_id: [0x77; 16],
+        payload: b"value123".to_vec(),
+    };
+    let receipt = coordinator
+        .publish_group_tagged(crate::layout::ShardType::State, &[mutation])
+        .unwrap();
+    coordinator.sync().unwrap();
+
+    // Simulate a pack checkpoint that has advanced while the run store has
+    // not been flushed yet.
+    store.durable_coverage.store(10, Ordering::Release);
+    {
+        let _journal_lsn_guard = store.journal_lsn_lock.lock();
+        write_journal_lsn_file(&pool_dir, &store.persisted_journal_lsn, 10).unwrap();
+    }
+
+    assert_eq!(
+        store.durable_coverage(),
+        0,
+        "the run store still covers nothing"
+    );
+    assert_eq!(
+        store.publish_effective_coverage().unwrap(),
+        0,
+        "publishing must clamp to the lagging run store"
+    );
+    assert_eq!(
+        store.persisted_journal_lsn.load(Ordering::Acquire),
+        0,
+        "a previously recorded pack position must be corrected downward"
+    );
+    assert_eq!(
+        PackfileStorage::read_journal_lsn_file(&pool_dir),
+        0,
+        "the on-disk watermark must not stay above the run store"
+    );
+    assert_eq!(
+        coordinator.reclaimed_history_through(crate::layout::ShardType::State),
+        0,
+        "coverage clamped to the unflushed run must not reclaim its WAL group"
+    );
+    assert!(receipt.last_lsn > 0);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}

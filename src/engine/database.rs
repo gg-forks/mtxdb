@@ -149,6 +149,10 @@ pub struct Database {
     /// one critical section.
     recovery_lifecycle: parking_lot::Mutex<()>,
     commit_phases: CommitPhases,
+    /// Test-only pause between journal publication and materialization, so a
+    /// test can run a sync while a group is still marked unmaterialized.
+    #[cfg(test)]
+    materialize_pause_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Held for the lifetime of the handle: one writer per database root.
     _lock: SharedWalLock,
 }
@@ -877,6 +881,10 @@ impl DatabaseTransaction<'_> {
                 }
                 _ => return Ok(()),
             }
+            #[cfg(test)]
+            if let Some(hook) = self.database.materialize_pause_hook.lock().clone() {
+                hook();
+            }
             let started = Instant::now();
             let materialized = self.database.materialize_transaction(&self.stage);
             self.database
@@ -1104,6 +1112,8 @@ impl Database {
             recovery_queue: parking_lot::Mutex::new(Vec::new()),
             recovery_lifecycle: parking_lot::Mutex::new(()),
             commit_phases: CommitPhases::default(),
+            #[cfg(test)]
+            materialize_pause_hook: parking_lot::Mutex::new(None),
             _lock: lock,
         })
     }

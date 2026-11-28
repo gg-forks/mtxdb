@@ -14,6 +14,19 @@ fn test_root(name: &str) -> PathBuf {
     path
 }
 
+fn run_collection_policies(collection: [u8; 16]) -> PoolPolicies {
+    PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
+                collection_id: collection,
+                value_len: 8,
+            }),
+            ..PoolPolicy::default()
+        },
+    )
+}
+
 #[test]
 fn point_mapping_config_reaches_database_and_standalone_pools() {
     for (point_enabled, index_enabled) in
@@ -4814,16 +4827,7 @@ fn a_configured_run_collection_round_trips_through_the_database() {
 fn a_pool_with_runs_but_no_configuration_refuses_to_open() {
     let root = test_root("run_collection_unconfigured");
     let collection = [0x42; 16];
-    let policies = PoolPolicies::default().with(
-        ShardType::State,
-        PoolPolicy {
-            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
-                collection_id: collection,
-                value_len: 8,
-            }),
-            ..PoolPolicy::default()
-        },
-    );
+    let policies = run_collection_policies(collection);
     {
         let db = Database::open_with_policies(root.clone(), policies).unwrap();
         drop(db);
@@ -4840,16 +4844,7 @@ fn a_pool_with_runs_but_no_configuration_refuses_to_open() {
 fn a_run_backed_collection_rejects_direct_writes() {
     let root = test_root("run_collection_direct_write");
     let collection = [0x42; 16];
-    let policies = PoolPolicies::default().with(
-        ShardType::State,
-        PoolPolicy {
-            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
-                collection_id: collection,
-                value_len: 8,
-            }),
-            ..PoolPolicy::default()
-        },
-    );
+    let policies = run_collection_policies(collection);
     let db = Database::open_with_policies(root.clone(), policies).unwrap();
     let error = db
         .pool(ShardType::State)
@@ -4870,16 +4865,7 @@ fn a_run_backed_collection_rejects_direct_writes() {
 fn a_missing_run_key_does_not_rebuild_the_pack_index() {
     let root = test_root("run_collection_no_rebuild");
     let collection = [0x42; 16];
-    let policies = PoolPolicies::default().with(
-        ShardType::State,
-        PoolPolicy {
-            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
-                collection_id: collection,
-                value_len: 8,
-            }),
-            ..PoolPolicy::default()
-        },
-    );
+    let policies = run_collection_policies(collection);
     let db = Database::open_with_policies(root.clone(), policies).unwrap();
     // The database writer turns refresh-on-miss off; turn it back on so the
     // test would fail if a run miss still escalated to a pack rebuild.
@@ -4913,16 +4899,7 @@ fn a_run_record_uses_the_effective_version_for_conditional_writes() {
     let root = test_root("run_effective_version");
     let collection = [0x42; 16];
     let key = [0x11; 16];
-    let policies = PoolPolicies::default().with(
-        ShardType::State,
-        PoolPolicy {
-            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
-                collection_id: collection,
-                value_len: 8,
-            }),
-            ..PoolPolicy::default()
-        },
-    );
+    let policies = run_collection_policies(collection);
     let db = Database::open_with_policies(root.clone(), policies).unwrap();
     let first = db.begin_transaction();
     first
@@ -5013,16 +4990,7 @@ fn a_reopened_run_record_uses_retained_log_token() {
     let root = test_root("run_reopen_floor");
     let collection = [0x42; 16];
     let key = [0x11; 16];
-    let policies = PoolPolicies::default().with(
-        ShardType::State,
-        PoolPolicy {
-            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
-                collection_id: collection,
-                value_len: 8,
-            }),
-            ..PoolPolicy::default()
-        },
-    );
+    let policies = run_collection_policies(collection);
     {
         let db = Database::open_with_policies(root.clone(), policies).unwrap();
         let txn = db.begin_transaction();
@@ -5136,74 +5104,265 @@ fn a_pack_collection_delete_version_tracks_a_newer_floor() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Packs checkpointed ahead of a never-flushed run store must not let the log
-/// reclaim the run writes, which exist only in the log and the memtable.
+/// A pool whose only writes are run-backed must still advance the pack side of
+/// `min(pack, run)` when a sync flushes the runs, or reclaim never moves.
 #[test]
-fn a_sync_after_reopen_never_reclaims_unflushed_run_writes() {
-    let root = test_root("run_unflushed_reclaim");
-    let runs = [0x42; 16];
-    let packed = [0x55; 16];
-    let key = node(1);
-    let policies = PoolPolicies::default().with(
-        ShardType::State,
-        PoolPolicy {
-            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
-                collection_id: runs,
-                value_len: 8,
-            }),
-            ..PoolPolicy::default()
-        },
-    );
+fn a_run_only_collection_reclaims_its_log_history_after_sync() {
+    let root = test_root("run_only_reclaim");
+    let collection = [0x43; 16];
+    let key_a = node(1);
+    let key_b = node(2);
+    let policies = run_collection_policies(collection);
+    let flushed_lsn;
     {
         let db = Database::open_with_policies(root.clone(), policies).unwrap();
         let txn = db.begin_transaction();
-        txn.put(ShardType::State, runs, key, &data(b"11111111"))
+        txn.put(ShardType::State, collection, key_a, &data(b"aaaaaaaa"))
             .unwrap();
-        txn.put(ShardType::State, packed, node(2), &data(b"packed"))
+        txn.put(ShardType::State, collection, key_b, &data(b"bbbbbbbb"))
             .unwrap();
         txn.commit().unwrap();
+
         db.pool(ShardType::State).sync_all().unwrap();
+        flushed_lsn = db.coordinator().committed_lsn();
+        assert!(flushed_lsn > 0);
+        assert!(
+            db.pool(ShardType::State).durable_coverage() >= flushed_lsn,
+            "a run-only sync must publish the run coverage"
+        );
         assert_eq!(
             db.coordinator().reclaimed_history_through(ShardType::State),
-            0,
-            "the first session must not reclaim the unflushed run write"
-        );
-    }
-    {
-        let db = Database::open_with_policies(root.clone(), policies).unwrap();
-        let pool = db.pool(ShardType::State);
-        let pack_lsn = PackfileStorage::read_journal_lsn(&db.layout().pool_path(ShardType::State));
-        assert!(
-            pack_lsn > 0,
-            "precondition: the packs are ahead of the runs"
-        );
-        assert_eq!(
-            pool.durable_coverage(),
-            0,
-            "precondition: the run store has flushed nothing"
-        );
-
-        pool.sync_all().unwrap();
-
-        let reclaimed = db.coordinator().reclaimed_history_through(ShardType::State);
-        assert_eq!(
-            reclaimed, 0,
-            "DATA LOSS: sync reclaimed the log through LSN {reclaimed} (pack position \
-             {pack_lsn}) while the run store covers 0"
+            flushed_lsn,
+            "a run-only sync must reclaim the log it flushed"
         );
     }
     {
         let db = Database::open_with_policies(root.clone(), policies)
-            .expect("reopen after sync must still replay the run write");
-        let (records, _) = db
+            .expect("reopen after reclaim must find the run-only flush");
+        let (records, versions) = db
             .pool(ShardType::State)
-            .get_with_record_versions(&runs, &[key])
+            .get_with_record_versions(&collection, &[key_a, key_b])
             .unwrap();
         assert_eq!(
             records[0].as_ref().map(|record| record.bytes.as_ref()),
-            Some(&b"11111111"[..]),
-            "the unflushed run write survived"
+            Some(&b"aaaaaaaa"[..])
         );
+        assert_eq!(
+            records[1].as_ref().map(|record| record.bytes.as_ref()),
+            Some(&b"bbbbbbbb"[..])
+        );
+        let update = db.begin_transaction();
+        update
+            .expect_record_version(ShardType::State, collection, key_a, versions[0])
+            .unwrap();
+        update
+            .put(ShardType::State, collection, key_a, &data(b"AAAAAAAA"))
+            .unwrap();
+        update.commit().unwrap();
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A sync that runs while a group is published but not yet applied must not
+/// publish that group's LSN as run coverage: the run store does not hold it.
+#[test]
+fn a_sync_does_not_publish_a_waiting_run_write() {
+    let root = test_root("run_waiting_sync");
+    let collection = [0x45; 16];
+    let key = node(1);
+    let policies = run_collection_policies(collection);
+    let db = Arc::new(Database::open_with_policies(root.clone(), policies).unwrap());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    *db.materialize_pause_hook.lock() = Some(Arc::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
+    }));
+    let writer = Arc::clone(&db);
+    let handle = std::thread::spawn(move || {
+        let txn = writer.begin_transaction();
+        txn.put(ShardType::State, collection, key, &data(b"waiting!"))
+            .unwrap();
+        txn.commit().unwrap();
+    });
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("commit must reach the materialization pause");
+
+    // The group is durable after this sync, but it is still marked waiting, so
+    // the run store must not claim it.
+    db.pool(ShardType::State).sync_all().unwrap();
+    let waiting_lsn = db.coordinator().committed_lsn();
+    assert!(waiting_lsn > 0);
+    assert_eq!(
+        db.pool(ShardType::State).durable_coverage(),
+        0,
+        "the waiting group has not reached the run store"
+    );
+    assert!(
+        db.coordinator().reclaimed_history_through(ShardType::State) < waiting_lsn,
+        "reclaim must not pass a group the run store has not applied"
+    );
+
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+
+    db.pool(ShardType::State).sync_all().unwrap();
+    // The first sync checkpointed before the write applied, so force a
+    // checkpoint to make the pack side cover the now-published run group.
+    db.pool(ShardType::State).force_index_checkpoint().unwrap();
+    assert!(
+        db.pool(ShardType::State).durable_coverage() >= waiting_lsn,
+        "a later sync may publish the applied group"
+    );
+    let run_directory = db
+        .layout()
+        .pool_path(ShardType::State)
+        .join("runs")
+        .join(format!("{:032x}", u128::from_be_bytes(collection)));
+    assert!(
+        std::fs::read_dir(&run_directory)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("manifest-")),
+        "the successful sync must leave a published run manifest"
+    );
+    drop(db);
+    assert!(
+        run_directory.exists(),
+        "dropping the database keeps its runs"
+    );
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let (records, _) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    assert_eq!(
+        records[0].as_ref().map(|record| record.bytes.as_ref()),
+        Some(&b"waiting!"[..])
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A sync must publish the run store before it lets the log reclaim the groups
+/// carrying those writes; after reopen, the run write must still be readable.
+#[test]
+fn a_sync_flushes_run_writes_before_reclaiming_their_log_history() {
+    let root = test_root("run_unflushed_reclaim");
+    let runs = [0x42; 16];
+    let packed = [0x55; 16];
+    let key = node(1);
+    let policies = run_collection_policies(runs);
+    let stale_token;
+    let flushed_lsn;
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let first = db.begin_transaction();
+        first
+            .put(ShardType::State, runs, key, &data(b"11111111"))
+            .unwrap();
+        first.commit().unwrap();
+        let (_, first_versions) = db
+            .pool(ShardType::State)
+            .get_with_record_versions(&runs, &[key])
+            .unwrap();
+        stale_token = first_versions[0];
+
+        let second = db.begin_transaction();
+        second
+            .put(ShardType::State, runs, key, &data(b"22222222"))
+            .unwrap();
+        second
+            .put(ShardType::State, packed, node(2), &data(b"packed"))
+            .unwrap();
+        second.commit().unwrap();
+
+        db.pool(ShardType::State).sync_all().unwrap();
+        flushed_lsn = db.coordinator().committed_lsn();
+        assert!(flushed_lsn > 0);
+
+        // The run store must cover the writes before the log may drop them, and
+        // the reclaim must actually reach them so the reopen exercises cold
+        // recovery rather than WAL replay.
+        let covered = db.pool(ShardType::State).durable_coverage();
+        assert!(
+            covered >= flushed_lsn,
+            "sync published coverage {covered} below the durable log {flushed_lsn}"
+        );
+        assert_eq!(
+            db.coordinator().reclaimed_history_through(ShardType::State),
+            flushed_lsn,
+            "sync must reclaim the log it has both flushed and published"
+        );
+    }
+    assert_reclaimed_run_tokens(&root, policies, runs, key, stale_token, flushed_lsn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn assert_reclaimed_run_tokens(
+    root: &std::path::Path,
+    policies: PoolPolicies,
+    runs: [u8; 16],
+    key: NodeId,
+    stale_token: u64,
+    flushed_lsn: u64,
+) {
+    let db = Database::open_with_policies(root.to_path_buf(), policies)
+        .expect("reopen after reclaim must find the flush");
+    let (records, versions) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&runs, &[key])
+        .unwrap();
+    assert_eq!(
+        records[0].as_ref().map(|record| record.bytes.as_ref()),
+        Some(&b"22222222"[..]),
+        "the flushed run write survived reclaim"
+    );
+    assert!(
+        versions[0] > stale_token && versions[0] <= flushed_lsn,
+        "a cold run record must resolve newer than the pre-update token and at or \
+         below its durable coverage, got {} for token {stale_token} and coverage \
+         {flushed_lsn}",
+        versions[0]
+    );
+
+    // The token from before the later write must remain stale after the
+    // WAL history that carried that write has been reclaimed.
+    let stale = db.begin_transaction();
+    stale
+        .expect_record_version(ShardType::State, runs, key, stale_token)
+        .unwrap();
+    stale
+        .put(ShardType::State, runs, key, &data(b"stale!!!"))
+        .unwrap();
+    assert!(matches!(
+        stale.commit(),
+        Err(crate::storage::StorageError::StaleRead { .. })
+    ));
+
+    // A client that observed the key as absent must not overwrite the
+    // record after its version was reclaimed.
+    let absent = db.begin_transaction();
+    absent
+        .expect_record_version(ShardType::State, runs, key, 0)
+        .unwrap();
+    absent
+        .put(ShardType::State, runs, key, &data(b"absent!!"))
+        .unwrap();
+    assert!(matches!(
+        absent.commit(),
+        Err(crate::storage::StorageError::StaleRead { .. })
+    ));
+
+    // The returned token must still pass the conditional-write check.
+    let update = db.begin_transaction();
+    update
+        .expect_record_version(ShardType::State, runs, key, versions[0])
+        .unwrap();
+    update
+        .put(ShardType::State, runs, key, &data(b"22222222"))
+        .unwrap();
+    update.commit().unwrap();
 }

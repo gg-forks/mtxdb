@@ -6390,7 +6390,10 @@ impl StorageEngine for PackfileStorage {
         let started = std::time::Instant::now();
         let mut timings = SyncTimings::default();
         let pending_generation = self.mark_sync_pending_age(&mut timings);
-        let result = self.sync_durability(true, &mut timings);
+        let mut result = self.sync_durability(true, &mut timings);
+        if result.is_ok() {
+            result = self.flush_run_bindings();
+        }
         if result.is_ok() {
             self.persist_index_checkpoint_or_delta(&mut timings);
             // A run flush may have advanced the effective coverage after the
@@ -6427,6 +6430,39 @@ impl StorageEngine for PackfileStorage {
 }
 
 impl PackfileStorage {
+    /// Publish every run binding through the durable journal frontier.
+    ///
+    /// Only groups that are both fsynced in the log and already applied to the
+    /// binding may be published: a run may never claim coverage the log cannot
+    /// replay. Compaction is deliberately not part of the barrier. It rewrites
+    /// every run and a failure poisons the store; a durability barrier should
+    /// neither pay that cost nor take that risk on every sync.
+    fn flush_run_bindings(&self) -> Result<(), StorageError> {
+        // Snapshot before touching a binding so no disk I/O holds the map lock.
+        let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let Some(journal) = self.journal() else {
+            return Ok(());
+        };
+        let through = if let Some(pool) = pool_from_tag(self.journal_pool.load(Ordering::Acquire)) {
+            // `committed_lsn_for_pool` already stops below the first published
+            // group whose writes are not materialized.
+            journal.committed_lsn_for_pool(pool)
+        } else {
+            // Untagged logs have no per-pool watermark, so bound the global
+            // frontier by the first waiting group. Read the committed value
+            // first: a group published in between must not slip past the floor.
+            let committed = journal.committed_lsn();
+            committed.min(journal.unmaterialized_floor())
+        };
+        for binding in &bindings {
+            binding.flush(through)?;
+        }
+        Ok(())
+    }
+
     /// Check collection existence using the historical boolean API.
     ///
     /// Call [`Self::try_collection_exists`] when storage errors must be
@@ -6746,7 +6782,10 @@ impl PackfileStorage {
         let started = std::time::Instant::now();
         let mut timings = SyncTimings::default();
         let pending_generation = self.mark_sync_pending_age(&mut timings);
-        let result = self.sync_durability(false, &mut timings);
+        let mut result = self.sync_durability(false, &mut timings);
+        if result.is_ok() {
+            result = self.flush_run_bindings();
+        }
         if result.is_ok() {
             self.persist_index_checkpoint_or_delta(&mut timings);
             // A run flush may have advanced the effective coverage after the
