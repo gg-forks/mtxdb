@@ -482,3 +482,54 @@ fn an_empty_segment_does_not_rebuild_on_every_refresh() {
     }
     assert_eq!(overlay.tail_resets, 0);
 }
+
+/// A point lookup must not let an overlay entry that the runs already cover
+/// shadow a newer run record, including a collection delete.
+#[test]
+fn overlay_lookup_ignores_entries_the_runs_already_cover() {
+    let mut overlay = ReadJournal::empty(PathBuf::new(), 0, None);
+    let put = |overlay: &mut ReadJournal, id: [u8; 16], payload: &'static [u8], lsn: u64| {
+        overlay
+            .puts
+            .entry(COLLECTION)
+            .or_default()
+            .insert(id, (bytes::Bytes::from_static(payload), lsn));
+    };
+    put(&mut overlay, [0x01; 16], b"old", 5);
+    put(&mut overlay, [0x02; 16], b"new", 15);
+    overlay
+        .removes
+        .entry(COLLECTION)
+        .or_default()
+        .insert([0x03; 16], 6);
+    overlay
+        .removes
+        .entry(COLLECTION)
+        .or_default()
+        .insert([0x04; 16], 16);
+    overlay.delete_lsn.insert(COLLECTION, 7);
+
+    let ids = [[0x01; 16], [0x02; 16], [0x03; 16], [0x04; 16]];
+    let mut results = vec![None; ids.len()];
+    let unresolved = PackfileStorage::overlay_lookup(&overlay, &COLLECTION, &ids, &mut results, 10);
+    assert_eq!(
+        unresolved,
+        Some(vec![0, 2]),
+        "covered entries fall through to the runs"
+    );
+    assert!(results[0].is_none(), "a covered put does not win");
+    assert_eq!(
+        results[1].as_ref().map(|data| data.bytes.as_ref()),
+        Some(&b"new"[..]),
+        "a newer put wins"
+    );
+    assert!(results[2].is_none(), "a covered remove falls through");
+    assert!(results[3].is_none(), "a newer remove resolves the id");
+
+    let mut results = vec![None; ids.len()];
+    assert_eq!(
+        PackfileStorage::overlay_lookup(&overlay, &COLLECTION, &ids, &mut results, 0),
+        None,
+        "a delete above the bound still suppresses the durable fallback"
+    );
+}

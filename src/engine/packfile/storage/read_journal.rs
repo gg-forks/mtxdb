@@ -1188,6 +1188,9 @@ impl PackfileStorage {
         // overlay-ahead boundary would pair data that predates a publication
         // with the version that publication already advanced, and the reader's
         // conditional commit would then clobber the pending write.
+        // A run's `covered_lsn` is deliberately not used here: it may filter a
+        // stale overlay entry, but it is not an authority token and must not
+        // advance the certified boundary.
         let boundary = if with_boundary {
             if let Some(overlay) = guard.as_ref() {
                 overlay.observed_lsn.min(self.durable_read_boundary())
@@ -1212,7 +1215,11 @@ impl PackfileStorage {
         // may still hold pre-delete records, so falling back for missing keys
         // would resurrect them. Return the overlay's view (post-delete puts
         // only) until the delete is covered.
-        let Some(unresolved) = Self::overlay_lookup(overlay, collection_id, ids, &mut results)
+        let above_lsn = self
+            .run_binding(collection_id)
+            .map_or(0, |binding| binding.covered_lsn());
+        let Some(unresolved) =
+            Self::overlay_lookup(overlay, collection_id, ids, &mut results, above_lsn)
         else {
             return Ok((results, boundary));
         };
@@ -1240,34 +1247,39 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         ids: &[NodeId],
         results: &mut [Option<NodeData>],
+        above_lsn: u64,
     ) -> Option<Vec<usize>> {
+        // An overlay entry at or below `above_lsn` is already in the durable
+        // source this collection reads. For a run-backed collection that
+        // source is the runs, so letting an older overlay entry win would
+        // shadow a newer run record.
+        let put = |id: &NodeId| {
+            overlay
+                .puts
+                .get(collection_id)
+                .and_then(|committed| committed.get(id))
+                .filter(|(_, lsn)| *lsn > above_lsn)
+        };
+        let removed = |id: &NodeId| {
+            overlay
+                .removes
+                .get(collection_id)
+                .and_then(|removed| removed.get(id))
+                .is_some_and(|lsn| *lsn > above_lsn)
+        };
         let mut unresolved = Vec::new();
-        match overlay.puts.get(collection_id) {
-            Some(committed) => {
-                for (index, id) in ids.iter().enumerate() {
-                    match committed.get(id) {
-                        Some((payload, _)) => results[index] = Some(NodeData::new(payload.clone())),
-                        None if overlay
-                            .removes
-                            .get(collection_id)
-                            .is_some_and(|removed| removed.contains_key(id)) => {}
-                        None => unresolved.push(index),
-                    }
-                }
-            }
-            None => {
-                for (index, id) in ids.iter().enumerate() {
-                    if !overlay
-                        .removes
-                        .get(collection_id)
-                        .is_some_and(|removed| removed.contains_key(id))
-                    {
-                        unresolved.push(index);
-                    }
-                }
+        for (index, id) in ids.iter().enumerate() {
+            match put(id) {
+                Some((payload, _)) => results[index] = Some(NodeData::new(payload.clone())),
+                None if removed(id) => {}
+                None => unresolved.push(index),
             }
         }
-        if overlay.delete_lsn.contains_key(collection_id) {
+        let deleted = overlay
+            .delete_lsn
+            .get(collection_id)
+            .is_some_and(|lsn| *lsn > above_lsn);
+        if deleted {
             None
         } else {
             Some(unresolved)
@@ -1289,7 +1301,11 @@ impl PackfileStorage {
             return self.get_many_with_refresh(collection_id, ids);
         };
         let mut results: Vec<Option<NodeData>> = vec![None; ids.len()];
-        let Some(unresolved) = Self::overlay_lookup(overlay, collection_id, ids, &mut results)
+        let above_lsn = self
+            .run_binding(collection_id)
+            .map_or(0, |binding| binding.covered_lsn());
+        let Some(unresolved) =
+            Self::overlay_lookup(overlay, collection_id, ids, &mut results, above_lsn)
         else {
             return Ok(results);
         };
