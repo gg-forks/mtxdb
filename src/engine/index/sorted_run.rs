@@ -1144,9 +1144,23 @@ pub enum DeleteRetention {
 /// [`SortedRunWriter::finish`].
 pub fn merge_runs(
     inputs: &[&SortedRun],
-    mut output: SortedRunWriter,
+    output: SortedRunWriter,
     deletes: DeleteRetention,
 ) -> Result<Option<RunSummary>, SortedRunError> {
+    merge_runs_tracked(inputs, output, deletes).map(|(summary, _)| summary)
+}
+
+/// [`merge_runs`], also reporting the highest LSN whose delete was dropped.
+/// The caller stores that as its delete floor, so a later replay cannot
+/// resurrect the deleted version.
+///
+/// # Errors
+/// As [`merge_runs`].
+pub(crate) fn merge_runs_tracked(
+    inputs: &[&SortedRun],
+    mut output: SortedRunWriter,
+    deletes: DeleteRetention,
+) -> Result<(Option<RunSummary>, u64), SortedRunError> {
     if inputs.iter().any(|run| {
         run.collection_id != output.collection_id || run.shape.value_len != output.shape.value_len
     }) {
@@ -1159,6 +1173,7 @@ pub fn merge_runs(
     for source in &mut sources {
         heads.push(source.next().transpose()?);
     }
+    let mut dropped_delete_lsn = 0;
     while let Some(id) = heads.iter().flatten().map(|entry| entry.id).min() {
         let mut winner: Option<RunEntry> = None;
         // Only disagreement at the winning LSN matters, so the outcome does not
@@ -1188,10 +1203,12 @@ pub fn merge_runs(
         if let Some(entry) = winner {
             if deletes == DeleteRetention::Keep || entry.record.op != RunOp::Delete {
                 output.push(&entry)?;
+            } else {
+                dropped_delete_lsn = dropped_delete_lsn.max(entry.record.lsn);
             }
         }
     }
-    output.finish()
+    Ok((output.finish()?, dropped_delete_lsn))
 }
 
 #[cfg(test)]

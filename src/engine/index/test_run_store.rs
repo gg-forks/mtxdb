@@ -238,16 +238,12 @@ fn writes_do_not_advance_coverage_until_flushed() {
     let mut store = create(&dir);
     put(&mut store, 1, 5, 10);
     assert_eq!(store.coverage_lsn(), 0, "memtable is not coverage");
-    assert!(
-        matches!(
-            store.flush(4),
-            Err(RunStoreError::UnflushedAbove {
-                through: 4,
-                newest: 5
-            })
-        ),
-        "a boundary below a held write"
-    );
+    // A newer write must not block a flush of an older boundary: the
+    // coordinator may materialize a later group first.
+    store.flush(4).expect("flush below a held write");
+    assert_eq!(store.coverage_lsn(), 4, "older boundary covered");
+    assert_eq!(store.memtable_len(), 1, "newer write still held");
+    assert_eq!(store.get(&id(1)).expect("get"), Some(put_record(5, 10)));
     store.flush(7).expect("flush");
     assert_eq!(store.coverage_lsn(), 7, "covered");
     assert_eq!(store.memtable_len(), 0, "memtable emptied");
@@ -610,4 +606,161 @@ fn matches_a_map_through_flushes_compactions_and_restarts() {
         flushes > 50 && compactions > 50 && restarts > 50,
         "each path ran: {flushes} {compactions} {restarts}"
     );
+}
+
+#[test]
+fn a_dropped_delete_raises_the_delete_floor_durably() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    put(&mut store, 2, 2, 20);
+    store.flush(2).expect("flush");
+    delete(&mut store, 1, 3);
+    store.flush(3).expect("flush");
+    assert_eq!(store.delete_floor_lsn(), 0, "delete still in a run");
+    store.compact().expect("compact drops the delete");
+    assert_eq!(store.delete_floor_lsn(), 3, "dropped delete recorded");
+    assert_eq!(store.get(&id(1)).expect("get"), None);
+    assert_eq!(
+        store.apply(id(1), put_record(1, 10)).expect("replay"),
+        Applied::AlreadyCovered,
+        "an old put cannot resurrect the id"
+    );
+    drop(store);
+    let reopened = reopen(&dir);
+    assert_eq!(reopened.delete_floor_lsn(), 3, "durable floor");
+    assert_eq!(reopened.get(&id(1)).expect("get"), None);
+}
+
+#[test]
+fn clear_forgets_runs_and_keeps_writes_newer_than_the_boundary() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    put(&mut store, 2, 2, 20);
+    store.flush(2).expect("flush");
+    put(&mut store, 3, 4, 40); // committed after the collection delete
+    store.clear(3).expect("clear");
+    assert_eq!((store.run_count(), store.coverage_lsn()), (0, 3));
+    assert_eq!(store.delete_floor_lsn(), 3, "floor follows the clear");
+    assert_eq!(store.get(&id(1)).expect("get"), None);
+    assert_eq!(store.get(&id(2)).expect("get"), None);
+    assert_eq!(
+        store.get(&id(3)).expect("get"),
+        Some(put_record(4, 40)),
+        "a newer write survives the clear"
+    );
+    store.flush(4).expect("flush the survivor");
+    drop(store);
+    let reopened = reopen(&dir);
+    assert_eq!(reopened.get(&id(1)).expect("get"), None);
+    assert_eq!(
+        reopened.get(&id(3)).expect("get"),
+        Some(put_record(4, 40)),
+        "durable"
+    );
+}
+
+#[test]
+fn iter_live_merges_sources_and_hides_deletes() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    put(&mut store, 2, 2, 20);
+    put(&mut store, 4, 3, 40);
+    store.flush(3).expect("flush");
+    put(&mut store, 1, 4, 11);
+    delete(&mut store, 2, 5);
+    put(&mut store, 3, 6, 30);
+    // A second run, so the merge has to combine two on-disk sources.
+    store.flush(6).expect("flush");
+    put(&mut store, 5, 7, 50);
+
+    let live: Vec<(RunId, Vec<u8>)> = store
+        .iter_live()
+        .expect("iter")
+        .map(|item| item.expect("entry"))
+        .collect();
+    assert_eq!(
+        live,
+        vec![
+            (id(1), value(11)),
+            (id(3), value(30)),
+            (id(4), value(40)),
+            (id(5), value(50)),
+        ],
+        "ascending, newest wins, deletes hidden"
+    );
+}
+
+#[test]
+fn flush_preserves_older_version_when_key_is_overwritten_above_boundary() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 10, 100);
+    put(&mut store, 1, 11, 200);
+    store.flush(10).expect("flush the durable version");
+    drop(store);
+
+    // The log lost LSN 11 in the power cut, so replay offers only LSN 10.
+    let mut reopened = reopen(&dir);
+    assert_eq!(
+        reopened.get(&id(1)).expect("get"),
+        Some(put_record(10, 100)),
+        "the version durable at the boundary survived"
+    );
+    assert_eq!(
+        reopened
+            .apply(id(1), put_record(10, 100))
+            .expect("replay"),
+        Applied::AlreadyCovered
+    );
+    assert_eq!(
+        reopened.get(&id(1)).expect("get"),
+        Some(put_record(10, 100)),
+        "still present after replay"
+    );
+}
+
+#[test]
+fn pending_clear_above_flush_boundary_does_not_drop_older_durable_writes() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    put(&mut store, 2, 2, 20);
+    assert_eq!(store.apply_clear(3).expect("clear"), Applied::Stored);
+    assert_eq!(store.get(&id(1)).expect("get"), None);
+    assert_eq!(store.get(&id(2)).expect("get"), None);
+
+    // The clear at LSN 3 never became durable; only LSN 2 is synced.
+    store.flush(2).expect("flush through the durable prefix");
+    drop(store);
+    let reopened = reopen(&dir);
+    assert_eq!(
+        reopened.get(&id(1)).expect("get"),
+        Some(put_record(1, 10)),
+        "the run the clear had shadowed is still there"
+    );
+    assert_eq!(
+        reopened.get(&id(2)).expect("get"),
+        Some(put_record(2, 20))
+    );
+}
+
+#[test]
+fn a_clear_can_be_reopened_and_does_not_revive_runs() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    store.clear(2).expect("clear");
+    drop(store);
+    let mut reopened = reopen(&dir);
+    assert_eq!(reopened.coverage_lsn(), 2);
+    assert_eq!(reopened.delete_floor_lsn(), 2);
+    assert_eq!(reopened.get(&id(1)).expect("get"), None);
+    assert_eq!(reopened.iter_live().expect("iter").count(), 0);
+    put(&mut reopened, 2, 3, 20);
+    assert_eq!(reopened.get(&id(2)).expect("get"), Some(put_record(3, 20)));
 }

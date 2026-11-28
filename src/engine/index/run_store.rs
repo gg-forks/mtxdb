@@ -20,15 +20,15 @@
 //! This type assumes one writer for its directory; it takes no lock of its own.
 //! The engine does not use it yet.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::sorted_run::{
-    merge_runs, DeleteRetention, RunEntry, RunId, RunOp, RunRecord, SortedRun, SortedRunError,
-    SortedRunWriter, MAX_VALUE_LEN,
+    merge_runs_tracked, DeleteRetention, RunEntries, RunEntry, RunId, RunOp, RunRecord, SortedRun,
+    SortedRunError, SortedRunWriter, MAX_VALUE_LEN,
 };
 
 const MANIFEST_MAGIC: [u8; 8] = *b"MTXRMAN1";
@@ -56,13 +56,6 @@ pub enum RunStoreError {
     Corrupt(&'static str),
     /// The caller's collection id or value length differs from the store's.
     Mismatch(&'static str),
-    /// A flush boundary is below a write still in the memtable.
-    UnflushedAbove {
-        /// The requested boundary.
-        through: u64,
-        /// The newest LSN in the memtable.
-        newest: u64,
-    },
     /// A flush boundary is below what is already covered.
     CoverageBackwards {
         /// The requested boundary.
@@ -83,10 +76,6 @@ impl fmt::Display for RunStoreError {
             Self::NotEmpty => f.write_str("run store directory is not empty"),
             Self::Corrupt(what) => write!(f, "corrupt run store: {what}"),
             Self::Mismatch(what) => write!(f, "run store differs in {what}"),
-            Self::UnflushedAbove { through, newest } => write!(
-                f,
-                "flush through LSN {through} would leave a write at LSN {newest} behind"
-            ),
             Self::CoverageBackwards { through, covered } => write!(
                 f,
                 "flush through LSN {through} is below the covered LSN {covered}"
@@ -157,6 +146,10 @@ struct Manifest {
     value_len: u16,
     generation: u64,
     covered_lsn: u64,
+    /// Highest LSN whose delete this store has permanently forgotten: through
+    /// a [`RunStore::clear`] or a compaction that dropped `RunOp::Delete`.
+    /// Conditional writes must never resurrect a version at or below it.
+    delete_floor_lsn: u64,
     next_run: u64,
     /// Oldest first.
     runs: Vec<RunRow>,
@@ -180,7 +173,7 @@ impl Manifest {
         bytes.extend_from_slice(&self.value_len.to_le_bytes());
         bytes.extend_from_slice(&[0; 2]);
         bytes.extend_from_slice(&self.collection_id);
-        bytes.extend_from_slice(&[0; 8]);
+        bytes.extend_from_slice(&self.delete_floor_lsn.to_le_bytes());
         bytes.extend_from_slice(&self.generation.to_le_bytes());
         bytes.extend_from_slice(&self.covered_lsn.to_le_bytes());
         bytes.extend_from_slice(&self.next_run.to_le_bytes());
@@ -214,7 +207,7 @@ impl Manifest {
         if body[0..8] != MANIFEST_MAGIC || le_u32(&body[8..12]) != MANIFEST_VERSION {
             return Err(Corrupt("manifest magic or version"));
         }
-        if body[14..16] != [0; 2] || body[32..40] != [0; 8] || body[68..72] != [0; 4] {
+        if body[14..16] != [0; 2] || body[68..72] != [0; 4] {
             return Err(Corrupt("manifest reserved field"));
         }
         let count = le_u32(&body[64..68]) as usize;
@@ -227,11 +220,15 @@ impl Manifest {
             collection_id: body[16..32].try_into().expect("collection id width"),
             generation: le_u64(&body[40..48]),
             covered_lsn: le_u64(&body[48..56]),
+            delete_floor_lsn: le_u64(&body[32..40]),
             next_run: le_u64(&body[56..64]),
             runs: Vec::with_capacity(count),
         };
         if manifest.value_len == 0 || manifest.value_len > MAX_VALUE_LEN {
             return Err(Corrupt("manifest parameters"));
+        }
+        if manifest.delete_floor_lsn > manifest.covered_lsn {
+            return Err(Corrupt("delete floor is newer than the covered LSN"));
         }
         for row in body[MANIFEST_HEADER_LEN..]
             .as_chunks::<MANIFEST_ROW_LEN>()
@@ -331,6 +328,14 @@ pub struct RunStore {
     /// In manifest order, oldest first.
     runs: Vec<SortedRun>,
     memtable: BTreeMap<RunId, RunRecord>,
+    /// Prior memtable versions for ids overwritten before a flush, ascending
+    /// by LSN. A flush below the newest write must publish the version that
+    /// was durable at its boundary, not silently drop it.
+    older: HashMap<RunId, Vec<RunRecord>>,
+    /// Collection-delete LSNs applied in memory but not yet durable in a
+    /// manifest. Reads hide older data, but nothing is unlinked until the
+    /// delete's manifest is published.
+    pending_clears: BTreeSet<u64>,
     poisoned: bool,
     #[cfg(test)]
     crash_at: Option<CrashAt>,
@@ -360,6 +365,7 @@ impl RunStore {
             value_len,
             generation: 1,
             covered_lsn: 0,
+            delete_floor_lsn: 0,
             next_run: 1,
             runs: Vec::new(),
         };
@@ -376,6 +382,8 @@ impl RunStore {
             manifest,
             runs,
             memtable: BTreeMap::new(),
+            older: HashMap::new(),
+            pending_clears: BTreeSet::new(),
             poisoned: false,
             #[cfg(test)]
             crash_at: None,
@@ -461,6 +469,14 @@ impl RunStore {
         self.manifest.covered_lsn
     }
 
+    /// The highest LSN whose delete this store has forgotten. A version at or
+    /// below this can never become live again, because the delete that killed
+    /// it may no longer be in any run.
+    #[must_use]
+    pub fn delete_floor_lsn(&self) -> u64 {
+        self.manifest.delete_floor_lsn
+    }
+
     /// Number of live runs.
     #[must_use]
     pub fn run_count(&self) -> usize {
@@ -480,9 +496,9 @@ impl RunStore {
         Ok(())
     }
 
-    /// Apply a committed write, live or replayed, to the memtable. Writes must
-    /// arrive in commit order; of two with one LSN the later call wins, as the
-    /// later mutation of one group does.
+    /// Apply a committed write, live or replayed, to the memtable. Writes need
+    /// not arrive in commit order: a newer version is retained so a flush below
+    /// it can still publish the older durable version.
     ///
     /// # Errors
     /// Returns a value-length error, or [`RunStoreError::Poisoned`].
@@ -503,14 +519,58 @@ impl RunStore {
         if record.lsn <= self.manifest.covered_lsn {
             return Ok(Applied::AlreadyCovered);
         }
-        if self
-            .memtable
-            .get(&id)
-            .is_some_and(|current| current.lsn > record.lsn)
-        {
-            return Ok(Applied::Superseded);
+        // A pending collection delete hides everything at or below it. Keep
+        // the write out of the way until the delete is published or lost.
+        if record.lsn <= self.clear_floor() {
+            return Ok(Applied::AlreadyCovered);
         }
-        self.memtable.insert(id, record);
+        match self.memtable.get(&id) {
+            None => {
+                self.memtable.insert(id, record);
+                Ok(Applied::Stored)
+            }
+            Some(current) if record.lsn > current.lsn => {
+                self.older.entry(id).or_default().push(current.clone());
+                self.memtable.insert(id, record);
+                Ok(Applied::Stored)
+            }
+            Some(current) if record.lsn == current.lsn => {
+                // Same group: the later mutation wins.
+                self.memtable.insert(id, record);
+                Ok(Applied::Stored)
+            }
+            Some(_) => {
+                let history = self.older.entry(id).or_default();
+                match history.iter().position(|old| old.lsn >= record.lsn) {
+                    Some(position) if history[position].lsn == record.lsn => {
+                        history[position] = record;
+                    }
+                    Some(position) => history.insert(position, record),
+                    None => history.push(record),
+                }
+                Ok(Applied::Superseded)
+            }
+        }
+    }
+
+    /// The newest pending in-memory collection delete, or 0. Reads at or below
+    /// it must not consult runs.
+    fn clear_floor(&self) -> u64 {
+        self.pending_clears.last().copied().unwrap_or(0)
+    }
+
+    /// Record an in-memory collection delete at `lsn`. Nothing is dropped or
+    /// unlinked yet: the delete is not durable until [`Self::flush`] publishes
+    /// a manifest at or above it.
+    ///
+    /// # Errors
+    /// Returns [`RunStoreError::Poisoned`].
+    pub fn apply_clear(&mut self, lsn: u64) -> Result<Applied, RunStoreError> {
+        self.ensure_usable()?;
+        if lsn < self.manifest.covered_lsn {
+            return Ok(Applied::AlreadyCovered);
+        }
+        self.pending_clears.insert(lsn);
         Ok(Applied::Stored)
     }
 
@@ -521,8 +581,12 @@ impl RunStore {
     /// Returns a run error; damage is never reported as absence.
     pub fn get(&self, id: &RunId) -> Result<Option<RunRecord>, RunStoreError> {
         self.ensure_usable()?;
+        let clear_floor = self.clear_floor();
         if let Some(record) = self.memtable.get(id) {
-            return Ok(Some(record.clone()));
+            return Ok((record.lsn > clear_floor).then(|| record.clone()));
+        }
+        if clear_floor > 0 {
+            return Ok(None);
         }
         for run in self.runs.iter().rev() {
             if let Some(record) = run.get(id)? {
@@ -542,10 +606,19 @@ impl RunStore {
         if let [id] = ids {
             return Ok(vec![self.get(id)?]);
         }
+        let clear_floor = self.clear_floor();
         let mut results: Vec<Option<RunRecord>> = ids
             .iter()
-            .map(|id| self.memtable.get(id).cloned())
+            .map(|id| {
+                self.memtable
+                    .get(id)
+                    .filter(|record| record.lsn > clear_floor)
+                    .cloned()
+            })
             .collect();
+        if clear_floor > 0 {
+            return Ok(results);
+        }
         for run in self.runs.iter().rev() {
             let open: Vec<usize> = (0..ids.len())
                 .filter(|&position| results[position].is_none())
@@ -591,9 +664,11 @@ impl RunStore {
         Ok(number)
     }
 
-    /// Write the memtable to a new run and publish coverage through `through`.
-    /// With an empty memtable only the coverage advances, so that an idle
-    /// collection does not hold the log back.
+    /// Publish the exact state of every id at LSN `through` and advance
+    /// coverage to it. For an id overwritten after the boundary, the newest
+    /// version at or below it comes from [`Self::older`], so a durable write
+    /// is never dropped because a newer one is still only in the log. Entries
+    /// newer than `through` stay live in the memtable.
     ///
     /// The caller guarantees that every write to this collection at or below
     /// `through` has been applied, and that the log is **durable** through
@@ -601,41 +676,86 @@ impl RunStore {
     /// commit group whose other writes are then lost.
     ///
     /// # Errors
-    /// Returns [`RunStoreError::UnflushedAbove`] or
-    /// [`RunStoreError::CoverageBackwards`] without changing anything. Any
-    /// failure while publishing poisons the store.
+    /// Returns [`RunStoreError::CoverageBackwards`] without changing anything.
+    /// Any failure while publishing poisons the store.
     pub fn flush(&mut self, through: u64) -> Result<(), RunStoreError> {
         self.ensure_usable()?;
         let covered = self.manifest.covered_lsn;
         if through < covered {
             return Err(RunStoreError::CoverageBackwards { through, covered });
         }
-        if let Some(newest) = self.memtable.values().map(|record| record.lsn).max() {
-            if newest > through {
-                return Err(RunStoreError::UnflushedAbove { through, newest });
+        // A collection delete at or below the boundary makes every older
+        // source irrelevant to this snapshot.
+        let effective_clear = self.pending_clears.range(..=through).next_back().copied();
+        let min_lsn = effective_clear.unwrap_or(0);
+        let mut flushable = BTreeMap::new();
+        for (id, latest) in &self.memtable {
+            let at_boundary = if latest.lsn <= through {
+                Some(latest)
+            } else {
+                self.older
+                    .get(id)
+                    .and_then(|history| history.iter().rev().find(|record| record.lsn <= through))
+            };
+            if let Some(record) = at_boundary.filter(|record| record.lsn > min_lsn) {
+                flushable.insert(*id, record.clone());
             }
-        } else if through == covered {
+        }
+        if effective_clear.is_none() && flushable.is_empty() && through == covered {
             return Ok(());
         }
-        let result = self.publish_flush(through);
-        self.poisoned = result.is_err();
-        result
+        let result = self.publish_flush(through, effective_clear, &flushable);
+        match result {
+            Ok(replaced) => {
+                if effective_clear.is_some() {
+                    self.runs.clear();
+                    for row in replaced {
+                        // A failed removal is retried by the next open.
+                        let _ = fs::remove_file(run_path(&self.dir, row.number));
+                    }
+                }
+                self.memtable.retain(|_, record| record.lsn > through);
+                self.older.retain(|_, history| {
+                    history.retain(|record| record.lsn > through);
+                    !history.is_empty()
+                });
+                self.pending_clears.retain(|clear| *clear > through);
+                Ok(())
+            }
+            Err(error) => {
+                self.poisoned = true;
+                Err(error)
+            }
+        }
     }
 
-    fn publish_flush(&mut self, through: u64) -> Result<(), RunStoreError> {
+    /// Publish the manifest and any new run. Returns the replaced run rows,
+    /// which the caller must unlink only after the manifest is durable.
+    fn publish_flush(
+        &mut self,
+        through: u64,
+        effective_clear: Option<u64>,
+        entries: &BTreeMap<RunId, RunRecord>,
+    ) -> Result<Vec<RunRow>, RunStoreError> {
         let mut next = self.manifest.clone();
         next.covered_lsn = through;
+        let replaced = if let Some(clear) = effective_clear {
+            next.delete_floor_lsn = next.delete_floor_lsn.max(clear);
+            std::mem::take(&mut next.runs)
+        } else {
+            Vec::new()
+        };
         let mut added = None;
-        if !self.memtable.is_empty() {
+        if !entries.is_empty() {
             let number = Self::take_run_number(&mut next)?;
             let path = run_path(&self.dir, number);
             let mut writer = SortedRunWriter::create(
                 &path,
                 next.collection_id,
                 next.value_len,
-                self.memtable.len() as u64,
+                entries.len() as u64,
             )?;
-            for (id, record) in &self.memtable {
+            for (id, record) in entries {
                 writer.push(&RunEntry {
                     id: *id,
                     record: record.clone(),
@@ -649,9 +769,57 @@ impl RunStore {
             added = Some(run);
         }
         self.manifest = self.write_next_manifest(next)?;
-        self.runs.extend(added);
-        self.memtable.clear();
-        Ok(())
+        if let Some(run) = added {
+            self.runs.push(run);
+        }
+        Ok(replaced)
+    }
+
+    /// Forget the whole collection through `through`. The delete is applied in
+    /// memory first and only becomes destructive once a manifest at or above it
+    /// is published, so a power cut before the log is durable leaves the old
+    /// runs intact.
+    ///
+    /// # Errors
+    /// Returns [`RunStoreError::CoverageBackwards`] without changing anything.
+    /// Any failure while publishing poisons the store.
+    pub fn clear(&mut self, through: u64) -> Result<(), RunStoreError> {
+        let applied = self.apply_clear(through)?;
+        if applied == Applied::AlreadyCovered && through < self.manifest.covered_lsn {
+            return Ok(());
+        }
+        self.flush(through)
+    }
+
+    /// Every live `(id, value)` in ascending id order, merging the memtable and
+    /// all runs by highest LSN and suppressing `RunOp::Delete`. Damage and
+    /// equal-LSN conflicts are reported as error items.
+    ///
+    /// # Errors
+    /// Returns [`RunStoreError::Poisoned`] or a run error from the first read.
+    pub fn iter_live(&self) -> Result<LiveEntries<'_>, RunStoreError> {
+        self.ensure_usable()?;
+        let clear_floor = self.clear_floor();
+        let mut sources = Vec::with_capacity(self.runs.len());
+        if clear_floor == 0 {
+            for run in &self.runs {
+                sources.push(run.entries());
+            }
+        }
+        let mut heads = Vec::with_capacity(sources.len());
+        for source in &mut sources {
+            heads.push(source.next().transpose()?);
+        }
+        let memtable = self.memtable.iter();
+        Ok(LiveEntries {
+            sources,
+            heads,
+            memtable,
+            mem_head: None,
+            clear_floor,
+            started: false,
+            done: false,
+        })
     }
 
     /// Merge every run into one, dropping deletes. That is safe because the
@@ -682,7 +850,8 @@ impl RunStore {
             self.runs.iter().map(SortedRun::entry_count).sum(),
         )?;
         let inputs: Vec<&SortedRun> = self.runs.iter().collect();
-        let merged = merge_runs(&inputs, writer, DeleteRetention::Drop)?;
+        let (merged, dropped_delete_lsn) =
+            merge_runs_tracked(&inputs, writer, DeleteRetention::Drop)?;
         #[cfg(test)]
         self.crash_if(CrashAt::RunPublished)?;
         let output = match merged {
@@ -692,6 +861,9 @@ impl RunStore {
         let replaced = std::mem::take(&mut next.runs);
         next.runs
             .extend(output.iter().map(|run| RunRow::describe(number, run)));
+        // The merge dropped deletes, so their ids must never become visible
+        // again. Record the highest one as the store's version floor.
+        next.delete_floor_lsn = next.delete_floor_lsn.max(dropped_delete_lsn);
         self.manifest = self.write_next_manifest(next)?;
         self.runs = output.into_iter().collect();
         for row in replaced {
@@ -699,6 +871,102 @@ impl RunStore {
             let _ = fs::remove_file(run_path(&self.dir, row.number));
         }
         Ok(())
+    }
+}
+
+/// Iterator over the live contents of a [`RunStore`], in ascending id order.
+///
+/// Runs and the memtable are merged by highest LSN, so a delete in a newer
+/// source suppresses an older value. `Delete` records are never yielded.
+pub struct LiveEntries<'a> {
+    sources: Vec<RunEntries<'a>>,
+    heads: Vec<Option<RunEntry>>,
+    memtable: std::collections::btree_map::Iter<'a, RunId, RunRecord>,
+    mem_head: Option<(RunId, &'a RunRecord)>,
+    clear_floor: u64,
+    started: bool,
+    done: bool,
+}
+
+impl LiveEntries<'_> {
+    fn take_head(&mut self, index: usize) -> Result<Option<RunEntry>, RunStoreError> {
+        let entry = self.heads[index].take();
+        if entry.is_some() {
+            self.heads[index] = self.sources[index].next().transpose()?;
+        }
+        Ok(entry)
+    }
+}
+
+impl Iterator for LiveEntries<'_> {
+    type Item = Result<(RunId, Vec<u8>), RunStoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        if !self.started {
+            self.started = true;
+            self.mem_head = self.memtable.next().map(|(id, record)| (*id, record));
+            while self
+                .mem_head
+                .as_ref()
+                .is_some_and(|(_, record)| record.lsn <= self.clear_floor)
+            {
+                self.mem_head = self.memtable.next().map(|(id, record)| (*id, record));
+            }
+        }
+        loop {
+            let mut id: Option<RunId> = self.mem_head.as_ref().map(|(id, _)| *id);
+            for head in self.heads.iter().flatten() {
+                id = Some(id.map_or(head.id, |current| current.min(head.id)));
+            }
+            let Some(id) = id else {
+                self.done = true;
+                return None;
+            };
+            let mut winner: Option<RunRecord> = None;
+            for index in 0..self.heads.len() {
+                if self.heads[index].as_ref().is_some_and(|head| head.id == id) {
+                    match self.take_head(index) {
+                        Ok(Some(entry)) => match winner.as_ref() {
+                            Some(current)
+                                if entry.record.lsn == current.lsn
+                                    && entry.record != *current =>
+                            {
+                                self.done = true;
+                                return Some(Err(SortedRunError::Conflict(id).into()));
+                            }
+                            Some(current) if entry.record.lsn <= current.lsn => {}
+                            _ => winner = Some(entry.record),
+                        },
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.done = true;
+                            return Some(Err(error));
+                        }
+                    }
+                }
+            }
+            if self
+                .mem_head
+                .as_ref()
+                .is_some_and(|(mem_id, _)| *mem_id == id)
+            {
+                let (_, record) = self.mem_head.take().expect("checked above");
+                if winner
+                    .as_ref()
+                    .is_none_or(|current| record.lsn > current.lsn)
+                {
+                    winner = Some(record.clone());
+                }
+                self.mem_head = self.memtable.next().map(|(id, record)| (*id, record));
+            }
+            match winner.map(|record| record.op) {
+                Some(RunOp::Put(value)) => return Some(Ok((id, value))),
+                Some(RunOp::Delete) | None => {}
+            }
+        }
     }
 }
 
