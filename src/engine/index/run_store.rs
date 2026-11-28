@@ -489,6 +489,18 @@ impl RunStore {
         self.memtable.len()
     }
 
+    /// Heap bytes held by every run's in-memory index.
+    #[must_use]
+    pub fn index_bytes(&self) -> u64 {
+        self.runs.iter().map(SortedRun::index_bytes).sum()
+    }
+
+    /// Entry reads issued against every run since this store was opened.
+    #[must_use]
+    pub fn reads(&self) -> u64 {
+        self.runs.iter().map(SortedRun::reads).sum()
+    }
+
     fn ensure_usable(&self) -> Result<(), RunStoreError> {
         if self.poisoned {
             return Err(RunStoreError::Poisoned);
@@ -517,11 +529,6 @@ impl RunStore {
         // A covered write must not come back: a compaction may already have
         // dropped the delete that replaced it.
         if record.lsn <= self.manifest.covered_lsn {
-            return Ok(Applied::AlreadyCovered);
-        }
-        // A pending collection delete hides everything at or below it. Keep
-        // the write out of the way until the delete is published or lost.
-        if record.lsn <= self.clear_floor() {
             return Ok(Applied::AlreadyCovered);
         }
         match self.memtable.get(&id) {
@@ -553,23 +560,46 @@ impl RunStore {
         }
     }
 
-    /// The newest pending in-memory collection delete, or 0. Reads at or below
-    /// it must not consult runs.
+    /// The newest pending in-memory collection delete, or 0. While one is
+    /// pending, reads ignore the runs and every memtable record below it. A
+    /// record at its LSN was applied after it, so it stays visible.
     fn clear_floor(&self) -> u64 {
         self.pending_clears.last().copied().unwrap_or(0)
     }
 
-    /// Record an in-memory collection delete at `lsn`. Nothing is dropped or
-    /// unlinked yet: the delete is not durable until [`Self::flush`] publishes
-    /// a manifest at or above it.
+    /// Record an in-memory collection delete at `lsn`. It forgets only the
+    /// writes already applied at `lsn`, which precede it in its commit group.
+    /// Older writes are hidden but kept, and no run is unlinked, until
+    /// [`Self::flush`] publishes a manifest at or above it: a flush below the
+    /// delete still needs them.
     ///
     /// # Errors
     /// Returns [`RunStoreError::Poisoned`].
     pub fn apply_clear(&mut self, lsn: u64) -> Result<Applied, RunStoreError> {
         self.ensure_usable()?;
-        if lsn < self.manifest.covered_lsn {
+        // Includes the covered LSN itself: replaying that delete would hide
+        // the writes that followed it in its group and are already in a run.
+        if lsn <= self.manifest.covered_lsn {
             return Ok(Applied::AlreadyCovered);
         }
+        let older = &mut self.older;
+        // A record at `lsn` can be in history below a newer latest write.
+        for history in older.values_mut() {
+            history.retain(|record| record.lsn != lsn);
+        }
+        self.memtable.retain(|id, latest| {
+            if latest.lsn != lsn {
+                return true;
+            }
+            match older.get_mut(id).and_then(Vec::pop) {
+                Some(previous) => {
+                    *latest = previous;
+                    true
+                }
+                None => false,
+            }
+        });
+        older.retain(|_, history| !history.is_empty());
         self.pending_clears.insert(lsn);
         Ok(Applied::Stored)
     }
@@ -583,7 +613,7 @@ impl RunStore {
         self.ensure_usable()?;
         let clear_floor = self.clear_floor();
         if let Some(record) = self.memtable.get(id) {
-            return Ok((record.lsn > clear_floor).then(|| record.clone()));
+            return Ok((record.lsn >= clear_floor).then(|| record.clone()));
         }
         if clear_floor > 0 {
             return Ok(None);
@@ -612,7 +642,7 @@ impl RunStore {
             .map(|id| {
                 self.memtable
                     .get(id)
-                    .filter(|record| record.lsn > clear_floor)
+                    .filter(|record| record.lsn >= clear_floor)
                     .cloned()
             })
             .collect();
@@ -697,7 +727,7 @@ impl RunStore {
                     .get(id)
                     .and_then(|history| history.iter().rev().find(|record| record.lsn <= through))
             };
-            if let Some(record) = at_boundary.filter(|record| record.lsn > min_lsn) {
+            if let Some(record) = at_boundary.filter(|record| record.lsn >= min_lsn) {
                 flushable.insert(*id, record.clone());
             }
         }
@@ -708,7 +738,6 @@ impl RunStore {
         match result {
             Ok(replaced) => {
                 if effective_clear.is_some() {
-                    self.runs.clear();
                     for row in replaced {
                         // A failed removal is retried by the next open.
                         let _ = fs::remove_file(run_path(&self.dir, row.number));
@@ -769,25 +798,25 @@ impl RunStore {
             added = Some(run);
         }
         self.manifest = self.write_next_manifest(next)?;
+        if effective_clear.is_some() {
+            self.runs.clear();
+        }
         if let Some(run) = added {
             self.runs.push(run);
         }
         Ok(replaced)
     }
 
-    /// Forget the whole collection through `through`. The delete is applied in
-    /// memory first and only becomes destructive once a manifest at or above it
-    /// is published, so a power cut before the log is durable leaves the old
-    /// runs intact.
+    /// [`Self::apply_clear`] followed by [`Self::flush`]. This publishes and
+    /// unlinks at once, so, as for `flush`, the log must already be
+    /// **durable** through `through`. A caller that has only materialized the
+    /// delete must use `apply_clear`.
     ///
     /// # Errors
     /// Returns [`RunStoreError::CoverageBackwards`] without changing anything.
     /// Any failure while publishing poisons the store.
     pub fn clear(&mut self, through: u64) -> Result<(), RunStoreError> {
-        let applied = self.apply_clear(through)?;
-        if applied == Applied::AlreadyCovered && through < self.manifest.covered_lsn {
-            return Ok(());
-        }
+        self.apply_clear(through)?;
         self.flush(through)
     }
 
@@ -810,14 +839,14 @@ impl RunStore {
         for source in &mut sources {
             heads.push(source.next().transpose()?);
         }
-        let memtable = self.memtable.iter();
+        let mut memtable = self.memtable.iter();
+        let mem_head = next_visible(&mut memtable, clear_floor);
         Ok(LiveEntries {
             sources,
             heads,
             memtable,
-            mem_head: None,
+            mem_head,
             clear_floor,
-            started: false,
             done: false,
         })
     }
@@ -830,7 +859,9 @@ impl RunStore {
     /// Returns a run or I/O error and poisons the store.
     pub fn compact(&mut self) -> Result<(), RunStoreError> {
         self.ensure_usable()?;
-        if self.runs.len() < 2 {
+        // A pending delete makes the runs dead; the flush that publishes it
+        // drops them.
+        if self.runs.len() < 2 || !self.pending_clears.is_empty() {
             return Ok(());
         }
         let result = self.publish_compaction();
@@ -884,8 +915,18 @@ pub struct LiveEntries<'a> {
     memtable: std::collections::btree_map::Iter<'a, RunId, RunRecord>,
     mem_head: Option<(RunId, &'a RunRecord)>,
     clear_floor: u64,
-    started: bool,
     done: bool,
+}
+
+/// The next memtable record that a pending delete at `clear_floor` leaves
+/// visible.
+fn next_visible<'a>(
+    memtable: &mut std::collections::btree_map::Iter<'a, RunId, RunRecord>,
+    clear_floor: u64,
+) -> Option<(RunId, &'a RunRecord)> {
+    memtable
+        .find(|(_, record)| record.lsn >= clear_floor)
+        .map(|(id, record)| (*id, record))
 }
 
 impl LiveEntries<'_> {
@@ -905,17 +946,6 @@ impl Iterator for LiveEntries<'_> {
         if self.done {
             return None;
         }
-        if !self.started {
-            self.started = true;
-            self.mem_head = self.memtable.next().map(|(id, record)| (*id, record));
-            while self
-                .mem_head
-                .as_ref()
-                .is_some_and(|(_, record)| record.lsn <= self.clear_floor)
-            {
-                self.mem_head = self.memtable.next().map(|(id, record)| (*id, record));
-            }
-        }
         loop {
             let mut id: Option<RunId> = self.mem_head.as_ref().map(|(id, _)| *id);
             for head in self.heads.iter().flatten() {
@@ -931,8 +961,7 @@ impl Iterator for LiveEntries<'_> {
                     match self.take_head(index) {
                         Ok(Some(entry)) => match winner.as_ref() {
                             Some(current)
-                                if entry.record.lsn == current.lsn
-                                    && entry.record != *current =>
+                                if entry.record.lsn == current.lsn && entry.record != *current =>
                             {
                                 self.done = true;
                                 return Some(Err(SortedRunError::Conflict(id).into()));
@@ -960,7 +989,7 @@ impl Iterator for LiveEntries<'_> {
                 {
                     winner = Some(record.clone());
                 }
-                self.mem_head = self.memtable.next().map(|(id, record)| (*id, record));
+                self.mem_head = next_visible(&mut self.memtable, self.clear_floor);
             }
             match winner.map(|record| record.op) {
                 Some(RunOp::Put(value)) => return Some(Ok((id, value))),

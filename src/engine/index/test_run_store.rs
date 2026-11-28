@@ -710,9 +710,7 @@ fn flush_preserves_older_version_when_key_is_overwritten_above_boundary() {
         "the version durable at the boundary survived"
     );
     assert_eq!(
-        reopened
-            .apply(id(1), put_record(10, 100))
-            .expect("replay"),
+        reopened.apply(id(1), put_record(10, 100)).expect("replay"),
         Applied::AlreadyCovered
     );
     assert_eq!(
@@ -742,10 +740,7 @@ fn pending_clear_above_flush_boundary_does_not_drop_older_durable_writes() {
         Some(put_record(1, 10)),
         "the run the clear had shadowed is still there"
     );
-    assert_eq!(
-        reopened.get(&id(2)).expect("get"),
-        Some(put_record(2, 20))
-    );
+    assert_eq!(reopened.get(&id(2)).expect("get"), Some(put_record(2, 20)));
 }
 
 #[test]
@@ -763,4 +758,200 @@ fn a_clear_can_be_reopened_and_does_not_revive_runs() {
     assert_eq!(reopened.iter_live().expect("iter").count(), 0);
     put(&mut reopened, 2, 3, 20);
     assert_eq!(reopened.get(&id(2)).expect("get"), Some(put_record(3, 20)));
+}
+
+#[test]
+fn a_recreate_in_the_same_group_as_a_clear_survives() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    put(&mut store, 2, 3, 20); // before the clear in group 3, so it dies
+    store.apply_clear(3).expect("clear");
+    put(&mut store, 1, 3, 30);
+    assert_eq!((read(&store, 1), read(&store, 2)), (Some(30), None));
+    store.flush(3).expect("flush");
+    drop(store);
+    let reopened = reopen(&dir);
+    assert_eq!((read(&reopened, 1), read(&reopened, 2)), (Some(30), None));
+}
+
+#[test]
+fn a_durable_write_applied_after_a_later_clear_is_flushed() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    store.apply_clear(3).expect("clear");
+    put(&mut store, 1, 2, 20); // an older group, materialized late
+    assert_eq!(read(&store, 1), None, "hidden by the later clear");
+    store.flush(2).expect("flush");
+    drop(store);
+    assert_eq!(read(&reopen(&dir), 1), Some(20), "the clear was lost");
+}
+
+#[test]
+fn replaying_a_covered_clear_does_not_hide_the_runs() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    store.apply_clear(3).expect("clear");
+    put(&mut store, 1, 3, 30);
+    store.flush(3).expect("flush");
+    drop(store);
+    let mut reopened = reopen(&dir);
+    assert_eq!(
+        reopened.apply_clear(3).expect("replay"),
+        Applied::AlreadyCovered
+    );
+    assert_eq!(read(&reopened, 1), Some(30));
+}
+
+#[test]
+fn iter_live_hides_every_cleared_memtable_entry() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 4, 10);
+    put(&mut store, 2, 1, 20); // cleared, and not the first entry
+    store.apply_clear(3).expect("clear");
+    let live: Vec<(RunId, Vec<u8>)> = store
+        .iter_live()
+        .expect("iter")
+        .map(|item| item.expect("entry"))
+        .collect();
+    assert_eq!(live, vec![(id(1), value(10))]);
+}
+
+#[test]
+fn the_run_written_by_a_clearing_flush_stays_readable() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    store.apply_clear(2).expect("clear");
+    put(&mut store, 2, 3, 20);
+    store.flush(3).expect("flush");
+    assert_eq!((read(&store, 1), read(&store, 2)), (None, Some(20)));
+    assert_eq!(store.run_count(), 1);
+}
+
+/// One commit group: `None` clears the collection, `Some` writes one id.
+type Group = Vec<Option<(u8, RunOp)>>;
+
+fn model_through(log: &[Group], through: u64) -> BTreeMap<RunId, Vec<u8>> {
+    let mut model = BTreeMap::new();
+    for group in log.iter().take(usize::try_from(through).expect("small")) {
+        for mutation in group {
+            match mutation {
+                None => model.clear(),
+                Some((n, RunOp::Put(v))) => {
+                    model.insert(id(*n), v.clone());
+                }
+                Some((n, RunOp::Delete)) => {
+                    model.remove(&id(*n));
+                }
+            }
+        }
+    }
+    model
+}
+
+/// Group `i` of `log` has LSN `i + 1`.
+fn apply_group(store: &mut RunStore, log: &[Group], lsn: u64) {
+    for mutation in &log[usize::try_from(lsn.saturating_sub(1)).expect("small")] {
+        match mutation {
+            None => {
+                store.apply_clear(lsn).expect("apply clear");
+            }
+            Some((n, op)) => {
+                let record = RunRecord {
+                    lsn,
+                    op: op.clone(),
+                };
+                store.apply(id(*n), record).expect("apply");
+            }
+        }
+    }
+}
+
+fn assert_matches(store: &RunStore, model: &BTreeMap<RunId, Vec<u8>>, what: &str) {
+    let live: BTreeMap<RunId, Vec<u8>> = store
+        .iter_live()
+        .expect("iter")
+        .map(|item| item.expect("entry"))
+        .collect();
+    assert_eq!(&live, model, "iter_live {what}");
+    let ids: Vec<RunId> = (0..6).map(id).collect();
+    let many = store.get_many(&ids).expect("get_many");
+    for (key, from_many) in ids.iter().zip(many) {
+        let one = store.get(key).expect("get");
+        assert_eq!(one, from_many, "get and get_many {what}");
+        let seen = one.and_then(|record| match record.op {
+            RunOp::Put(v) => Some(v),
+            RunOp::Delete => None,
+        });
+        assert_eq!(seen.as_ref(), model.get(key), "get {what}");
+    }
+}
+
+/// Groups are materialized out of order, flushed at arbitrary boundaries and
+/// cut off at arbitrary durable LSNs; replay must restore exactly that prefix.
+#[test]
+fn out_of_order_applies_clears_and_power_cuts_keep_the_durable_prefix() {
+    for seed in 1..=60u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let dir = TempDir::new();
+        let mut store = create(&dir);
+        let mut log: Vec<Group> = Vec::new();
+        for round in 0..12 {
+            let what = format!("seed {seed} round {round}");
+            let first = log.len() as u64 + 1;
+            for _ in 0..=random(4) {
+                let group = (0..=random(3))
+                    .map(|n| {
+                        let key = u8::try_from(random(6)).expect("small");
+                        match random(8) {
+                            0 => None,
+                            1 => Some((key, RunOp::Delete)),
+                            _ => Some((key, RunOp::Put(value(random(1000) + n)))),
+                        }
+                    })
+                    .collect();
+                log.push(group);
+            }
+            let last = log.len() as u64;
+            let mut pending: Vec<u64> = (first..=last).collect();
+            while !pending.is_empty() {
+                let pick = random(pending.len() as u64);
+                let lsn = pending.remove(usize::try_from(pick).expect("small"));
+                apply_group(&mut store, &log, lsn);
+                // Flush whenever everything at or below a boundary is applied.
+                let applied_through = pending.iter().min().map_or(last, |min| min - 1);
+                if applied_through > store.coverage_lsn() && random(3) == 0 {
+                    store.flush(applied_through).expect("flush");
+                }
+            }
+            assert_matches(&store, &model_through(&log, last), &what);
+            if random(4) == 0 {
+                store.compact().expect("compact");
+                assert_matches(&store, &model_through(&log, last), &what);
+            }
+            if random(2) == 0 {
+                // Power cut: the log survives through `durable` only.
+                let covered = store.coverage_lsn();
+                let durable = covered + random(last - covered + 1);
+                drop(store);
+                store = reopen(&dir);
+                log.truncate(usize::try_from(durable).expect("small"));
+                // Replay includes covered groups, which must change nothing.
+                for lsn in 1..=durable {
+                    apply_group(&mut store, &log, lsn);
+                }
+                assert_matches(&store, &model_through(&log, durable), &what);
+            }
+        }
+    }
 }
