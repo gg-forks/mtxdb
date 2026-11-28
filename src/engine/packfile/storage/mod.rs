@@ -2632,20 +2632,20 @@ impl PackfileStorage {
     /// log is never told more than both stores hold.
     #[must_use]
     pub fn durable_coverage(&self) -> u64 {
-        self.durable_coverage
-            .load(Ordering::Acquire)
-            .min(self.run_coverage_limit())
+        let pack = self.durable_coverage.load(Ordering::Acquire);
+        self.run_coverage_limit()
+            .map_or(pack, |limit| pack.min(limit))
     }
 
     /// The smallest published coverage among this pool's run stores, or
-    /// `u64::MAX` when it has none.
-    fn run_coverage_limit(&self) -> u64 {
+    /// `None` when it has none. Returning `Option` keeps a sentinel like
+    /// `u64::MAX` from being reported to the log by mistake.
+    fn run_coverage_limit(&self) -> Option<u64> {
         self.run_bindings
             .read()
             .values()
             .map(|binding| binding.covered_lsn())
             .min()
-            .unwrap_or(u64::MAX)
     }
 
     /// Open the configured run-backed collection for this pool, failing closed
@@ -2682,6 +2682,18 @@ impl PackfileStorage {
             crate::index::sorted_run::RunOp::Put(value) => Some(NodeData::new(value.into())),
             crate::index::sorted_run::RunOp::Delete => None,
         }
+    }
+
+    /// Refuse a direct write to a run-backed collection. Its writes must be
+    /// published as one journal group before they reach the store, which only
+    /// the transaction path can promise.
+    fn reject_direct_run_write(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        if self.run_binding(collection_id).is_some() {
+            return Err(StorageError::Unsupported(
+                "a run-backed collection must be written through DatabaseTransaction".to_owned(),
+            ));
+        }
+        Ok(())
     }
     /// Remove every on-disk delta-log epoch file except `keep` (pass `None`
     /// to remove all of them, e.g. after a full rescan with no checkpoint to
@@ -4247,6 +4259,11 @@ impl PackfileStorage {
     /// # Errors
     /// Returns `StorageError` if reading or parsing the underlying shards fails.
     pub fn refresh_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        // Runs have no pack index to rebuild; a reload would be a manifest
+        // refresh, not a full pack scan.
+        if self.run_binding(collection_id).is_some() {
+            return Ok(());
+        }
         let collection_arc = self.put_mutex(collection_id);
         let _collection_guard = collection_arc.lock();
         // A delete is a tombstone: the collection's records stay in the packs
@@ -4783,6 +4800,16 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         ids: &[NodeId],
     ) -> Result<Vec<Option<NodeData>>, StorageError> {
+        // A run-backed collection has no pack index to refresh, and an absent
+        // id is authoritative. Escalating to `rebuild_index` on a miss would
+        // scan every pack for a collection that keeps none.
+        if let Some(binding) = self.run_binding(collection_id) {
+            return Ok(binding
+                .get_many(ids)?
+                .into_iter()
+                .map(|record| record.and_then(|record| Self::run_node(record.op)))
+                .collect());
+        }
         if !self.refresh_on_miss.load(Ordering::Relaxed) {
             return self.get_many(collection_id, ids);
         }
@@ -6246,6 +6273,7 @@ impl StorageEngine for PackfileStorage {
         id: &NodeId,
         data: &NodeData,
     ) -> Result<(), StorageError> {
+        self.reject_direct_run_write(collection_id)?;
         let _latency = if self.stats_enabled.load(Ordering::Relaxed) {
             OperationTimer::new(&self.operation_timings.put)
         } else {
@@ -6259,6 +6287,7 @@ impl StorageEngine for PackfileStorage {
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
     ) -> Result<usize, StorageError> {
+        self.reject_direct_run_write(collection_id)?;
         let _latency = if self.stats_enabled.load(Ordering::Relaxed) {
             OperationTimer::new(&self.operation_timings.put_many)
         } else {
@@ -6272,6 +6301,7 @@ impl StorageEngine for PackfileStorage {
     }
 
     fn delete_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        self.reject_direct_run_write(collection_id)?;
         let _snapshot_gate = self.read_snapshot_gate.lock();
         // Acquire the collection's put mutex to serialize with any in-flight put,
         // preventing a concurrent put from resurrecting the collection after we

@@ -4835,3 +4835,62 @@ fn a_pool_with_runs_but_no_configuration_refuses_to_open() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_run_backed_collection_rejects_direct_writes() {
+    let root = test_root("run_collection_direct_write");
+    let collection = [0x42; 16];
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
+                collection_id: collection,
+                value_len: 8,
+            }),
+            ..PoolPolicy::default()
+        },
+    );
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let error = db
+        .pool(ShardType::State)
+        .put(
+            &collection,
+            &[0x11; 16],
+            &NodeData::new(bytes::Bytes::from_static(b"12345678")),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::storage::StorageError::Unsupported(_)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_missing_run_key_does_not_rebuild_the_pack_index() {
+    let root = test_root("run_collection_no_rebuild");
+    let collection = [0x42; 16];
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
+                collection_id: collection,
+                value_len: 8,
+            }),
+            ..PoolPolicy::default()
+        },
+    );
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let before = db.pool(ShardType::State).stats().index_rebuild_count;
+    let missing = db
+        .pool(ShardType::State)
+        .get_many_with_refresh(&collection, &[[0x11; 16]])
+        .unwrap();
+    assert!(missing[0].is_none());
+    assert_eq!(
+        db.pool(ShardType::State).stats().index_rebuild_count,
+        before,
+        "a run miss must not trigger a pack rescan"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

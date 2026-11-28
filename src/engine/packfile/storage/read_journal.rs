@@ -1433,26 +1433,6 @@ impl PackfileStorage {
                     vec![0; ids.len()],
                 ));
             };
-            if let Some(binding) = self.run_binding(collection_id) {
-                let records = binding.get_many(ids)?;
-                let floor = binding.delete_floor_lsn();
-                let mut data = Vec::with_capacity(ids.len());
-                let mut versions = Vec::with_capacity(ids.len());
-                for (id, record) in ids.iter().zip(records) {
-                    if let Some(record) = record {
-                        versions.push(record.lsn);
-                        data.push(Self::run_node(record.op));
-                    } else {
-                        versions.push(
-                            journal
-                                .absent_record_version(pool, collection_id, id)
-                                .max(floor),
-                        );
-                        data.push(None);
-                    }
-                }
-                return Ok((data, versions));
-            }
             let version = journal.collection_version(pool, collection_id);
             let mut boundary = 0u64;
             for attempt in 0..ATTEMPTS {
@@ -1507,12 +1487,22 @@ impl PackfileStorage {
             if version.is_none() && data[index].is_some() {
                 // A record the live map does not know is durable and cold;
                 // seed its token from the frame's own write LSN (journal-less
-                // frames carry none, read as version 0).
-                let lsn = self.record_last_write_lsn(collection_id, id)?.unwrap_or(0);
+                // frames carry none, read as version 0). A run record carries
+                // its LSN directly, and there is no pack frame to read.
+                let lsn = if let Some(binding) = self.run_binding(collection_id) {
+                    binding.get(id)?.map_or(0, |record| record.lsn)
+                } else {
+                    self.record_last_write_lsn(collection_id, id)?.unwrap_or(0)
+                };
                 version = Some(journal.seed_record_version(pool, *collection_id, *id, lsn));
             }
-            let version =
-                version.unwrap_or_else(|| journal.absent_record_version(pool, collection_id, id));
+            let version = version.unwrap_or_else(|| {
+                let absent = journal.absent_record_version(pool, collection_id, id);
+                match self.run_binding(collection_id) {
+                    Some(binding) => absent.max(binding.delete_floor_lsn()),
+                    None => absent,
+                }
+            });
             if version > boundary {
                 return Ok(None);
             }
