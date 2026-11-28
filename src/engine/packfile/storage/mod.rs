@@ -5120,6 +5120,7 @@ impl PackfileStorage {
         expected_digest: &Digest32,
         role: Option<&[u8]>,
     ) -> Result<(), StorageError> {
+        self.reject_direct_run_write(collection_id)?;
         let digest = crate::storage::content_digest(algorithm, &data.bytes);
         if &digest != expected_digest {
             return Err(StorageError::Corrupt(format!(
@@ -5924,6 +5925,7 @@ impl StorageEngine for PackfileStorage {
         metadata: &CollectionMetadata,
         records: &[(NodeId, NodeData)],
     ) -> Result<(), StorageError> {
+        self.reject_direct_run_write(collection_id)?;
         validate_established_batch_inputs(records)?;
         if !metadata.verify_collection_id(collection_id) {
             return Err(StorageError::Internal(
@@ -5992,6 +5994,7 @@ impl StorageEngine for PackfileStorage {
         collection_id: &[u8; 16],
         records: &[(NodeId, NodeData)],
     ) -> Result<(), StorageError> {
+        self.reject_direct_run_write(collection_id)?;
         validate_established_batch_inputs(records)?;
         if records.is_empty() {
             return Ok(());

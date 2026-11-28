@@ -1436,7 +1436,7 @@ impl PackfileStorage {
             let version = journal.collection_version(pool, collection_id);
             let mut boundary = 0u64;
             for attempt in 0..ATTEMPTS {
-                let (data, read_boundary) =
+                let (mut data, read_boundary) =
                     self.get_read_committed_bounded(collection_id, ids, true)?;
                 boundary = read_boundary;
                 if boundary >= version {
@@ -1445,7 +1445,7 @@ impl PackfileStorage {
                         pool,
                         collection_id,
                         ids,
-                        &data,
+                        &mut data,
                         boundary,
                     )? {
                         return Ok((data, versions));
@@ -1478,23 +1478,37 @@ impl PackfileStorage {
         pool: crate::layout::ShardType,
         collection_id: &[u8; 16],
         ids: &[NodeId],
-        data: &[Option<NodeData>],
+        data: &mut [Option<NodeData>],
         boundary: u64,
     ) -> Result<Option<Vec<u64>>, StorageError> {
         let mut versions = Vec::with_capacity(ids.len());
         for (index, id) in ids.iter().enumerate() {
             let mut version = journal.record_version(pool, collection_id, id);
-            if version.is_none() && data[index].is_some() {
-                // A record the live map does not know is durable and cold;
-                // seed its token from the frame's own write LSN (journal-less
-                // frames carry none, read as version 0). A run record carries
-                // its LSN directly, and there is no pack frame to read.
-                let lsn = if let Some(binding) = self.run_binding(collection_id) {
-                    binding.get(id)?.map_or(0, |record| record.lsn)
-                } else {
-                    self.record_last_write_lsn(collection_id, id)?.unwrap_or(0)
-                };
-                version = Some(journal.seed_record_version(pool, *collection_id, *id, lsn));
+            if version.is_none() {
+                if let Some(binding) = self.run_binding(collection_id) {
+                    // Carry the data and the token from one read. A newer
+                    // write may have landed since the batch read, and pairing
+                    // the old data with the new record's LSN would let a
+                    // conditional write overwrite a change it never saw.
+                    match binding.get(id)? {
+                        Some(record) => {
+                            data[index] = Self::run_node(record.op);
+                            version = Some(journal.seed_record_version(
+                                pool,
+                                *collection_id,
+                                *id,
+                                record.lsn,
+                            ));
+                        }
+                        None => data[index] = None,
+                    }
+                } else if data[index].is_some() {
+                    // A durable pack record the live map does not know: seed
+                    // its token from the frame's own write LSN (journal-less
+                    // frames carry none, read as version 0).
+                    let lsn = self.record_last_write_lsn(collection_id, id)?.unwrap_or(0);
+                    version = Some(journal.seed_record_version(pool, *collection_id, *id, lsn));
+                }
             }
             let version = version.unwrap_or_else(|| {
                 let absent = journal.absent_record_version(pool, collection_id, id);

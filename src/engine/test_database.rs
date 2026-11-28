@@ -4881,6 +4881,9 @@ fn a_missing_run_key_does_not_rebuild_the_pack_index() {
         },
     );
     let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    // The database writer turns refresh-on-miss off; turn it back on so the
+    // test would fail if a run miss still escalated to a pack rebuild.
+    db.pool(ShardType::State).set_refresh_on_miss(true);
     let before = db.pool(ShardType::State).stats().index_rebuild_count;
     let missing = db
         .pool(ShardType::State)
