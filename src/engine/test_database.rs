@@ -5993,7 +5993,14 @@ fn a_run_backed_scan_includes_a_published_unapplied_group() {
     assert_eq!(during, expected, "while the group waits");
     assert_eq!(after, expected, "once applied");
 
-    // A waiting collection delete hides everything the runs still hold.
+    // A waiting bare collection delete hides everything the runs still hold.
+    let [during, after] = scan_around_a_waiting_commit(&db, collection, |txn, collection| {
+        txn.delete_collection(ShardType::State, collection).unwrap();
+    });
+    assert!(during.is_empty(), "while the bare delete waits");
+    assert!(after.is_empty(), "once the bare delete is applied");
+
+    // The same delete with a later put keeps only the put.
     let [during, after] = scan_around_a_waiting_commit(&db, collection, |txn, collection| {
         txn.delete_collection(ShardType::State, collection).unwrap();
         txn.put(ShardType::State, collection, node(5), &data(b"reborn!!"))
@@ -6002,65 +6009,6 @@ fn a_run_backed_scan_includes_a_published_unapplied_group() {
     let expected = expected_scan(&[(5, b"reborn!!")]);
     assert_eq!(during, expected, "while the delete waits");
     assert_eq!(after, expected, "once the delete is applied");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn a_run_backed_scan_honors_a_published_collection_delete() {
-    let root = test_root("run_scan_overlay_delete");
-    let collection = [0x51; 16];
-    let db = Arc::new(
-        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap(),
-    );
-    commit_run_puts(&db, collection, &[(1, b"old-one!"), (2, b"old-two!")]);
-    db.pool(ShardType::State).sync_all().unwrap();
-
-    let pause_materialization = |db: &Arc<Database>, collection, with_put: bool| {
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = std::sync::Mutex::new(release_rx);
-        *db.materialize_pause_hook.lock() = Some(Arc::new(move || {
-            entered_tx.send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
-        }));
-
-        let writer = Arc::clone(db);
-        let handle = std::thread::spawn(move || {
-            let txn = writer.begin_transaction();
-            txn.delete_collection(ShardType::State, collection).unwrap();
-            if with_put {
-                txn.put(ShardType::State, collection, node(3), &data(b"newthree"))
-                    .unwrap();
-            }
-            txn.commit().unwrap();
-        });
-        entered_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("delete must reach the materialization pause");
-        (release_tx, handle)
-    };
-
-    let (release, handle) = pause_materialization(&db, collection, false);
-    assert!(
-        scanned(&db, collection).is_empty(),
-        "pending delete hides old runs"
-    );
-    release.send(()).unwrap();
-    handle.join().unwrap();
-    *db.materialize_pause_hook.lock() = None;
-
-    commit_run_puts(&db, collection, &[(1, b"oldagain")]);
-    db.pool(ShardType::State).sync_all().unwrap();
-    let (release, handle) = pause_materialization(&db, collection, true);
-    assert_eq!(
-        scanned(&db, collection),
-        expected_scan(&[(3, b"newthree")]),
-        "pending delete hides old runs but keeps later puts in the same group"
-    );
-    release.send(()).unwrap();
-    handle.join().unwrap();
-    *db.materialize_pause_hook.lock() = None;
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
