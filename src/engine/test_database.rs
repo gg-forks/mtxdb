@@ -5132,3 +5132,75 @@ fn a_pack_collection_delete_version_tracks_a_newer_floor() {
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Packs checkpointed ahead of a never-flushed run store must not let the log
+/// reclaim the run writes, which exist only in the log and the memtable.
+#[test]
+fn a_sync_after_reopen_never_reclaims_unflushed_run_writes() {
+    let root = test_root("run_unflushed_reclaim");
+    let runs = [0x42; 16];
+    let packed = [0x55; 16];
+    let key = node(1);
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
+                collection_id: runs,
+                value_len: 8,
+            }),
+            ..PoolPolicy::default()
+        },
+    );
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, runs, key, &data(b"11111111"))
+            .unwrap();
+        txn.put(ShardType::State, packed, node(2), &data(b"packed"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+        assert_eq!(
+            db.coordinator().reclaimed_history_through(ShardType::State),
+            0,
+            "the first session must not reclaim the unflushed run write"
+        );
+    }
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let pool = db.pool(ShardType::State);
+        let pack_lsn = PackfileStorage::read_journal_lsn(&db.layout().pool_path(ShardType::State));
+        assert!(
+            pack_lsn > 0,
+            "precondition: the packs are ahead of the runs"
+        );
+        assert_eq!(
+            pool.durable_coverage(),
+            0,
+            "precondition: the run store has flushed nothing"
+        );
+
+        pool.sync_all().unwrap();
+
+        let reclaimed = db.coordinator().reclaimed_history_through(ShardType::State);
+        assert_eq!(
+            reclaimed, 0,
+            "DATA LOSS: sync reclaimed the log through LSN {reclaimed} (pack position \
+             {pack_lsn}) while the run store covers 0"
+        );
+    }
+    {
+        let db = Database::open_with_policies(root.clone(), policies)
+            .expect("reopen after sync must still replay the run write");
+        let (records, _) = db
+            .pool(ShardType::State)
+            .get_with_record_versions(&runs, &[key])
+            .unwrap();
+        assert_eq!(
+            records[0].as_ref().map(|record| record.bytes.as_ref()),
+            Some(&b"11111111"[..]),
+            "the unflushed run write survived"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
