@@ -5060,3 +5060,75 @@ fn a_reopened_run_record_uses_the_floor_token() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_pack_collection_delete_version_tracks_a_newer_floor() {
+    let root = test_root("pack_collection_delete_floor");
+    let collection = [0x73; 16];
+    let key = node(7);
+    let db = Database::open(root.clone()).unwrap();
+
+    let put = db.begin_transaction();
+    put.put(ShardType::ServerInfo, collection, key, &data(b"old"))
+        .unwrap();
+    put.commit().unwrap();
+    let delete = db.begin_transaction();
+    delete
+        .delete_collection(ShardType::ServerInfo, collection)
+        .unwrap();
+    delete.commit().unwrap();
+    let (_, deleted_versions) = db
+        .pool(ShardType::ServerInfo)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    let deleted = deleted_versions[0];
+
+    let advance = db.begin_transaction();
+    advance
+        .put(
+            ShardType::ServerInfo,
+            [0x74; 16],
+            node(8),
+            &data(b"advance"),
+        )
+        .unwrap();
+    advance.commit().unwrap();
+    db.pool(ShardType::ServerInfo).sync_all().unwrap();
+    let floor = db.coordinator().committed_lsn();
+    assert!(
+        floor > deleted,
+        "floor {floor} must exceed delete {deleted}"
+    );
+    db.coordinator()
+        .raise_version_floor(ShardType::ServerInfo, collection, floor);
+
+    let (records, versions) = db
+        .pool(ShardType::ServerInfo)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    assert!(records[0].is_none());
+    assert_eq!(versions[0], floor);
+
+    let update = db.begin_transaction();
+    update
+        .expect_record_version(ShardType::ServerInfo, collection, key, versions[0])
+        .unwrap();
+    update
+        .put(ShardType::ServerInfo, collection, key, &data(b"new"))
+        .unwrap();
+    update.commit().unwrap();
+
+    let stale = db.begin_transaction();
+    stale
+        .expect_record_version(ShardType::ServerInfo, collection, key, deleted)
+        .unwrap();
+    stale
+        .put(ShardType::ServerInfo, collection, key, &data(b"stale"))
+        .unwrap();
+    assert!(matches!(
+        stale.commit(),
+        Err(crate::storage::StorageError::StaleRead { .. })
+    ));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
