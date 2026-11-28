@@ -2395,8 +2395,10 @@ pub struct PackfileStorage {
     /// after the image is durable and cannot borrow the store; the cost is one
     /// small allocation per pool.
     durable_coverage: Arc<AtomicU64>,
-    /// Highest effective LSN actually written to `<pool>/journal.lsn`.
-    /// Monotonic: a stale checkpoint tail or run flush can never regress it.
+    /// LSN currently recorded in `<pool>/journal.lsn`, cached to avoid a disk
+    /// read while publishers are serialized. It may move either direction:
+    /// attaching a lagging run store can make a previously recorded pack-only
+    /// position unsafe for shared-WAL reclaim.
     persisted_journal_lsn: Arc<AtomicU64>,
     /// Serializes `journal.lsn` writes and coverage reports.
     journal_lsn_lock: Arc<parking_lot::Mutex<()>>,
@@ -2570,6 +2572,21 @@ impl PackfileStorage {
         base_dir.join("journal.lsn")
     }
 
+    /// Read the raw pool-local journal watermark, without combining it with
+    /// checkpoint or versions-file coverage. The publisher cache must track
+    /// the file itself so it can tell whether a lower effective value needs
+    /// to replace an older claim.
+    fn read_journal_lsn_file(base_dir: &Path) -> u64 {
+        fs::read(Self::journal_lsn_path(base_dir))
+            .ok()
+            .and_then(|bytes| {
+                bytes
+                    .get(..8)
+                    .and_then(|slice| <[u8; 8]>::try_from(slice).ok())
+            })
+            .map_or(0, u64::from_le_bytes)
+    }
+
     /// The journal LSN this pool's durable state covers (0 when none is
     /// recorded): the newest of the `journal.lsn` a checkpoint wrote, the
     /// coverage the checkpoint's own header records, and what a committed batch
@@ -2591,11 +2608,7 @@ impl PackfileStorage {
     /// already yielded, so an open that also needs the log's fingerprint scans
     /// the log once.
     fn journal_lsn_with(base_dir: &std::path::Path, checkpoint_and_delta: u64) -> u64 {
-        let recorded = fs::read(Self::journal_lsn_path(base_dir))
-            .ok()
-            .and_then(|bytes| bytes.get(..8).map(<[u8; 8]>::try_from))
-            .and_then(Result::ok)
-            .map_or(0, u64::from_le_bytes);
+        let recorded = Self::read_journal_lsn_file(base_dir);
         // The versions file is synced before `journal.lsn`, so every writer
         // this store controls leaves `journal.lsn <=` its coverage. If a
         // leftover or externally edited `journal.lsn` is ahead, trusting it
@@ -8944,7 +8957,11 @@ impl CheckpointTail {
                 .map(|binding| binding.covered_lsn())
                 .min()
                 .unwrap_or(u64::MAX);
-            let effective = pack_lsn.min(run_limit);
+            // Use the current pack position, not this tail's snapshot: a later
+            // checkpoint may already have advanced it, and reporting the stale
+            // (lower) value would only force extra replay.
+            let current_pack = self.durable_coverage.load(Ordering::Acquire);
+            let effective = current_pack.min(run_limit);
             if effective != persisted {
                 write_journal_lsn_file(&self.base_dir, &self.persisted_journal_lsn, effective)?;
             }

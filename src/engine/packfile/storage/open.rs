@@ -756,6 +756,9 @@ impl PackfileStorage {
         // before the index was loaded. Bound to the loaded index, never
         // re-read from disk by the overlay.
         let read_covered_lsn = AtomicU64::new(read_covered);
+        // This cache tracks the raw file, not the broader recovered coverage
+        // which may also come from the versions file.
+        let persisted_journal_lsn = Self::read_journal_lsn_file(&base_dir);
         Self {
             shards,
             index_tables: RwLock::new(IndexTables {
@@ -813,7 +816,7 @@ impl PackfileStorage {
             read_covered_lsn,
             materialized_lsn: AtomicU64::new(read_covered),
             durable_coverage: Arc::new(AtomicU64::new(durable_coverage)),
-            persisted_journal_lsn: Arc::new(AtomicU64::new(durable_coverage)),
+            persisted_journal_lsn: Arc::new(AtomicU64::new(persisted_journal_lsn)),
             journal_lsn_lock: Arc::new(parking_lot::Mutex::new(())),
             checkpoint_worker: parking_lot::Mutex::new(None),
             background_checkpoint: AtomicBool::new(false),

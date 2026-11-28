@@ -406,11 +406,17 @@ fn read_committed_overlay_keeps_entries_a_newer_checkpoint_covers() {
         Some(&b"v1"[..])
     );
 
-    // A concurrent checkpoint advances coverage past V1's LSN, but this
-    // handle's in-memory index still holds only V0. Pruning against that
-    // detached coverage would drop V1 from the overlay and resurrect the
-    // stale V0 from the index.
-    write_journal_lsn_file(&store.base_dir, &store.durable_coverage, 1).unwrap();
+    // A concurrent checkpoint advances both the on-disk watermark and the
+    // pack position past V1's LSN, but this handle's in-memory index still
+    // holds only V0. Pruning against that detached coverage would drop V1
+    // from the overlay and resurrect the stale V0 from the index. Only the
+    // completed-checkpoint state is written: `read_covered_lsn` stays at 0,
+    // because that is the coverage the loaded index actually reached.
+    {
+        let _journal_lsn_guard = store.journal_lsn_lock.lock();
+        write_journal_lsn_file(&store.base_dir, &store.persisted_journal_lsn, 1).unwrap();
+        store.durable_coverage.fetch_max(1, Ordering::AcqRel);
+    }
     assert_eq!(
         store.get_read_committed(&collection, &[node]).unwrap()[0]
             .as_ref()

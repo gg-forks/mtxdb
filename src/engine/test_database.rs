@@ -5009,7 +5009,7 @@ fn a_run_record_uses_the_effective_version_for_conditional_writes() {
 }
 
 #[test]
-fn a_reopened_run_record_uses_the_floor_token() {
+fn a_reopened_run_record_uses_retained_log_token() {
     let root = test_root("run_reopen_floor");
     let collection = [0x42; 16];
     let key = [0x11; 16];
@@ -5109,15 +5109,9 @@ fn a_pack_collection_delete_version_tracks_a_newer_floor() {
     assert!(records[0].is_none());
     assert_eq!(versions[0], floor);
 
-    let update = db.begin_transaction();
-    update
-        .expect_record_version(ShardType::ServerInfo, collection, key, versions[0])
-        .unwrap();
-    update
-        .put(ShardType::ServerInfo, collection, key, &data(b"new"))
-        .unwrap();
-    update.commit().unwrap();
-
+    // Reject the stale token before `update` writes a live node entry: once it
+    // commits, `nodes[key]` holds the new LSN and the rejection would no longer
+    // prove that `max(floor, deleted)` beats the old delete LSN.
     let stale = db.begin_transaction();
     stale
         .expect_record_version(ShardType::ServerInfo, collection, key, deleted)
@@ -5129,6 +5123,15 @@ fn a_pack_collection_delete_version_tracks_a_newer_floor() {
         stale.commit(),
         Err(crate::storage::StorageError::StaleRead { .. })
     ));
+
+    let update = db.begin_transaction();
+    update
+        .expect_record_version(ShardType::ServerInfo, collection, key, versions[0])
+        .unwrap();
+    update
+        .put(ShardType::ServerInfo, collection, key, &data(b"new"))
+        .unwrap();
+    update.commit().unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
