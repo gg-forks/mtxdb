@@ -5801,8 +5801,8 @@ fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
     let txn = db.begin_transaction();
     txn.remove(ShardType::State, collection, key).unwrap();
     txn.commit().unwrap();
-    let delete_lsn = db.coordinator().committed_lsn();
     flush_run_wal_without_pack_checkpoint(&db);
+    let delete_lsn = db.coordinator().committed_lsn();
 
     let pool = db.pool(ShardType::State);
     let runs_before = pool.run_count_for_test();
