@@ -2658,6 +2658,16 @@ impl PackfileStorage {
         config: RunCollectionConfig,
         facts: PoolFacts,
     ) -> Result<u64, StorageError> {
+        // A pool that already holds pack frames for this id cannot also be its
+        // run store: reads would come from runs and the frames would be dead.
+        // Fail closed even if `facts.has_pool_data` were ever miscomputed.
+        if self.collections_read().contains_key(&config.collection_id) {
+            return Err(StorageError::Unsupported(format!(
+                "collection {:?} already has pack frames; refusing to open it as \
+                 run-backed",
+                config.collection_id
+            )));
+        }
         let binding = RunBinding::open(&self.base_dir, config, facts)?;
         let floor = binding.delete_floor_lsn();
         self.run_bindings
@@ -8869,15 +8879,18 @@ impl CheckpointTail {
         // pack fsync happened before the handoff, so everything through the LSN
         // is durable in the packs. A failed compaction costs disk, not
         // correctness.
-        if let (Some(journal), Some(lsn)) = (&self.journal, self.covered_lsn) {
+        if let (Some(journal), Some(pack_lsn)) = (&self.journal, self.covered_lsn) {
             let lsn_started = std::time::Instant::now();
-            // A run-backed collection may be behind the packs; its coverage
-            // must gate what the log may treat as durable.
-            let lsn = lsn.min(self.run_limit);
-            write_journal_lsn_file(&self.base_dir, &self.durable_coverage, lsn)?;
+            // Persist only what both stores hold, but advance the in-memory
+            // pack position unclamped: otherwise a pack at 500 with a run at
+            // 100 would freeze the pack atomic at 100, and a later run flush
+            // could not unlock reclaim without another pack checkpoint.
+            let effective = pack_lsn.min(self.run_limit);
+            write_journal_lsn_file(&self.base_dir, &self.durable_coverage, effective)?;
+            self.durable_coverage.fetch_max(pack_lsn, Ordering::AcqRel);
             done.journal_lsn = lsn_started.elapsed();
             let reclaim_started = std::time::Instant::now();
-            let _ = report_coverage_and_reclaim_via(journal, self.pool_tag, lsn);
+            let _ = report_coverage_and_reclaim_via(journal, self.pool_tag, effective);
             done.reclaim = reclaim_started.elapsed();
         }
         let retire_started = std::time::Instant::now();
