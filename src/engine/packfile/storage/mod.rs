@@ -6432,13 +6432,6 @@ impl StorageEngine for PackfileStorage {
 }
 
 impl PackfileStorage {
-    /// Publish every run binding through the durable journal frontier.
-    ///
-    /// Only groups that are both fsynced in the log and already applied to the
-    /// binding may be published: a run may never claim coverage the log cannot
-    /// replay. Compaction is deliberately not part of the barrier. It rewrites
-    /// every run and a failure poisons the store; a durability barrier should
-    /// neither pay that cost nor take that risk on every sync.
     /// Flush run bindings without checkpointing the packs, so a test can hold
     /// pack coverage below run coverage.
     #[cfg(test)]
@@ -6466,6 +6459,11 @@ impl PackfileStorage {
             .max()
     }
 
+    /// Publish every run binding through the pool's committed position, and
+    /// no further: a run may never claim coverage the log cannot replay.
+    /// Compaction is deliberately not part of the barrier. A merge rewrites
+    /// whole runs, and a durability barrier should neither pay that cost nor
+    /// take that risk on every sync.
     fn flush_run_bindings(&self) -> Result<(), StorageError> {
         // Snapshot before touching a binding so no disk I/O holds the map lock.
         let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
