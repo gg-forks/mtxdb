@@ -5137,7 +5137,9 @@ fn a_run_only_collection_reclaims_its_log_history_after_sync() {
         );
 
         // A later run-only batch dirties neither the pack index nor the delta
-        // log; it must still checkpoint so `min(pack, run)` keeps moving.
+        // log; it must still persist coverage, but through the delta path.
+        db.pool(ShardType::State).wait_for_checkpoint();
+        let stats_before = db.pool(ShardType::State).stats();
         let later = db.begin_transaction();
         later
             .put(ShardType::State, collection, key_b, &data(b"BBBBBBBB"))
@@ -5154,6 +5156,15 @@ fn a_run_only_collection_reclaims_its_log_history_after_sync() {
             db.coordinator().reclaimed_history_through(ShardType::State),
             later_lsn,
             "a second run-only sync must keep reclaim moving"
+        );
+        let stats_after = db.pool(ShardType::State).stats();
+        assert_eq!(
+            stats_after.checkpoint_writes, stats_before.checkpoint_writes,
+            "a run-only advance must not rewrite the full checkpoint"
+        );
+        assert!(
+            stats_after.delta_appends > stats_before.delta_appends,
+            "a run-only advance must persist coverage through a delta"
         );
     }
     {
@@ -5281,6 +5292,93 @@ fn pruned_run_versions_reject_stale_and_absent_tokens() {
             Err(crate::storage::StorageError::StaleRead { .. })
         ));
     }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A put after a collection delete must remain protected when pruning removes
+/// both the old delete marker and the newer per-key version.
+#[test]
+fn pruned_run_versions_reject_pre_delete_token_after_new_put() {
+    let root = test_root("run_prune_delete_then_put");
+    let collection = [0x49; 16];
+    let key = node(1);
+    let policies = run_collection_policies(collection);
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+
+    let initial = db.begin_transaction();
+    initial
+        .put(ShardType::State, collection, key, &data(b"initial!"))
+        .unwrap();
+    initial.commit().unwrap();
+    let (_, before_delete) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+
+    let delete = db.begin_transaction();
+    delete
+        .delete_collection(ShardType::State, collection)
+        .unwrap();
+    delete.commit().unwrap();
+    let (_, deleted) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+
+    let put = db.begin_transaction();
+    put.put(ShardType::State, collection, key, &data(b"newvalue"))
+        .unwrap();
+    put.commit().unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+    let written = db.coordinator().committed_lsn();
+    db.coordinator()
+        .prune_record_versions(ShardType::State, collection, written);
+
+    for stale in [before_delete[0], deleted[0]] {
+        let txn = db.begin_transaction();
+        txn.expect_record_version(ShardType::State, collection, key, stale)
+            .unwrap();
+        txn.put(ShardType::State, collection, key, &data(b"stale!!!"))
+            .unwrap();
+        assert!(matches!(
+            txn.commit(),
+            Err(crate::storage::StorageError::StaleRead { .. })
+        ));
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Sync invokes the threshold-gated pruning hook without a direct coordinator
+/// call once a run collection has accumulated enough per-key versions.
+#[test]
+fn sync_prunes_run_versions_above_the_threshold() {
+    let root = test_root("run_prune_threshold");
+    let collection = [0x4a; 16];
+    let policies = run_collection_policies(collection);
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let txn = db.begin_transaction();
+    for index in 0..1_025_u32 {
+        let mut key = [0; 16];
+        key[..4].copy_from_slice(&index.to_le_bytes());
+        txn.put(ShardType::State, collection, key, &data(b"thresh!!"))
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    assert_eq!(
+        db.coordinator()
+            .record_version_count(ShardType::State, collection),
+        1_025
+    );
+
+    db.pool(ShardType::State).sync_all().unwrap();
+    assert_eq!(
+        db.coordinator()
+            .record_version_count(ShardType::State, collection),
+        0,
+        "sync should prune covered run versions above the threshold"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
