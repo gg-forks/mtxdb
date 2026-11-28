@@ -354,8 +354,43 @@ impl JournalCoordinator {
         *entry = (*entry).max(floor);
     }
 
+    /// The token a conditional write should expect for one record.
+    ///
+    /// A key this process changed resolves to its remembered version. Any
+    /// other key resolves to `max(version floor, collection delete LSN)`: the
+    /// same value the write check will use, so a read never has to seed the
+    /// key into the version map and never has to re-read the run store.
+    #[must_use]
+    pub(crate) fn effective_record_version(
+        &self,
+        pool: ShardType,
+        collection_id: &[u8; 16],
+        node_id: &[u8; 16],
+    ) -> u64 {
+        let deleted = {
+            let map = self.record_versions.lock();
+            match map.get(&(pool, *collection_id)) {
+                Some(entry) => {
+                    if let Some(version) = entry.nodes.get(node_id) {
+                        return *version;
+                    }
+                    entry.deleted_at
+                }
+                None => None,
+            }
+        };
+        let floor = self
+            .version_floor
+            .lock()
+            .get(&(pool, *collection_id))
+            .copied()
+            .unwrap_or(0);
+        floor.max(deleted.unwrap_or(0))
+    }
+
     /// Version of a record known to be absent: its live entry or delete LSN,
-    /// else the collection's checkpoint baseline, else `0`.
+    /// raised by the collection baseline. The floor wins when it is newer, so
+    /// an old delete LSN cannot hide a newer pruned value.
     #[must_use]
     pub(crate) fn absent_record_version(
         &self,
@@ -363,14 +398,14 @@ impl JournalCoordinator {
         collection_id: &[u8; 16],
         node_id: &[u8; 16],
     ) -> u64 {
+        let floor = self
+            .version_floor
+            .lock()
+            .get(&(pool, *collection_id))
+            .copied()
+            .unwrap_or(0);
         self.record_version(pool, collection_id, node_id)
-            .or_else(|| {
-                self.version_floor
-                    .lock()
-                    .get(&(pool, *collection_id))
-                    .copied()
-            })
-            .unwrap_or(0)
+            .map_or(floor, |version| version.max(floor))
     }
 
     /// Highest committed group `last_lsn` that carried at least one frame for
@@ -1652,7 +1687,7 @@ impl JournalCoordinator {
             // or was never seeded. Use the pool/collection baseline for that
             // case; the read path seeds cold records from frame metadata before
             // staging the expectation.
-            let actual = self.absent_record_version(
+            let actual = self.effective_record_version(
                 expectation.pool,
                 &expectation.collection_id,
                 &expectation.node_id,

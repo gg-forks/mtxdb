@@ -4897,3 +4897,103 @@ fn a_missing_run_key_does_not_rebuild_the_pack_index() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_run_record_uses_the_effective_version_for_conditional_writes() {
+    let root = test_root("run_effective_version");
+    let collection = [0x42; 16];
+    let key = [0x11; 16];
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
+                collection_id: collection,
+                value_len: 8,
+            }),
+            ..PoolPolicy::default()
+        },
+    );
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let first = db.begin_transaction();
+    first
+        .put(
+            ShardType::State,
+            collection,
+            key,
+            &NodeData::new(bytes::Bytes::from_static(b"11111111")),
+        )
+        .unwrap();
+    first.commit().unwrap();
+
+    let pool = db.pool(ShardType::State);
+    let (_, versions) = pool.get_with_record_versions(&collection, &[key]).unwrap();
+    let written = versions[0];
+    assert!(written > 0, "a written key reports its version");
+
+    // Advance the log first: a floor above the materialized boundary would
+    // make versioned reads wait for a write that cannot arrive.
+    for n in 0..4_u8 {
+        let txn = db.begin_transaction();
+        txn.put(
+            ShardType::State,
+            collection,
+            [0x30 + n; 16],
+            &NodeData::new(bytes::Bytes::from_static(b"00000000")),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+    let floor = db.coordinator().committed_lsn();
+    db.coordinator()
+        .raise_version_floor(ShardType::State, collection, floor);
+    let (_, versions) = pool.get_with_record_versions(&collection, &[key]).unwrap();
+    assert_eq!(
+        versions[0], written,
+        "a key this process wrote keeps its exact version"
+    );
+
+    // A key never written resolves to the floor the write check uses.
+    let absent = [0x22; 16];
+    let (data, versions) = pool
+        .get_with_record_versions(&collection, &[absent])
+        .unwrap();
+    assert!(data[0].is_none());
+    assert_eq!(
+        versions[0], floor,
+        "an unlisted key reports the same floor the write check uses"
+    );
+
+    // The unchanged record is still updatable with the token the read returned.
+    let current = db.begin_transaction();
+    current
+        .expect_record_version(ShardType::State, collection, key, written)
+        .unwrap();
+    current
+        .put(
+            ShardType::State,
+            collection,
+            key,
+            &NodeData::new(bytes::Bytes::from_static(b"22222222")),
+        )
+        .unwrap();
+    current.commit().unwrap();
+
+    // The record's older LSN is now stale.
+    let stale = db.begin_transaction();
+    stale
+        .expect_record_version(ShardType::State, collection, key, written)
+        .unwrap();
+    stale
+        .put(
+            ShardType::State,
+            collection,
+            key,
+            &NodeData::new(bytes::Bytes::from_static(b"33333333")),
+        )
+        .unwrap();
+    assert!(matches!(
+        stale.commit(),
+        Err(crate::storage::StorageError::StaleRead { .. })
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}

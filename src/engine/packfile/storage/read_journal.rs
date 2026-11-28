@@ -1396,15 +1396,22 @@ impl PackfileStorage {
         }
     }
 
-    /// Read records with each record's write LSN, sampled so that every
-    /// returned record version is covered by the returned data. A caller can
-    /// stage a per-record precondition from the pair instead of the coarser
-    /// collection version.
+    /// Read records with the token a conditional write should expect, sampled
+    /// so that the returned data covers it. A caller can stage a per-record
+    /// precondition from the pair instead of the coarser collection version.
     ///
-    /// A record absent because its collection was deleted resolves to the
-    /// delete LSN, and a frame with no `last_write_lsn` tag resolves
-    /// to `0`. A cold record (written before this process, its group reclaimed)
-    /// is seeded from its frame metadata the first time it is read.
+    /// For a run-backed collection the token is the same effective version the
+    /// write check uses: the remembered version for a key this process changed,
+    /// otherwise `max(version floor, collection delete LSN)`. It is a
+    /// write-check token, not necessarily the record's last-write LSN, so an
+    /// unchanged older record reports the floor and a write expecting its older
+    /// LSN is rejected conservatively until the key is written again.
+    ///
+    /// For a pack-backed record, absence because its collection was deleted
+    /// resolves to the delete LSN, and a frame with no `last_write_lsn` tag
+    /// resolves to `0`. A cold pack record (written before this process, its
+    /// group reclaimed) is seeded from its frame metadata the first time it is
+    /// read.
     ///
     /// # Errors
     /// Propagates read errors, including a fail-closed overlay gap, and returns
@@ -1436,7 +1443,7 @@ impl PackfileStorage {
             let version = journal.collection_version(pool, collection_id);
             let mut boundary = 0u64;
             for attempt in 0..ATTEMPTS {
-                let (mut data, read_boundary) =
+                let (data, read_boundary) =
                     self.get_read_committed_bounded(collection_id, ids, true)?;
                 boundary = read_boundary;
                 if boundary >= version {
@@ -1445,7 +1452,7 @@ impl PackfileStorage {
                         pool,
                         collection_id,
                         ids,
-                        &mut data,
+                        &data,
                         boundary,
                     )? {
                         return Ok((data, versions));
@@ -1478,45 +1485,29 @@ impl PackfileStorage {
         pool: crate::layout::ShardType,
         collection_id: &[u8; 16],
         ids: &[NodeId],
-        data: &mut [Option<NodeData>],
+        data: &[Option<NodeData>],
         boundary: u64,
     ) -> Result<Option<Vec<u64>>, StorageError> {
+        let run_backed = self.run_binding(collection_id).is_some();
         let mut versions = Vec::with_capacity(ids.len());
         for (index, id) in ids.iter().enumerate() {
-            let mut version = journal.record_version(pool, collection_id, id);
-            if version.is_none() {
-                if let Some(binding) = self.run_binding(collection_id) {
-                    // Carry the data and the token from one read. A newer
-                    // write may have landed since the batch read, and pairing
-                    // the old data with the new record's LSN would let a
-                    // conditional write overwrite a change it never saw.
-                    match binding.get(id)? {
-                        Some(record) => {
-                            data[index] = Self::run_node(record.op);
-                            version = Some(journal.seed_record_version(
-                                pool,
-                                *collection_id,
-                                *id,
-                                record.lsn,
-                            ));
-                        }
-                        None => data[index] = None,
-                    }
-                } else if data[index].is_some() {
+            // For a run-backed collection the token is the same effective
+            // value the write check will use: the remembered version for a
+            // key this process changed, otherwise the floor. Never re-read the
+            // run and never seed the version map from a read.
+            let version = if run_backed {
+                journal.effective_record_version(pool, collection_id, id)
+            } else {
+                let mut version = journal.record_version(pool, collection_id, id);
+                if version.is_none() && data[index].is_some() {
                     // A durable pack record the live map does not know: seed
                     // its token from the frame's own write LSN (journal-less
                     // frames carry none, read as version 0).
                     let lsn = self.record_last_write_lsn(collection_id, id)?.unwrap_or(0);
                     version = Some(journal.seed_record_version(pool, *collection_id, *id, lsn));
                 }
-            }
-            let version = version.unwrap_or_else(|| {
-                let absent = journal.absent_record_version(pool, collection_id, id);
-                match self.run_binding(collection_id) {
-                    Some(binding) => absent.max(binding.delete_floor_lsn()),
-                    None => absent,
-                }
-            });
+                version.unwrap_or_else(|| journal.absent_record_version(pool, collection_id, id))
+            };
             if version > boundary {
                 return Ok(None);
             }

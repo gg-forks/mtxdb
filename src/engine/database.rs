@@ -562,11 +562,12 @@ impl DatabaseTransaction<'_> {
     }
 
     /// Stage a per-record version precondition. [`Self::commit`] rejects the
-    /// transaction with [`StorageError::StaleRead`] if the record's write LSN
+    /// transaction with [`StorageError::StaleRead`] if the record's write token
     /// at publication differs from `expected`. `expected` is the token returned
-    /// by [`Self::get_with_record_versions`] for the same record (the
-    /// collection's delete LSN when the record was absent, or `0` for a journal-less
-    /// frame).
+    /// by [`Self::get_with_record_versions`] for the same record. For a
+    /// run-backed collection that token is the effective write-check version
+    /// (the remembered version, else the collection floor), not necessarily the
+    /// record's last-write LSN.
     ///
     /// # Errors
     /// Returns an error if the transaction has already been committed or
