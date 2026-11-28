@@ -5651,3 +5651,70 @@ fn assert_reclaimed_run_tokens(
         .unwrap();
     update.commit().unwrap();
 }
+
+/// Compacting run 0 drops tombstones, so the live coordinator floor must move
+/// with the manifest's delete floor, not only on the next reopen.
+#[test]
+fn run_compaction_raises_the_live_version_floor() {
+    let root = test_root("run_compaction_floor");
+    let collection = [0x4b; 16];
+    let key = node(1);
+    let other = node(2);
+    let policies = run_collection_policies(collection);
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    for value in [b"first!!!", b"second!!"] {
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, key, &data(value))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+    }
+    let (_, before_delete) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    let remove = db.begin_transaction();
+    remove.remove(ShardType::State, collection, key).unwrap();
+    remove.commit().unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+    let delete_lsn = db.coordinator().committed_lsn();
+    let last = db.begin_transaction();
+    last.put(ShardType::State, collection, other, &data(b"other!!!"))
+        .unwrap();
+    last.commit().unwrap();
+    db.pool(ShardType::State).sync_all().unwrap();
+
+    db.pool(ShardType::State).compact_runs().unwrap();
+    assert!(
+        db.coordinator()
+            .effective_floor(ShardType::State, &collection)
+            >= delete_lsn,
+        "the dropped delete must raise the live floor"
+    );
+    let stale = db.begin_transaction();
+    stale
+        .expect_record_version(ShardType::State, collection, key, before_delete[0])
+        .unwrap();
+    stale
+        .put(ShardType::State, collection, key, &data(b"stale!!!"))
+        .unwrap();
+    assert!(matches!(
+        stale.commit(),
+        Err(crate::storage::StorageError::StaleRead { .. })
+    ));
+    let (records, _) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    assert!(records[0].is_none(), "the delete survives compaction");
+    drop(db);
+    let reopened =
+        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap();
+    let (records, _) = reopened
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    assert!(records[0].is_none(), "still deleted after reopen");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}

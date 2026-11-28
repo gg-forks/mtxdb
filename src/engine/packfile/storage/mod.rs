@@ -6478,6 +6478,11 @@ impl PackfileStorage {
         let Some(journal) = self.journal() else {
             return;
         };
+        // A floor past what this handle has applied can make versioned reads
+        // wait for a boundary that already passed.
+        let through = through
+            .min(self.materialized_lsn.load(Ordering::Acquire))
+            .min(journal.unmaterialized_floor());
         let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
         for binding in bindings {
             let collection_id = binding.collection_id();
@@ -6790,6 +6795,36 @@ impl PackfileStorage {
             Ok(()) => error,
             Err(boundary_error) => boundary_error,
         }
+    }
+
+    /// Merge poorly tiered run suffixes in this pool.
+    ///
+    /// This is deliberately separate from [`Self::sync_all`]: a merge reads
+    /// and rewrites whole runs. It is safe to call concurrently with writes;
+    /// a flush during a merge leaves the newer run in place, and a collection
+    /// delete discards the merge.
+    ///
+    /// # Errors
+    /// Returns a merged run or I/O error. A failure after the new run or
+    /// manifest is published leaves that binding unusable until reopening.
+    pub fn compact_runs(&self) -> Result<(), StorageError> {
+        let Some(pool) = pool_from_tag(self.journal_pool.load(Ordering::Acquire)) else {
+            return Ok(());
+        };
+        let Some(journal) = self.journal() else {
+            return Ok(());
+        };
+        // Combined coverage is what this handle has published; its own applied
+        // position and the earliest unpublished group may still be lower.
+        let safe_floor = self
+            .durable_coverage()
+            .min(self.materialized_lsn.load(Ordering::Acquire))
+            .min(journal.unmaterialized_floor());
+        let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
+        for binding in bindings {
+            binding.compact_if_needed(safe_floor, Some((journal.as_ref(), pool)))?;
+        }
+        Ok(())
     }
 
     /// Sync all open shards to disk (full pool, not just dirty).

@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
-use crate::index::run_store::{RunStore, RunStoreError};
+use crate::index::run_store::{CompactionOutcome, RunStore, RunStoreError};
 use crate::index::sorted_run::{RunOp, RunRecord};
-use crate::journal::Mutation;
+use crate::journal::{JournalCoordinator, Mutation};
+use crate::layout::ShardType;
 use crate::storage::StorageError;
 
 const RUNS_DIR: &str = "runs";
@@ -224,6 +225,23 @@ impl RunBinding {
         }
         .map_err(store_error)?;
         Ok(true)
+    }
+
+    /// Merge a poorly tiered suffix. `safe_floor` bounds any live floor raise;
+    /// a reader below the dropped delete keeps its version entry, so the
+    /// delete still rejects stale writes until pruning covers it.
+    pub(crate) fn compact_if_needed(
+        &self,
+        safe_floor: u64,
+        journal: Option<(&JournalCoordinator, ShardType)>,
+    ) -> Result<Option<CompactionOutcome>, StorageError> {
+        let collection_id = self.collection_id;
+        RunStore::compact_if_needed(&self.store, safe_floor, |floor| {
+            if let Some((coordinator, pool)) = journal {
+                coordinator.raise_version_floor(pool, collection_id, floor);
+            }
+        })
+        .map_err(store_error)
     }
 
     /// Publish everything through `through`.

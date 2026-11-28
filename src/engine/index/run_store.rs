@@ -24,7 +24,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 
 use super::sorted_run::{
     merge_runs_tracked, DeleteRetention, RunEntries, RunEntry, RunId, RunOp, RunRecord, SortedRun,
@@ -40,6 +45,14 @@ const MANIFEST_PREFIX: &str = "manifest-";
 const RUN_PREFIX: &str = "run-";
 const RUN_SUFFIX: &str = ".run";
 const TEMP_SUFFIX: &str = ".tmp";
+/// A staged merge. It carries no run number: the number is taken only when the
+/// merged file is published, so a crash before publication cannot leave an
+/// unlisted run ahead of the manifest's `next_run`.
+const COMPACT_PREFIX: &str = "compact-";
+const MIN_COMPACTION_RUNS: usize = 4;
+const MAX_COMPACTION_RUNS: usize = 8;
+const COMPACTION_SIZE_RATIO: u64 = 4;
+const SMALL_STORE_ENTRIES: u64 = 4_096;
 
 /// Why a store operation failed.
 #[derive(Debug)]
@@ -241,11 +254,11 @@ impl Manifest {
                 max_lsn: le_u64(&row[24..32]),
                 meta_crc: le_u32(&row[32..36]),
             };
+            // Position, not the number, defines age. A merge takes its number
+            // when it publishes, so it can outrank runs flushed while it was
+            // built while still sitting before them.
             if row.number >= manifest.next_run
-                || manifest
-                    .runs
-                    .last()
-                    .is_some_and(|previous| previous.number >= row.number)
+                || manifest.runs.iter().any(|known| known.number == row.number)
             {
                 return Err(Corrupt("manifest run numbers"));
             }
@@ -277,10 +290,96 @@ fn parse_numbered(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
 
 /// Whether `name` is a temporary file this module could have left behind.
 fn is_own_temp(name: &str) -> bool {
+    if name.starts_with(COMPACT_PREFIX) {
+        return true;
+    }
     name.strip_suffix(TEMP_SUFFIX).is_some_and(|stem| {
         parse_numbered(stem, MANIFEST_PREFIX, "").is_some()
             || parse_numbered(stem, RUN_PREFIX, RUN_SUFFIX).is_some()
     })
+}
+
+/// Test-only pause after a merge is staged and before it is published, so a
+/// test can flush or clear the collection while the merge is in flight.
+#[cfg(test)]
+struct CompactPause(Box<dyn FnOnce() + Send>);
+
+#[cfg(test)]
+impl fmt::Debug for CompactPause {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CompactPause(..)")
+    }
+}
+
+/// A process-unique staging name. It is not numbered, so nothing in the
+/// directory can mistake it for a published run.
+fn compact_path(dir: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    dir.join(format!(
+        "{COMPACT_PREFIX}{}-{}.run",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// A staged merge that has not taken a run number yet.
+struct StagedRun {
+    path: PathBuf,
+    run: Option<SortedRun>,
+    dropped_delete_lsn: u64,
+}
+
+impl StagedRun {
+    fn discard(self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// What a successful selective compaction did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompactionOutcome {
+    /// Number of runs replaced by the merge.
+    pub(crate) merged_runs: usize,
+    /// The store's new delete floor.
+    pub(crate) delete_floor_lsn: u64,
+    /// The floor that should be raised live, when this merge dropped deletes.
+    pub(crate) raised_floor: Option<u64>,
+}
+
+/// Pick a suffix to merge, or `None` when the runs are already well tiered.
+///
+/// The comparison is against runs *newer* than the candidate, so a large base
+/// is not rewritten to absorb a few small runs. A collection small enough to
+/// collapse cheaply is merged whole, which also lets its deletes be dropped.
+fn select_compaction_range(runs: &[Arc<SortedRun>]) -> Option<Range<usize>> {
+    if runs.len() < MIN_COMPACTION_RUNS {
+        return None;
+    }
+    let total = runs
+        .iter()
+        .map(|run| run.entry_count())
+        .fold(0_u64, u64::saturating_add);
+    if total <= SMALL_STORE_ENTRIES {
+        return Some(0..runs.len());
+    }
+    let last = runs.len().saturating_sub(1);
+    let mut start = last;
+    let mut newer = runs[start].entry_count();
+    for index in (0..last).rev() {
+        let older = runs[index].entry_count();
+        if older > newer.saturating_mul(COMPACTION_SIZE_RATIO) {
+            break;
+        }
+        newer = newer.saturating_add(older);
+        start = index;
+    }
+    if start.saturating_add(2) <= runs.len() {
+        Some(start..runs.len())
+    } else if runs.len() >= MAX_COMPACTION_RUNS {
+        Some(runs.len().saturating_sub(2)..runs.len())
+    } else {
+        None
+    }
 }
 
 fn file_names(dir: &Path) -> io::Result<Vec<String>> {
@@ -325,8 +424,9 @@ enum CrashAt {
 pub struct RunStore {
     dir: PathBuf,
     manifest: Manifest,
-    /// In manifest order, oldest first.
-    runs: Vec<SortedRun>,
+    /// In manifest order, oldest first. Shared so a merge can snapshot a
+    /// suffix without holding the write lock.
+    runs: Vec<Arc<SortedRun>>,
     memtable: BTreeMap<RunId, RunRecord>,
     /// Prior memtable versions for ids overwritten before a flush, ascending
     /// by LSN. A flush below the newest write must publish the version that
@@ -339,6 +439,10 @@ pub struct RunStore {
     poisoned: bool,
     #[cfg(test)]
     crash_at: Option<CrashAt>,
+    #[cfg(test)]
+    compact_pause: parking_lot::Mutex<Option<CompactPause>>,
+    #[cfg(test)]
+    compact_fail_after_merge: bool,
 }
 
 impl RunStore {
@@ -376,7 +480,7 @@ impl RunStore {
         Ok(Self::assemble(dir, manifest, Vec::new()))
     }
 
-    fn assemble(dir: &Path, manifest: Manifest, runs: Vec<SortedRun>) -> Self {
+    fn assemble(dir: &Path, manifest: Manifest, runs: Vec<Arc<SortedRun>>) -> Self {
         Self {
             dir: dir.to_path_buf(),
             manifest,
@@ -387,6 +491,10 @@ impl RunStore {
             poisoned: false,
             #[cfg(test)]
             crash_at: None,
+            #[cfg(test)]
+            compact_pause: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            compact_fail_after_merge: false,
         }
     }
 
@@ -435,7 +543,7 @@ impl RunStore {
             {
                 return Err(Corrupt("a run differs from its manifest row"));
             }
-            runs.push(run);
+            runs.push(Arc::new(run));
         }
 
         // An interrupted publication can leave only the next run number
@@ -497,20 +605,20 @@ impl RunStore {
     /// Private heap bytes held by every run's derived index.
     #[must_use]
     pub fn index_bytes(&self) -> u64 {
-        self.runs.iter().map(SortedRun::index_bytes).sum()
+        self.runs.iter().map(|run| run.index_bytes()).sum()
     }
 
     /// Read-only metadata bytes mapped per run, shared through the page cache
     /// rather than copied into each process.
     #[must_use]
     pub fn mapped_bytes(&self) -> u64 {
-        self.runs.iter().map(SortedRun::mapped_bytes).sum()
+        self.runs.iter().map(|run| run.mapped_bytes()).sum()
     }
 
     /// Entry reads issued against every run since this store was opened.
     #[must_use]
     pub fn reads(&self) -> u64 {
-        self.runs.iter().map(SortedRun::reads).sum()
+        self.runs.iter().map(|run| run.reads()).sum()
     }
 
     fn ensure_usable(&self) -> Result<(), RunStoreError> {
@@ -847,7 +955,7 @@ impl RunStore {
             self.runs.clear();
         }
         if let Some(run) = added {
-            self.runs.push(run);
+            self.runs.push(Arc::new(run));
         }
         Ok(replaced)
     }
@@ -901,7 +1009,9 @@ impl RunStore {
     /// writes. The covered LSN does not change.
     ///
     /// # Errors
-    /// Returns a run or I/O error and poisons the store.
+    /// Returns a run or I/O error. A failure before the merged file is
+    /// published leaves the store usable; a failure after it poisons the
+    /// store.
     pub fn compact(&mut self) -> Result<(), RunStoreError> {
         self.ensure_usable()?;
         // A pending delete makes the runs dead; the flush that publishes it
@@ -909,44 +1019,239 @@ impl RunStore {
         if self.runs.len() < 2 || !self.pending_clears.is_empty() {
             return Ok(());
         }
-        let result = self.publish_compaction();
-        self.poisoned = result.is_err();
+        let range = 0..self.runs.len();
+        let numbers: Vec<u64> = self.manifest.runs.iter().map(|row| row.number).collect();
+        let inputs: Vec<Arc<SortedRun>> = self.runs.clone();
+        let staged = Self::stage_merge(
+            &self.dir,
+            self.manifest.collection_id,
+            self.manifest.value_len,
+            &inputs,
+            DeleteRetention::Drop,
+            false,
+        )?;
+        let result = self.publish_compaction(&range, &numbers, staged, u64::MAX, |_| {});
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result.map(|_| ())
+    }
+
+    /// Merge a selected suffix when the runs are poorly tiered.
+    ///
+    /// The merge runs without the write lock. At publication the selected run
+    /// numbers must still be in place; runs flushed meanwhile stay after the
+    /// merged one, because position, not number, defines age.
+    ///
+    /// `safe_floor` bounds the floor passed to `on_floor_raised`: raising it
+    /// past a reader's boundary would make versioned reads wait forever.
+    ///
+    /// # Errors
+    /// Returns an error when a stage or publish step fails. Pre-publication
+    /// failures leave the store usable; publication failures poison it.
+    pub(crate) fn compact_if_needed<F>(
+        store: &RwLock<Self>,
+        safe_floor: u64,
+        on_floor_raised: F,
+    ) -> Result<Option<CompactionOutcome>, RunStoreError>
+    where
+        F: FnOnce(u64),
+    {
+        let (dir, collection_id, value_len, range, numbers, inputs, retention, pause, fail_stage) = {
+            let locked = store.read();
+            locked.ensure_usable()?;
+            if !locked.pending_clears.is_empty() {
+                return Ok(None);
+            }
+            let Some(range) = select_compaction_range(&locked.runs) else {
+                return Ok(None);
+            };
+            let numbers: Vec<u64> = locked.manifest.runs[range.clone()]
+                .iter()
+                .map(|row| row.number)
+                .collect();
+            let inputs: Vec<Arc<SortedRun>> = locked.runs[range.clone()].to_vec();
+            let retention = if range.start == 0 {
+                DeleteRetention::Drop
+            } else {
+                DeleteRetention::Keep
+            };
+            #[cfg(test)]
+            let pause = locked.compact_pause.lock().take();
+            #[cfg(not(test))]
+            let pause = false;
+            #[cfg(test)]
+            let fail_stage = locked.compact_fail_after_merge;
+            #[cfg(not(test))]
+            let fail_stage = false;
+            (
+                locked.dir.clone(),
+                locked.manifest.collection_id,
+                locked.manifest.value_len,
+                range,
+                numbers,
+                inputs,
+                retention,
+                pause,
+                fail_stage,
+            )
+        };
+        let staged = Self::stage_merge(
+            &dir,
+            collection_id,
+            value_len,
+            &inputs,
+            retention,
+            fail_stage,
+        )?;
+        drop(inputs);
+        #[cfg(test)]
+        if let Some(pause) = pause {
+            (pause.0)();
+        }
+        #[cfg(not(test))]
+        let _ = pause;
+
+        let mut locked = store.write();
+        if locked.poisoned {
+            staged.discard();
+            return Err(RunStoreError::Poisoned);
+        }
+        let unchanged = locked.pending_clears.is_empty()
+            && locked.runs.len() >= range.end
+            && locked.manifest.runs.len() >= range.end
+            && locked.manifest.runs[range.clone()]
+                .iter()
+                .map(|row| row.number)
+                .eq(numbers.iter().copied());
+        if !unchanged {
+            staged.discard();
+            return Ok(None);
+        }
+        match locked.publish_compaction(&range, &numbers, staged, safe_floor, on_floor_raised) {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(error) => {
+                locked.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Merge `inputs` into a temporary `compact-*` file. The file carries no
+    /// run number, so a crash here can never leave a run ahead of the
+    /// manifest's `next_run`.
+    fn stage_merge(
+        dir: &Path,
+        collection_id: [u8; 16],
+        value_len: u16,
+        inputs: &[Arc<SortedRun>],
+        retention: DeleteRetention,
+        fail_after_merge: bool,
+    ) -> Result<StagedRun, RunStoreError> {
+        let path = compact_path(dir);
+        let result = (|| {
+            let writer = SortedRunWriter::create(
+                &path,
+                collection_id,
+                value_len,
+                // An upper bound: duplicates and deletes only lower the count.
+                inputs.iter().map(|run| run.entry_count()).sum(),
+            )?;
+            let refs: Vec<&SortedRun> = inputs.iter().map(Arc::as_ref).collect();
+            let (merged, dropped_delete_lsn) = merge_runs_tracked(&refs, writer, retention)?;
+            #[cfg(test)]
+            if fail_after_merge {
+                return Err(io::Error::other("injected pre-publication compaction failure").into());
+            }
+            #[cfg(not(test))]
+            let _ = fail_after_merge;
+            let run = if merged.is_some() {
+                Some(SortedRun::open(&path)?)
+            } else {
+                None
+            };
+            Ok(StagedRun {
+                path: path.clone(),
+                run,
+                dropped_delete_lsn,
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&path);
+            let mut temp = path.into_os_string();
+            temp.push(TEMP_SUFFIX);
+            let _ = fs::remove_file(PathBuf::from(temp));
+        }
         result
     }
 
-    fn publish_compaction(&mut self) -> Result<(), RunStoreError> {
+    /// Publish a staged merge. Once the run number is taken, every failure is
+    /// a publication failure and poisons the caller: the directory state is
+    /// no longer known, and a reopen must resolve it.
+    fn publish_compaction(
+        &mut self,
+        range: &Range<usize>,
+        numbers: &[u64],
+        mut staged: StagedRun,
+        safe_floor: u64,
+        on_floor_raised: impl FnOnce(u64),
+    ) -> Result<CompactionOutcome, RunStoreError> {
         let mut next = self.manifest.clone();
-        let number = Self::take_run_number(&mut next)?;
-        let path = run_path(&self.dir, number);
-        let writer = SortedRunWriter::create(
-            &path,
-            next.collection_id,
-            next.value_len,
-            // An upper bound: duplicates and deletes only lower the count.
-            self.runs.iter().map(SortedRun::entry_count).sum(),
-        )?;
-        let inputs: Vec<&SortedRun> = self.runs.iter().collect();
-        let (merged, dropped_delete_lsn) =
-            merge_runs_tracked(&inputs, writer, DeleteRetention::Drop)?;
+        // An empty merge publishes no file, so it takes no number at all.
+        let replacement = if let Some(run) = staged.run.take() {
+            let number = Self::take_run_number(&mut next)?;
+            let final_path = run_path(&self.dir, number);
+            fs::hard_link(&staged.path, &final_path)?;
+            let _ = fs::remove_file(&staged.path);
+            sync_dir(&self.dir)?;
+            // The staged descriptor already points at this inode and its tags
+            // were checked when the merge finished.
+            Some((number, Arc::new(run)))
+        } else {
+            let _ = fs::remove_file(&staged.path);
+            None
+        };
         #[cfg(test)]
         self.crash_if(CrashAt::RunPublished)?;
-        let output = match merged {
-            Some(_) => Some(SortedRun::open(&path)?),
-            None => None,
-        };
-        let replaced = std::mem::take(&mut next.runs);
-        next.runs
-            .extend(output.iter().map(|run| RunRow::describe(number, run)));
-        // The merge dropped deletes, so their ids must never become visible
-        // again. Record the highest one as the store's version floor.
-        next.delete_floor_lsn = next.delete_floor_lsn.max(dropped_delete_lsn);
-        self.manifest = self.write_next_manifest(next)?;
-        self.runs = output.into_iter().collect();
-        for row in replaced {
-            // A failed removal is retried by the next open.
-            let _ = fs::remove_file(run_path(&self.dir, row.number));
+        let row = replacement
+            .as_ref()
+            .map(|(number, run)| RunRow::describe(*number, run));
+        next.runs.splice(range.clone(), row);
+        let old_floor = self.manifest.delete_floor_lsn;
+        if range.start == 0 {
+            // The merge dropped deletes, so their ids must never become
+            // visible again. Record the highest one as the store's floor.
+            next.delete_floor_lsn = old_floor.max(staged.dropped_delete_lsn);
         }
-        Ok(())
+        let new_floor = next.delete_floor_lsn;
+        self.manifest = self.write_next_manifest(next)?;
+        let raised_floor = if range.start == 0 && new_floor > old_floor {
+            let floor = new_floor.min(safe_floor);
+            if floor > 0 {
+                // Raise the write-check floor after the durable manifest is
+                // published but before readers can observe the replacement
+                // run list without its tombstones.
+                on_floor_raised(floor);
+                Some(floor)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let replaced: Vec<Arc<SortedRun>> = self
+            .runs
+            .splice(range.clone(), replacement.map(|(_, run)| run))
+            .collect();
+        for number in numbers.iter().copied().take(replaced.len()) {
+            // A failed removal is retried by the next open.
+            let _ = fs::remove_file(run_path(&self.dir, number));
+        }
+        Ok(CompactionOutcome {
+            merged_runs: numbers.len(),
+            delete_floor_lsn: new_floor,
+            raised_floor,
+        })
     }
 }
 

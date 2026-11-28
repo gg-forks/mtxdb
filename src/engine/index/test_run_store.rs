@@ -955,3 +955,405 @@ fn out_of_order_applies_clears_and_power_cuts_keep_the_durable_prefix() {
         }
     }
 }
+
+fn big_id(n: u32) -> RunId {
+    let mut bytes = [0_u8; 16];
+    bytes[..4].copy_from_slice(&n.to_le_bytes());
+    bytes
+}
+
+fn fill(store: &mut RunStore, from: u32, count: u32, lsn: u64) {
+    for offset in 0..count {
+        let n = from.saturating_add(offset);
+        store
+            .apply(big_id(n), put_record(lsn, u64::from(n)))
+            .expect("apply fill");
+    }
+}
+
+#[test]
+fn suffix_compaction_leaves_a_large_base_and_keeps_its_deletes() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    fill(&mut store, 1, 5_000, 1);
+    store.flush(1).expect("base");
+    assert!(matches!(
+        store
+            .get(&big_id(1))
+            .expect("base lookup")
+            .map(|record| record.op),
+        Some(RunOp::Put(_))
+    ));
+    store
+        .apply(big_id(1), delete_record(2))
+        .expect("delete base key");
+    store.flush(2).expect("delete run");
+    for lsn in 3..=4 {
+        store
+            .apply(
+                id(u8::try_from(lsn).expect("small lsn")),
+                put_record(lsn, lsn),
+            )
+            .expect("small run");
+        store.flush(lsn).expect("flush small");
+    }
+    assert_eq!(store.run_count(), 4, "four runs");
+
+    let store = RwLock::new(store);
+    let outcome = RunStore::compact_if_needed(&store, u64::MAX, |_| {})
+        .expect("compact")
+        .expect("a suffix was chosen");
+    assert_eq!(outcome.merged_runs, 3, "only the newer runs merged");
+    let store = store.into_inner();
+    assert_eq!(store.run_count(), 2, "base plus merged");
+    assert!(
+        matches!(
+            store
+                .get(&big_id(1))
+                .expect("lookup after merge")
+                .map(|record| record.op),
+            Some(RunOp::Delete)
+        ),
+        "the kept tombstone still hides the base value"
+    );
+}
+
+#[test]
+fn a_well_tiered_store_is_not_rewritten() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    for (lsn, count) in [(1_u64, 5_000_u32), (2, 2_000), (3, 500), (4, 10)] {
+        fill(&mut store, 0, count, lsn);
+        store.flush(lsn).expect("flush tier");
+    }
+    let before = dir.files();
+    let store = RwLock::new(store);
+    assert!(
+        RunStore::compact_if_needed(&store, u64::MAX, |_| {})
+            .expect("compact")
+            .is_none(),
+        "a well-tiered store is a no-op"
+    );
+    assert_eq!(store.read().run_count(), 4);
+    assert_eq!(dir.files(), before, "nothing rewritten");
+}
+
+#[test]
+fn an_empty_compaction_takes_no_run_number_and_reopens() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    store.apply(id(1), put_record(1, 10)).expect("put");
+    store.flush(1).expect("flush put");
+    store.apply(id(1), delete_record(2)).expect("delete");
+    store.flush(2).expect("flush delete");
+    store.apply(id(2), put_record(3, 20)).expect("put");
+    store.flush(3).expect("flush put");
+    store.apply(id(2), delete_record(4)).expect("delete");
+    store.flush(4).expect("flush delete");
+    let next_run = store.manifest.next_run;
+
+    let mut raised = None;
+    let store = RwLock::new(store);
+    let outcome = RunStore::compact_if_needed(&store, u64::MAX, |floor| raised = Some(floor))
+        .expect("compact")
+        .expect("a full merge was chosen");
+    assert_eq!(outcome.merged_runs, 4);
+    assert_eq!(raised, Some(outcome.delete_floor_lsn));
+    let store = store.into_inner();
+    assert_eq!(store.run_count(), 0, "every entry was a delete");
+    assert_eq!(
+        store.manifest.next_run, next_run,
+        "an empty merge links no run"
+    );
+    assert!(store.delete_floor_lsn() >= 4);
+    drop(store);
+    assert_eq!(reopen(&dir).run_count(), 0, "reopen empty");
+}
+
+#[test]
+fn a_flush_during_a_merge_stays_newer_live_and_after_reopen() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    fill(&mut store, 1, 5_000, 1);
+    store.flush(1).expect("base");
+    store.apply(big_id(0), put_record(2, 999)).expect("update");
+    store.flush(2).expect("flush");
+    store.apply(id(1), put_record(3, 1)).expect("small");
+    store.flush(3).expect("flush");
+    store.apply(id(2), put_record(4, 2)).expect("small");
+    store.flush(4).expect("flush");
+
+    let store = Arc::new(RwLock::new(store));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    *store.read().compact_pause.lock() = Some(CompactPause(Box::new(move || {
+        ready_tx.send(()).expect("signal ready");
+        go_rx.recv().expect("wait to publish");
+    })));
+    let worker = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || RunStore::compact_if_needed(&store, u64::MAX, |_| {}))
+    };
+    ready_rx.recv().expect("merge staged");
+    {
+        let mut store = store.write();
+        store
+            .apply(big_id(0), put_record(5, 1_234))
+            .expect("newer write");
+        store.flush(5).expect("flush during merge");
+    }
+    go_tx.send(()).expect("let publish continue");
+    let outcome = worker
+        .join()
+        .expect("worker")
+        .expect("compact")
+        .expect("suffix chosen");
+    assert_eq!(outcome.merged_runs, 3);
+    {
+        let store = store.read();
+        assert_eq!(read(&store, 0), Some(1_234), "newer flushed run wins");
+        assert_eq!(store.run_count(), 3, "base, merged, flush");
+    }
+    drop(store);
+    assert_eq!(read(&reopen(&dir), 0), Some(1_234), "order survives reopen");
+}
+
+#[test]
+fn a_collection_delete_during_a_merge_discards_it() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    for lsn in 1..=4 {
+        store
+            .apply(
+                id(u8::try_from(lsn).expect("small lsn")),
+                put_record(lsn, lsn),
+            )
+            .expect("put");
+        store.flush(lsn).expect("flush");
+    }
+    let store = Arc::new(RwLock::new(store));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    *store.read().compact_pause.lock() = Some(CompactPause(Box::new(move || {
+        ready_tx.send(()).expect("signal ready");
+        go_rx.recv().expect("wait to publish");
+    })));
+    let worker = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || RunStore::compact_if_needed(&store, u64::MAX, |_| {}))
+    };
+    ready_rx.recv().expect("merge staged");
+    {
+        let mut store = store.write();
+        store.apply_clear(5).expect("clear");
+        store.flush(5).expect("flush clear");
+    }
+    go_tx.send(()).expect("let publish continue");
+    assert!(
+        worker.join().expect("worker").expect("compact").is_none(),
+        "the delete invalidated the selected runs"
+    );
+    let store = store.read();
+    assert_eq!(store.run_count(), 0, "the clear removed the runs");
+    assert_eq!(read(&store, 1), None);
+    assert_eq!(
+        dir.files()
+            .iter()
+            .filter(|name| name.starts_with("compact-"))
+            .count(),
+        0,
+        "the staged file was discarded"
+    );
+}
+
+#[test]
+fn open_removes_a_compaction_stage_and_an_unlisted_flush_run() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    let next_run = store.manifest.next_run;
+    drop(store);
+    let staged = dir
+        .store()
+        .join(format!("{COMPACT_PREFIX}{}-0.run", std::process::id()));
+    let unlisted = dir
+        .store()
+        .join(format!("{RUN_PREFIX}{next_run:020}{RUN_SUFFIX}"));
+    fs::write(&staged, b"staged").expect("stage left");
+    fs::write(&unlisted, b"flush left").expect("run left");
+    let store = reopen(&dir);
+    assert_eq!(store.run_count(), 1, "listed run only");
+    assert!(!staged.exists(), "staged merge removed");
+    assert!(!unlisted.exists(), "unlisted next run removed");
+}
+
+#[test]
+fn a_full_merge_clamps_the_live_floor_to_the_read_limit() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    store.apply(id(1), put_record(1, 10)).expect("put");
+    store.flush(1).expect("flush");
+    store.apply(id(1), delete_record(2)).expect("delete");
+    store.flush(2).expect("flush");
+    store.apply(id(2), put_record(3, 20)).expect("put");
+    store.flush(3).expect("flush");
+    store.apply(id(3), put_record(4, 30)).expect("put");
+    store.flush(4).expect("flush");
+
+    let limit = 1;
+    let mut raised = None;
+    let store = RwLock::new(store);
+    let outcome = RunStore::compact_if_needed(&store, limit, |floor| raised = Some(floor))
+        .expect("compact")
+        .expect("full merge");
+    assert_eq!(raised, Some(limit), "the live floor is capped");
+    assert_eq!(
+        outcome.raised_floor,
+        Some(limit),
+        "the outcome reports the floor that was actually raised"
+    );
+    let store = store.into_inner();
+    assert_eq!(
+        store.delete_floor_lsn(),
+        2,
+        "the durable floor still covers the dropped delete"
+    );
+    assert_eq!(read(&store, 1), None);
+}
+
+#[test]
+fn a_zero_safe_floor_does_not_report_a_floor_raise() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    store.apply(id(1), put_record(1, 10)).expect("put");
+    store.flush(1).expect("flush");
+    store.apply(id(1), delete_record(2)).expect("delete");
+    store.flush(2).expect("flush");
+    store.apply(id(2), put_record(3, 20)).expect("put");
+    store.flush(3).expect("flush");
+    store.apply(id(3), put_record(4, 30)).expect("put");
+    store.flush(4).expect("flush");
+
+    let store = RwLock::new(store);
+    let mut callback_called = false;
+    let outcome = RunStore::compact_if_needed(&store, 0, |_| callback_called = true)
+        .expect("compact")
+        .expect("full merge");
+    assert!(!callback_called, "zero is not a useful live floor");
+    assert_eq!(outcome.raised_floor, None);
+    assert_eq!(store.read().delete_floor_lsn(), 2);
+}
+
+#[test]
+fn a_staging_failure_cleans_up_without_poisoning_the_store() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    for lsn in 1..=4 {
+        store
+            .apply(
+                id(u8::try_from(lsn).expect("small lsn")),
+                put_record(lsn, lsn),
+            )
+            .expect("put");
+        store.flush(lsn).expect("flush");
+    }
+    let store = RwLock::new(store);
+    store.write().compact_fail_after_merge = true;
+
+    assert!(RunStore::compact_if_needed(&store, u64::MAX, |_| {}).is_err());
+    assert!(
+        dir.files()
+            .iter()
+            .all(|name| !name.starts_with(COMPACT_PREFIX)),
+        "a failed staged merge leaves no compact file"
+    );
+
+    {
+        let mut store = store.write();
+        assert_eq!(read(&store, 1), Some(1), "store remains readable");
+        store.compact_fail_after_merge = false;
+        store
+            .apply(id(5), put_record(5, 5))
+            .expect("store remains writable");
+        store.flush(5).expect("store remains flushable");
+    }
+    assert!(
+        RunStore::compact_if_needed(&store, u64::MAX, |_| {})
+            .expect("retry after clearing injection")
+            .is_some(),
+        "store can compact after the staging failure"
+    );
+}
+
+#[test]
+fn a_pre_publication_merge_failure_leaves_the_store_usable() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    store.apply(id(1), put_record(1, 10)).expect("put");
+    store.flush(1).expect("flush");
+    store.apply(id(1), delete_record(2)).expect("delete");
+    store.flush(2).expect("flush");
+    store.apply(id(2), put_record(3, 20)).expect("put");
+    store.flush(3).expect("flush");
+    store.apply(id(3), put_record(4, 30)).expect("put");
+    store.flush(4).expect("flush");
+    store.compact_fail_after_merge = true;
+
+    let store = RwLock::new(store);
+    assert!(
+        RunStore::compact_if_needed(&store, u64::MAX, |_| {})
+            .expect_err("the injected failure must surface")
+            .to_string()
+            .contains("injected"),
+        "the stage failure is reported"
+    );
+    {
+        let mut store = store.write();
+        assert!(!store.poisoned, "a staged failure does not poison");
+        assert_eq!(read(&store, 1), None, "reads still work");
+        store.apply(id(4), put_record(5, 40)).expect("apply");
+        store.flush(5).expect("flush");
+        store.compact_fail_after_merge = false;
+    }
+    assert_eq!(
+        dir.files()
+            .iter()
+            .filter(|name| name.starts_with(COMPACT_PREFIX))
+            .count(),
+        0,
+        "the staged file is removed"
+    );
+    // A retry after the injected failure must make progress.
+    let outcome = RunStore::compact_if_needed(&store, u64::MAX, |_| {})
+        .expect("compact")
+        .expect("the retry merges");
+    assert!(outcome.merged_runs >= 2);
+}
+
+#[test]
+fn a_zero_read_limit_does_not_request_a_floor_raise() {
+    let dir = TempDir::new();
+    let mut store = create(&dir);
+    store.apply(id(1), put_record(1, 10)).expect("put");
+    store.flush(1).expect("flush");
+    store.apply(id(1), delete_record(2)).expect("delete");
+    store.flush(2).expect("flush");
+    store.apply(id(2), put_record(3, 20)).expect("put");
+    store.flush(3).expect("flush");
+    store.apply(id(3), put_record(4, 30)).expect("put");
+    store.flush(4).expect("flush");
+
+    let mut raised = None;
+    let store = RwLock::new(store);
+    let outcome = RunStore::compact_if_needed(&store, 0, |floor| raised = Some(floor))
+        .expect("compact")
+        .expect("full merge");
+    assert_eq!(raised, None, "a zero limit raises nothing");
+    assert_eq!(outcome.raised_floor, None);
+    assert_eq!(
+        store.into_inner().delete_floor_lsn(),
+        2,
+        "the durable floor still covers the dropped delete"
+    );
+}
