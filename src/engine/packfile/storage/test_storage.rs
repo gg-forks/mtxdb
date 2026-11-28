@@ -4745,6 +4745,222 @@ fn full_scan_rebuild_keeps_latest_cross_shard_tombstone() {
     fs::remove_dir_all(dir).ok();
 }
 
+/// Rebuild the compact run representation directly from pack frames, without
+/// consulting `CollectionIndex`. This is deliberately test-only: it proves
+/// the pack scan inputs before production open/materialization is changed.
+fn rebuild_test_run_from_pack_frames(
+    store: &PackfileStorage,
+    collection: [u8; 16],
+    run_dir: &std::path::Path,
+) -> crate::index::run_store::RunStore {
+    use crate::index::run_store::RunStore;
+    use crate::index::sorted_run::{RunOp, RunRecord};
+
+    let mut latest = std::collections::BTreeMap::new();
+    let generation_floor = store.collection_generation_floor(&collection);
+    if !store.is_deleted_collection(&collection) {
+        let shards: HashMap<_, _> = store.shards.all_shards().into_iter().collect();
+        let mut frames = store.scan_collection_records(&collection).unwrap();
+        frames.sort_by_key(|(slot, _, offset, _, _)| {
+            let shard = shards.get(slot).expect("scanned shard remains open");
+            (shard.creation_seq, *offset)
+        });
+        for (slot, id, offset, _, removed) in frames {
+            let shard = shards.get(&slot).expect("scanned shard remains open");
+            if generation_floor.is_some_and(|floor| shard.creation_seq < floor) {
+                continue;
+            }
+            let frame = store.shards.read_at(shard, offset, true).unwrap();
+            let lsn = frame
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.last_write_lsn)
+                .unwrap_or(0);
+            let op = if removed {
+                RunOp::Delete
+            } else {
+                RunOp::Put(frame.data.to_vec())
+            };
+            latest.insert(id, RunRecord { lsn, op });
+        }
+    }
+
+    let mut run = RunStore::create(run_dir, collection, 8).unwrap();
+    for (id, record) in latest {
+        run.apply_rebuild(id, record).unwrap();
+    }
+    // Record the coverage the scan actually reached, not the newest frame's
+    // LSN: an empty or fully deleted collection must still publish coverage.
+    run.flush(store.durable_coverage()).unwrap();
+    run
+}
+
+struct RebuildFixture {
+    first: [u8; 16],
+    overwritten: [u8; 16],
+    current: [u8; 16],
+    removed_after: [u8; 16],
+}
+
+/// Write two generations into packs and return what a rebuild must reproduce.
+fn seed_rebuild_fixture(store: &PackfileStorage, collection: [u8; 16]) -> RebuildFixture {
+    use crate::journal::Mutation;
+
+    let first = distinct_id(31);
+    let overwritten = distinct_id(32);
+    let removed_before = distinct_id(33);
+    let current = distinct_id(34);
+    let removed_after = distinct_id(35);
+
+    // Transactional applies stamp `last_write_lsn`; a direct put (the legacy
+    // record below) leaves it absent, which a rebuild must keep as version 0.
+    let mut lsn = 0_u64;
+    let mut apply = |mutation: Mutation| {
+        lsn = lsn.saturating_add(1);
+        store.apply_transaction_mutation(&mutation, lsn).unwrap();
+    };
+    let put = |id: [u8; 16], value: &'static [u8]| Mutation::Put {
+        collection_id: collection,
+        node_id: id,
+        payload: value.to_vec(),
+    };
+    let remove = |id: [u8; 16]| Mutation::RemoveRecord {
+        collection_id: collection,
+        node_id: id,
+    };
+
+    // Generation 1: put, overwrite, remove, sync, reachable repack.
+    apply(put(first, b"first!!!"));
+    apply(put(overwritten, b"old-one!"));
+    apply(put(removed_before, b"remove!!"));
+    apply(put(overwritten, b"new-one!"));
+    apply(remove(removed_before));
+    store.sync_all().unwrap();
+    store.set_live_roots(&collection, vec![first, overwritten]);
+    store
+        .repack_collection_reachable(&collection, |_id, _value| Vec::new())
+        .unwrap();
+    store.sync_all().unwrap();
+
+    // Delete the collection, then recreate it. The old generation is fenced.
+    store.delete_collection(&collection).unwrap();
+    apply(put(overwritten, b"new-gen!"));
+    apply(put(current, b"current!"));
+    apply(put(removed_after, b"gone!!!!"));
+    apply(remove(removed_after));
+    store.sync_all().unwrap();
+
+    RebuildFixture {
+        first,
+        overwritten,
+        current,
+        removed_after,
+    }
+}
+
+#[test]
+fn pack_frames_rebuild_inline_runs_after_remove_delete_recreate_and_repack() {
+    use crate::index::sorted_run::RunOp;
+    use crate::journal::JournalCoordinator;
+
+    let dir = test_dir("derived_run_rebuild_proof");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let pack_dir = dir.join("packs");
+    let run_dir = dir.join("derived-runs");
+    let wal = dir.join("wal.bin");
+    let collection = [0xD1; 16];
+
+    let fixture = {
+        let (journal, scan) = Journal::open_shared(&wal).unwrap();
+        let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+        let store =
+            PackfileStorage::open_with_max_shard_bytes(pack_dir.clone(), 16 * 1024).unwrap();
+        store
+            .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
+            .unwrap();
+        let fixture = seed_rebuild_fixture(&store, collection);
+        drop(store);
+        fixture
+    };
+
+    // Reopen without the retained log, as after reclamation. The delete and
+    // generation sidecars must still drive the rebuild.
+    fs::remove_file(&wal).unwrap();
+    let store = PackfileStorage::open(pack_dir).unwrap();
+    // No journal is attached, so this direct put is the only write whose frame
+    // has no `last_write_lsn`: the rebuild must keep it at version 0.
+    let legacy = distinct_id(36);
+    store
+        .put(&collection, &legacy, &NodeData::from_slice(b"legacy!!"))
+        .unwrap();
+    store.sync_all().unwrap();
+    assert_eq!(
+        store.record_last_write_lsn(&collection, &legacy).unwrap(),
+        None
+    );
+    let overwritten_lsn = store
+        .record_last_write_lsn(&collection, &fixture.overwritten)
+        .unwrap()
+        .expect("frame LSN");
+    let current_lsn = store
+        .record_last_write_lsn(&collection, &fixture.current)
+        .unwrap()
+        .expect("frame LSN");
+    let removed_lsn = store
+        .record_last_write_lsn(&collection, &fixture.removed_after)
+        .unwrap()
+        .expect("removal LSN");
+    assert!(overwritten_lsn > 0 && current_lsn > 0 && removed_lsn > 0);
+
+    let baseline: std::collections::BTreeMap<_, _> = store
+        .scan_collection(&collection)
+        .unwrap()
+        .map(|entry| {
+            let (id, value) = entry.unwrap();
+            (id, value.bytes.to_vec())
+        })
+        .collect();
+    assert_eq!(baseline.len(), 3, "current generation only");
+    assert!(!baseline.contains_key(&fixture.first));
+    assert!(!baseline.contains_key(&fixture.removed_after));
+    assert_eq!(baseline[&legacy].as_slice(), b"legacy!!");
+
+    // Prove the rebuild does not need the in-memory pack index.
+    store.collections_write().remove(&collection);
+    assert!(store.collections_read().get(&collection).is_none());
+    let run = rebuild_test_run_from_pack_frames(&store, collection, &run_dir);
+
+    let rebuilt: std::collections::BTreeMap<_, _> = run
+        .iter_live()
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    assert_eq!(rebuilt, baseline, "rebuilt values match packs");
+    assert_eq!(
+        run.get(&fixture.overwritten).unwrap().unwrap().lsn,
+        overwritten_lsn
+    );
+    assert_eq!(run.get(&fixture.current).unwrap().unwrap().lsn, current_lsn);
+    assert_eq!(
+        run.get(&legacy).unwrap().unwrap().lsn,
+        0,
+        "a frame without an LSN rebuilds at version 0"
+    );
+    assert!(
+        !rebuilt.contains_key(&fixture.removed_after),
+        "the live view suppresses the tombstone"
+    );
+    match run.get(&fixture.removed_after).unwrap() {
+        Some(record) => {
+            assert!(matches!(record.op, RunOp::Delete));
+            assert_eq!(record.lsn, removed_lsn);
+        }
+        None => panic!("the current-generation tombstone must survive the rebuild"),
+    }
+    assert!(run.get(&fixture.first).unwrap().is_none(), "fenced gen 1");
+    assert_eq!(run.coverage_lsn(), store.durable_coverage());
+}
+
 #[test]
 fn slots_only_reopen_resolves_removed_state_from_the_frame() {
     let dir = test_dir("slots_only_lookup_removed");
@@ -15682,4 +15898,68 @@ fn scan_overlay_drops_a_collection_delete_the_runs_cover() {
 
     let (_, _, deleted) = store.scan_overlay(&collection, 0).unwrap();
     assert!(deleted, "a delete above the coverage still hides the runs");
+}
+
+#[test]
+fn repacking_retires_a_removal_marker_before_a_run_index_is_rebuilt() {
+    use crate::journal::JournalCoordinator;
+
+    let dir = test_dir("derived_run_rebuild_retired_marker");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let pack_dir = dir.join("packs");
+    let wal = dir.join("wal.bin");
+    let collection = [0xD2; 16];
+
+    let fixture = {
+        let (journal, scan) = Journal::open_shared(&wal).unwrap();
+        let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+        let store =
+            PackfileStorage::open_with_max_shard_bytes(pack_dir.clone(), 16 * 1024).unwrap();
+        store
+            .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
+            .unwrap();
+        let fixture = seed_rebuild_fixture(&store, collection);
+        store.sync_all().unwrap();
+        drop(store);
+        fixture
+    };
+
+    fs::remove_file(&wal).unwrap();
+    let store = PackfileStorage::open(pack_dir.clone()).unwrap();
+    store.set_live_roots(&collection, vec![fixture.overwritten, fixture.current]);
+    // Two passes: the first drops the overwritten frame the tombstone replaced,
+    // the second can then retire the marker itself.
+    for _ in 0..2 {
+        store
+            .repack_collection_reachable(&collection, |_id, _value| Vec::new())
+            .unwrap();
+        store.sync_all().unwrap();
+    }
+    let marker_frames = store
+        .scan_collection_records(&collection)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, id, _, _, _)| *id == fixture.removed_after)
+        .count();
+    assert_eq!(marker_frames, 0, "the removal marker is retired");
+    assert!(!store
+        .scan_collection(&collection)
+        .unwrap()
+        .any(|entry| entry.unwrap().0 == fixture.removed_after));
+    drop(store);
+
+    // A rebuild after retirement has no tombstone to copy; absence is the
+    // answer, and the persisted collection version supplies the floor.
+    let store = PackfileStorage::open(pack_dir).unwrap();
+    store.collections_write().remove(&collection);
+    let run = rebuild_test_run_from_pack_frames(&store, collection, &dir.join("retired-runs"));
+    assert!(run.get(&fixture.removed_after).unwrap().is_none());
+    let live: std::collections::BTreeMap<_, _> = run
+        .iter_live()
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    assert_eq!(live.len(), 2);
+    assert!(live.contains_key(&fixture.overwritten));
+    assert!(live.contains_key(&fixture.current));
 }

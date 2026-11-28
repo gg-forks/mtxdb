@@ -785,6 +785,34 @@ impl RunStore {
     /// # Errors
     /// Returns a value-length error, or [`RunStoreError::Poisoned`].
     pub fn apply(&mut self, id: RunId, record: RunRecord) -> Result<Applied, RunStoreError> {
+        self.apply_record(id, record, false)
+    }
+
+    /// Apply one record from an authoritative rebuild scan.
+    ///
+    /// Unlike [`Self::apply`], a record at or below the current coverage is
+    /// kept: a scan can return frames that carry no LSN (`0`) and the scan's
+    /// coverage is recorded separately. Records must arrive newest-last; the
+    /// caller publishes the coverage the scan actually reached, which may be
+    /// later than the newest record after deletes.
+    ///
+    /// # Errors
+    /// Returns a value-length error, or [`RunStoreError::Poisoned`].
+    #[cfg(test)]
+    pub(crate) fn apply_rebuild(
+        &mut self,
+        id: RunId,
+        record: RunRecord,
+    ) -> Result<(), RunStoreError> {
+        self.apply_record(id, record, true).map(|_| ())
+    }
+
+    fn apply_record(
+        &mut self,
+        id: RunId,
+        record: RunRecord,
+        rebuild: bool,
+    ) -> Result<Applied, RunStoreError> {
         self.ensure_writable()?;
         if let RunOp::Put(value) = &record.op {
             let expected = usize::from(self.manifest.value_len);
@@ -797,8 +825,9 @@ impl RunStore {
             }
         }
         // A covered write must not come back: a compaction may already have
-        // dropped the delete that replaced it.
-        if record.lsn <= self.manifest.covered_lsn {
+        // dropped the delete that replaced it. A rebuild is exempt because its
+        // source is authoritative for every frame it read.
+        if !rebuild && record.lsn <= self.manifest.covered_lsn {
             return Ok(Applied::AlreadyCovered);
         }
         match self.memtable.get(&id) {
