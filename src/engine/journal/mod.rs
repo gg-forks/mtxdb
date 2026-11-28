@@ -897,6 +897,9 @@ pub struct Scan {
     pub(crate) consumed_tail: Vec<u8>,
     /// Absolute offset just after each group in `groups`, in the same order.
     pub(crate) group_ends: Vec<u64>,
+    /// True when this scan saw no usable file header and created a fresh
+    /// segment. A recreated log says nothing about what an older one reclaimed.
+    pub created: bool,
 }
 
 /// How many bytes ending at the last consumed group a read-only overlay
@@ -926,6 +929,7 @@ impl Scan {
             base_sequence: 0,
             consumed_tail: Vec::new(),
             group_ends: Vec::new(),
+            created: false,
         }
     }
 }

@@ -1000,6 +1000,17 @@ impl Database {
         let lock = SharedWalLock::acquire(layout.root())?;
         let seed_lsn = shared_wal_seed_lsn(&layout);
         let (journal, scan) = Journal::open_shared_with_base(&wal_path, seed_lsn)?;
+        let log_recreated = scan.created;
+        let log_collections: std::collections::HashSet<[u8; 16]> = scan
+            .groups
+            .iter()
+            .flat_map(|group| group.entries.iter())
+            .map(|entry| match &entry.mutation {
+                crate::journal::Mutation::Put { collection_id, .. }
+                | crate::journal::Mutation::RemoveRecord { collection_id, .. }
+                | crate::journal::Mutation::DeleteCollection { collection_id } => *collection_id,
+            })
+            .collect();
         let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
         if let Some(bytes) = config.reclaim_trigger_bytes {
             coordinator.configure_reclaim_trigger_len(bytes)?;
@@ -1022,6 +1033,15 @@ impl Database {
                 policy.checksum_policy,
             )?
             .with_append_policy(policy.append_policy);
+            attach_run_collections(
+                &store,
+                &coordinator,
+                shard,
+                policy,
+                &layout,
+                &log_collections,
+                log_recreated,
+            )?;
             store.set_stats_enabled(config.stats_enabled);
             store.set_point_random_mmap(config.point_random_mmap);
             store.set_point_random_mmap_index(config.ordered_index_point_random_mmap);
@@ -1348,6 +1368,37 @@ impl Database {
     pub fn publish_transaction(&self, stage: &TxnStage) -> io::Result<()> {
         stage.publish([Some(self.coordinator.as_ref()); ShardType::ALL.len()])
     }
+}
+
+/// Open and attach a policy's run-backed collection, failing closed when an
+/// existing pool holds run or pack data that no configuration names. The
+/// store's delete floor is seeded into the journal before any version is
+/// pruned or read.
+fn attach_run_collections(
+    store: &PackfileStorage,
+    coordinator: &JournalCoordinator,
+    shard: ShardType,
+    policy: &PoolPolicy,
+    layout: &DatabaseLayout,
+    log_collections: &std::collections::HashSet<[u8; 16]>,
+    log_recreated: bool,
+) -> Result<(), StorageError> {
+    let Some(run_config) = policy.run_collection else {
+        return store.refuse_unconfigured_runs();
+    };
+    let reclaimed = coordinator.reclaimed_history_through(shard);
+    let facts = crate::packfile::storage::runs::PoolFacts {
+        has_pool_data: !store.collection_summaries().is_empty()
+            || store.durable_coverage() > 0
+            || reclaimed > 0,
+        reclaimed_through: reclaimed,
+        log_names_collection: log_collections.contains(&run_config.collection_id),
+        journal_lsn: PackfileStorage::read_journal_lsn(&layout.pool_path(shard)),
+        log_recreated,
+    };
+    let floor = store.attach_run_collection(run_config, facts)?;
+    coordinator.raise_version_floor(shard, run_config.collection_id, floor);
+    Ok(())
 }
 
 /// The base LSN a fresh shared WAL for `layout` must start above: one past the

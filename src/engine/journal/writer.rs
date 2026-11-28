@@ -131,6 +131,7 @@ impl Journal {
                 base_sequence,
                 consumed_tail: Vec::new(),
                 group_ends: Vec::new(),
+                created: false,
             });
         }
         file.seek(SeekFrom::Start(start))?;
@@ -262,6 +263,7 @@ impl Journal {
             .open(&path)?;
 
         let len = file.metadata()?.len();
+        let created = len < FILE_HEADER_LEN as u64;
         if len < FILE_HEADER_LEN as u64 {
             // Empty (fresh) or a crash while writing the header: no committed
             // group can exist yet, so reset and re-initialise rather than
@@ -280,9 +282,10 @@ impl Journal {
             return Err(invalid_data("journal segment exceeds the 256 MiB limit"));
         }
         let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let scan = scan_bytes(&bytes, base_sequence, base_lsn, || {
+        let mut scan = scan_bytes(&bytes, base_sequence, base_lsn, || {
             read_durable_len_from_header(&bytes, file_len)
         })?;
+        scan.created = created;
         if scan.truncated_tail {
             file.set_len(scan.valid_len)?;
         }

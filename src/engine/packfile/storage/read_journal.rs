@@ -1433,6 +1433,26 @@ impl PackfileStorage {
                     vec![0; ids.len()],
                 ));
             };
+            if let Some(binding) = self.run_binding(collection_id) {
+                let records = binding.get_many(ids)?;
+                let floor = binding.delete_floor_lsn();
+                let mut data = Vec::with_capacity(ids.len());
+                let mut versions = Vec::with_capacity(ids.len());
+                for (id, record) in ids.iter().zip(records) {
+                    if let Some(record) = record {
+                        versions.push(record.lsn);
+                        data.push(Self::run_node(record.op));
+                    } else {
+                        versions.push(
+                            journal
+                                .absent_record_version(pool, collection_id, id)
+                                .max(floor),
+                        );
+                        data.push(None);
+                    }
+                }
+                return Ok((data, versions));
+            }
             let version = journal.collection_version(pool, collection_id);
             let mut boundary = 0u64;
             for attempt in 0..ATTEMPTS {

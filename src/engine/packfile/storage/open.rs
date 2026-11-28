@@ -801,6 +801,7 @@ impl PackfileStorage {
             journal: parking_lot::Mutex::new(None),
             journal_pool: std::sync::atomic::AtomicU8::new(0),
             journal_recovery: parking_lot::Mutex::new(Vec::new()),
+            run_bindings: parking_lot::RwLock::new(HashMap::new()),
             replaying: AtomicBool::new(false),
             read_journal: Arc::new(parking_lot::Mutex::new(None)),
             read_snapshot_gate: Arc::new(parking_lot::Mutex::new(())),

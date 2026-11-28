@@ -45,8 +45,9 @@ mod removal;
 mod repack;
 // Not attached to the pool yet; the allow goes when it is.
 #[allow(dead_code)]
-mod runs;
+pub(crate) mod runs;
 pub use runs::RunCollectionConfig;
+use runs::{PoolFacts, RunBinding};
 mod scan;
 pub use removal::{RemovalCounts, RemovalStats};
 
@@ -2333,6 +2334,9 @@ pub struct PackfileStorage {
     /// Committed groups recovered when the journal was opened, retained for
     /// [`Self::replay_journal`] to re-apply after a reopen.
     journal_recovery: parking_lot::Mutex<Vec<crate::journal::CommittedGroup>>,
+    /// Collections this pool keeps in sorted runs rather than packs, by id.
+    /// Empty unless [`PoolPolicy::run_collection`] is set on the pool.
+    run_bindings: parking_lot::RwLock<HashMap<[u8; 16], Arc<RunBinding>>>,
     /// Set while [`Self::replay_journal`] re-applies recovered mutations, so
     /// those writes are not re-published to the journal.
     replaying: AtomicBool,
@@ -2622,11 +2626,63 @@ impl PackfileStorage {
     /// The journal LSN this pool's packs are known to durably cover, held in
     /// memory. What [`Self::read_journal_lsn`] said at open, moved forward by
     /// every checkpoint and coverage batch this handle wrote since.
+    ///
+    /// When the pool keeps a collection in runs, this is the smaller of the
+    /// pack position and every run store's published coverage, so the shared
+    /// log is never told more than both stores hold.
     #[must_use]
     pub fn durable_coverage(&self) -> u64 {
-        self.durable_coverage.load(Ordering::Acquire)
+        self.durable_coverage
+            .load(Ordering::Acquire)
+            .min(self.run_coverage_limit())
     }
 
+    /// The smallest published coverage among this pool's run stores, or
+    /// `u64::MAX` when it has none.
+    fn run_coverage_limit(&self) -> u64 {
+        self.run_bindings
+            .read()
+            .values()
+            .map(|binding| binding.covered_lsn())
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Open the configured run-backed collection for this pool, failing closed
+    /// over data that does not already have a manifest.
+    ///
+    /// Returns the store's delete floor so the caller can seed the journal's
+    /// absent-record version floor before any version is pruned.
+    pub(crate) fn attach_run_collection(
+        &self,
+        config: RunCollectionConfig,
+        facts: PoolFacts,
+    ) -> Result<u64, StorageError> {
+        let binding = RunBinding::open(&self.base_dir, config, facts)?;
+        let floor = binding.delete_floor_lsn();
+        self.run_bindings
+            .write()
+            .insert(config.collection_id, Arc::new(binding));
+        Ok(floor)
+    }
+
+    /// Refuse an open that has run directories but no configured collection.
+    pub(crate) fn refuse_unconfigured_runs(&self) -> Result<(), StorageError> {
+        runs::refuse_unconfigured(&self.base_dir)
+    }
+
+    fn run_binding(&self, collection_id: &[u8; 16]) -> Option<Arc<RunBinding>> {
+        self.run_bindings.read().get(collection_id).cloned()
+    }
+
+    /// A run record as a storage node. A delete is absence, never a pack
+    /// fallback.
+    pub(super) fn run_node(op: crate::index::sorted_run::RunOp) -> Option<NodeData> {
+        match op {
+            crate::index::sorted_run::RunOp::Put(value) => Some(NodeData::new(value.into())),
+            crate::index::sorted_run::RunOp::Delete => None,
+        }
+    }
     /// Remove every on-disk delta-log epoch file except `keep` (pass `None`
     /// to remove all of them, e.g. after a full rescan with no checkpoint to
     /// continue). Best-effort and silent on failure — an orphaned epoch file
@@ -6017,6 +6073,13 @@ impl StorageEngine for PackfileStorage {
     }
 
     fn get(&self, collection_id: &[u8; 16], id: &NodeId) -> Result<Option<NodeData>, StorageError> {
+        if !self.overlay_reads_active() {
+            if let Some(binding) = self.run_binding(collection_id) {
+                return Ok(binding
+                    .get(id)?
+                    .and_then(|record| Self::run_node(record.op)));
+            }
+        }
         self.get_internal(collection_id, id, self.point_for(collection_id))
     }
 
@@ -6041,6 +6104,13 @@ impl StorageEngine for PackfileStorage {
         };
         if self.overlay_reads_active() {
             return self.get_read_committed(collection_id, ids);
+        }
+        if let Some(binding) = self.run_binding(collection_id) {
+            let records = binding.get_many(ids)?;
+            return Ok(records
+                .into_iter()
+                .map(|record| record.and_then(|record| Self::run_node(record.op)))
+                .collect());
         }
         // As in `get`: pin the candidate shards and retry if a concurrent
         // repack swapped the generation (and so may have retired them) between
@@ -6941,10 +7011,24 @@ impl PackfileStorage {
                     .iter()
                     .any(|entry| pool.is_none_or(|pool| entry.pool == pool));
                 for entry in &group.entries {
-                    if entry.lsn <= covered {
+                    if pool.is_some_and(|pool| entry.pool != pool) {
                         continue;
                     }
-                    if pool.is_some_and(|pool| entry.pool != pool) {
+                    let run_collection = match &entry.mutation {
+                        JournalMutation::Put { collection_id, .. }
+                        | JournalMutation::RemoveRecord { collection_id, .. }
+                        | JournalMutation::DeleteCollection { collection_id } => *collection_id,
+                    };
+                    if let Some(binding) = self.run_binding(&run_collection) {
+                        // Runs are authoritative and ignore anything at or
+                        // below their coverage, so this is safe even when the
+                        // pack checkpoint already covers the entry.
+                        binding.apply(group.last_lsn, &entry.mutation)?;
+                        self.note_materialized_lsn(entry.lsn);
+                        replayed = replayed.saturating_add(1);
+                        continue;
+                    }
+                    if entry.lsn <= covered {
                         continue;
                     }
                     match &entry.mutation {
@@ -7291,6 +7375,17 @@ impl PackfileStorage {
         mutation: &JournalMutation,
         write_lsn: u64,
     ) -> Result<(), StorageError> {
+        let collection_id = match mutation {
+            JournalMutation::Put { collection_id, .. }
+            | JournalMutation::RemoveRecord { collection_id, .. }
+            | JournalMutation::DeleteCollection { collection_id } => collection_id,
+        };
+        if let Some(binding) = self.run_binding(collection_id) {
+            // Runs are authoritative for this collection. The store ignores
+            // anything at or below its coverage, so a replay is idempotent.
+            binding.apply(write_lsn, mutation)?;
+            return Ok(());
+        }
         JOURNAL_SUPPRESSED.with(|suppressed| {
             let previous = suppressed.replace(true);
             let result = match mutation {
@@ -7566,6 +7661,8 @@ impl PackfileStorage {
     /// durable).
     fn report_coverage_and_reclaim(&self, lsn: u64) -> Option<crate::journal::Reclaim> {
         let journal = self.journal()?;
+        // Never let the packs' position speak for a run store that is behind.
+        let lsn = lsn.min(self.durable_coverage());
         report_coverage_and_reclaim_via(&journal, self.journal_pool.load(Ordering::Acquire), lsn)
     }
 
@@ -8665,6 +8762,10 @@ struct CheckpointTail {
     journal: Option<Arc<JournalCoordinator>>,
     pool_tag: u8,
     durable_coverage: Arc<AtomicU64>,
+    /// The minimum run-store coverage, sampled when the tail was created, or
+    /// `u64::MAX` when the pool has no runs. The log may not be told more than
+    /// this even though the packs cover `covered_lsn`.
+    run_limit: u64,
     #[cfg(test)]
     hook: Option<TailHook>,
 }
@@ -8737,6 +8838,9 @@ impl CheckpointTail {
         // correctness.
         if let (Some(journal), Some(lsn)) = (&self.journal, self.covered_lsn) {
             let lsn_started = std::time::Instant::now();
+            // A run-backed collection may be behind the packs; its coverage
+            // must gate what the log may treat as durable.
+            let lsn = lsn.min(self.run_limit);
             write_journal_lsn_file(&self.base_dir, &self.durable_coverage, lsn)?;
             done.journal_lsn = lsn_started.elapsed();
             let reclaim_started = std::time::Instant::now();

@@ -4761,3 +4761,77 @@ fn increment_counters_overflow_errors_without_staging() {
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_configured_run_collection_round_trips_through_the_database() {
+    let root = test_root("run_collection_round_trip");
+    let collection = [0x42; 16];
+    let key = [0x11; 16];
+    let value = 7_u64.to_be_bytes();
+    let config = crate::packfile::storage::RunCollectionConfig {
+        collection_id: collection,
+        value_len: 8,
+    };
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(config),
+            ..PoolPolicy::default()
+        },
+    );
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(
+            ShardType::State,
+            collection,
+            key,
+            &NodeData::new(bytes::Bytes::copy_from_slice(&value)),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let got = db.pool(ShardType::State).get(&collection, &key).unwrap();
+        assert_eq!(
+            got.map(|data| data.bytes.to_vec()),
+            Some(value.to_vec()),
+            "the reopened database must read the run, not a pack"
+        );
+        assert!(
+            db.pool(ShardType::State)
+                .get(&[0x43; 16], &key)
+                .unwrap()
+                .is_none(),
+            "a collection with no runs and no packs is empty"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_pool_with_runs_but_no_configuration_refuses_to_open() {
+    let root = test_root("run_collection_unconfigured");
+    let collection = [0x42; 16];
+    let policies = PoolPolicies::default().with(
+        ShardType::State,
+        PoolPolicy {
+            run_collection: Some(crate::packfile::storage::RunCollectionConfig {
+                collection_id: collection,
+                value_len: 8,
+            }),
+            ..PoolPolicy::default()
+        },
+    );
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        drop(db);
+    }
+    let refused = Database::open_with_policies(root.clone(), PoolPolicies::default());
+    assert!(
+        refused.is_err(),
+        "an unconfigured open must not adopt an existing run store"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

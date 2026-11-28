@@ -574,6 +574,7 @@ pub(super) fn scan_groups_from(
         base_sequence: segment_base_sequence,
         consumed_tail,
         group_ends,
+        created: false,
     })
 }
 

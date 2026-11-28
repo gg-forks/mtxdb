@@ -160,9 +160,29 @@ impl RunBinding {
         &self.store
     }
 
+    /// One record from the runs, mapped to a storage error.
+    pub(crate) fn get(&self, id: &[u8; 16]) -> Result<Option<RunRecord>, StorageError> {
+        self.store.read().get(id).map_err(store_error)
+    }
+
+    /// Many records from the runs, in request order.
+    pub(crate) fn get_many(
+        &self,
+        ids: &[[u8; 16]],
+    ) -> Result<Vec<Option<RunRecord>>, StorageError> {
+        self.store.read().get_many(ids).map_err(store_error)
+    }
+
     /// The LSN through which the runs durably hold this collection.
     pub(crate) fn covered_lsn(&self) -> u64 {
         self.covered.load(Ordering::Acquire)
+    }
+
+    /// The highest delete LSN that compaction has already dropped from the
+    /// runs. A recorded version at or below it can no longer be proven absent
+    /// by a run lookup alone.
+    pub(crate) fn delete_floor_lsn(&self) -> u64 {
+        self.store.read().delete_floor_lsn()
     }
 
     /// What the pool may report to the log when its packs cover `pack_lsn`.

@@ -341,6 +341,19 @@ impl JournalCoordinator {
         }
     }
 
+    /// Raise the absent-record version floor for one collection without
+    /// changing its live version. Called after open and after a run
+    /// compaction drops deletes, so a cold lookup can never certify a version
+    /// that only the dropped delete could distinguish.
+    pub(crate) fn raise_version_floor(&self, pool: ShardType, collection_id: [u8; 16], floor: u64) {
+        if floor == 0 {
+            return;
+        }
+        let mut floors = self.version_floor.lock();
+        let entry = floors.entry((pool, collection_id)).or_insert(0);
+        *entry = (*entry).max(floor);
+    }
+
     /// Version of a record known to be absent: its live entry or delete LSN,
     /// else the collection's checkpoint baseline, else `0`.
     #[must_use]

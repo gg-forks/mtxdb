@@ -1406,6 +1406,7 @@ fn reset_has_coverage_gap_is_a_pure_base_jump() {
         base_sequence: 1,
         consumed_tail: Vec::new(),
         group_ends: Vec::new(),
+        created: false,
     };
     let per_pool = |covered: u64| ReadJournal::empty(std::path::PathBuf::new(), covered, None);
     let shared = |covered: u64| {
@@ -14115,6 +14116,7 @@ fn checkpoint_tail_sweeps_rejected_epochs_but_keeps_the_live_epoch() {
         journal: None,
         pool_tag: 0,
         durable_coverage: Arc::new(AtomicU64::new(0)),
+        run_limit: u64::MAX,
         hook: Some(TailHook {
             gate: wait_for_tail,
             fail: false,
