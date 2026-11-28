@@ -190,6 +190,9 @@ fn build_pack(path: &Path, n: usize) -> File {
         left = left.saturating_sub(take);
     }
     writer.flush().expect("pack flush");
+    // Clean the pages so a later DONTNEED actually drops them; otherwise the
+    // first baseline pass reads its own dirty write from the cache.
+    writer.get_ref().sync_all().expect("pack sync");
     let file = File::open(path).expect("pack open");
     let _ = fadvise(&file, 0, None, Advice::Random);
     file
@@ -338,14 +341,20 @@ fn measure_batch(store: &RunStore, ids: &[RunId], batch: usize) -> (f64, f64, Io
 /// Child mode: open the store in a fresh process and report its memory.
 fn open_only(dir: &Path) {
     let runs = env::var("MTXDB_RUN_BENCH_RUNS").unwrap_or_else(|_| "?".to_owned());
+    let rss_before = status_kb("VmRSS");
+    let file_before = status_kb("RssFile");
+    let io_before = IoStats::now();
     let store = RunStore::open(dir, COLLECTION, VALUE_LEN).expect("open run store");
-    let io = IoStats::now();
+    let io = IoStats::now().delta(io_before);
     println!(
-        "BENCH run_mem runs={runs} rss_kb={} rss_anon_kb={} rss_file_kb={} rss_shmem_kb={} \
-         private_bytes={} mapped_bytes={} majflt={} read_bytes={}",
+        "BENCH run_mem runs={runs} rss_kb={} rss_delta_kb={} rss_anon_kb={} rss_file_kb={} \
+         rss_file_delta_kb={} rss_shmem_kb={} private_bytes={} mapped_bytes={} majflt={} \
+         read_bytes={}",
         status_kb("VmRSS"),
+        status_kb("VmRSS").saturating_sub(rss_before),
         status_kb("RssAnon"),
         status_kb("RssFile"),
+        status_kb("RssFile").saturating_sub(file_before),
         status_kb("RssShmem"),
         store.index_bytes(),
         store.mapped_bytes(),
