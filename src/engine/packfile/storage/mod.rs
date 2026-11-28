@@ -2336,7 +2336,7 @@ pub struct PackfileStorage {
     journal_recovery: parking_lot::Mutex<Vec<crate::journal::CommittedGroup>>,
     /// Collections this pool keeps in sorted runs rather than packs, by id.
     /// Empty unless [`PoolPolicy::run_collection`] is set on the pool.
-    run_bindings: parking_lot::RwLock<HashMap<[u8; 16], Arc<RunBinding>>>,
+    run_bindings: Arc<parking_lot::RwLock<HashMap<[u8; 16], Arc<RunBinding>>>>,
     /// Set while [`Self::replay_journal`] re-applies recovered mutations, so
     /// those writes are not re-published to the journal.
     replaying: AtomicBool,
@@ -2654,13 +2654,19 @@ impl PackfileStorage {
     }
 
     /// Persist the effective coverage to `<pool>/journal.lsn` and report it to
-    /// the shared log. Serialized and monotonic: a stale checkpoint tail or a
-    /// late run flush can neither regress the file nor the reported coverage.
+    /// the shared log.
+    ///
+    /// `effective` is the smaller of the pack position and every run store's
+    /// current coverage. It is never raised to the last persisted value: a
+    /// value written before a run store existed, or before a run store lagged,
+    /// is not proof that the log is safe to drop. The file is rewritten when
+    /// the value changes, which can lower it after a run store is attached;
+    /// understating coverage only replays more.
     pub(super) fn publish_effective_coverage(&self) -> Result<u64, StorageError> {
         let _guard = self.journal_lsn_lock.lock();
         let persisted = self.persisted_journal_lsn.load(Ordering::Acquire);
-        let effective = self.durable_coverage().max(persisted);
-        if effective > persisted {
+        let effective = self.durable_coverage();
+        if effective != persisted {
             write_journal_lsn_file(&self.base_dir, &self.persisted_journal_lsn, effective)?;
         }
         if let Some(journal) = self.journal() {
@@ -8758,7 +8764,10 @@ fn write_journal_lsn_file(
     // The coverage this file records is what the journal may drop, so the
     // rename must be durable before the coverage is acknowledged.
     crate::shard::sync_directory(base_dir).map_err(StorageError::Io)?;
-    durable_coverage.fetch_max(lsn, Ordering::AcqRel);
+    // Callers serialize writes under `journal_lsn_lock`, and the value is the
+    // current safe coverage rather than a high-water mark. Store it exactly so
+    // a file left ahead of a lagging run store is corrected downward.
+    durable_coverage.store(lsn, Ordering::Release);
     Ok(())
 }
 
@@ -8844,10 +8853,11 @@ struct CheckpointTail {
     durable_coverage: Arc<AtomicU64>,
     persisted_journal_lsn: Arc<AtomicU64>,
     journal_lsn_lock: Arc<parking_lot::Mutex<()>>,
-    /// The minimum run-store coverage, sampled when the tail was created, or
-    /// `u64::MAX` when the pool has no runs. The log may not be told more than
-    /// this even though the packs cover `covered_lsn`.
-    run_limit: u64,
+    /// The pool's run bindings, read at publish time. The coverage sampled
+    /// when the tail was created may already be stale: a run flush during the
+    /// checkpoint can advance it, and a run store attached later can lower the
+    /// safe limit. Never report more than the current minimum.
+    run_bindings: Arc<parking_lot::RwLock<HashMap<[u8; 16], Arc<RunBinding>>>>,
     #[cfg(test)]
     hook: Option<TailHook>,
 }
@@ -8923,11 +8933,19 @@ impl CheckpointTail {
             let lsn_started = std::time::Instant::now();
             let _guard = self.journal_lsn_lock.lock();
             let persisted = self.persisted_journal_lsn.load(Ordering::Acquire);
-            // Persist only what both stores hold, but never regress the file:
-            // a stale tail that sampled an older run limit must not overwrite
-            // a newer effective value written by a run flush.
-            let effective = pack_lsn.min(self.run_limit).max(persisted);
-            if effective > persisted {
+            // Read the run coverage now, under the same lock that serializes
+            // publishers. A value sampled before a run flush, or a stored
+            // `journal.lsn` left ahead when a run store was attached, must not
+            // let reclaim drop run writes that only the log holds.
+            let run_limit = self
+                .run_bindings
+                .read()
+                .values()
+                .map(|binding| binding.covered_lsn())
+                .min()
+                .unwrap_or(u64::MAX);
+            let effective = pack_lsn.min(run_limit);
+            if effective != persisted {
                 write_journal_lsn_file(&self.base_dir, &self.persisted_journal_lsn, effective)?;
             }
             done.journal_lsn = lsn_started.elapsed();
