@@ -631,6 +631,50 @@ impl PackfileStorage {
             .collect()
     }
 
+    /// Apply the physical result of one repack.
+    ///
+    /// The collection's id alone selects the mode: an index-less run collection
+    /// keeps packs authoritative, so only its shard directory is refreshed; an
+    /// indexed collection additionally publishes a rebuilt generation. The
+    /// caller never has to track the mode separately and risk disagreeing with
+    /// the handle.
+    fn publish_repack_offsets(
+        &self,
+        collection_id: &[u8; 16],
+        offsets: &RepackOffsets,
+        new_disk_bytes: &HashMap<PackId, u64>,
+    ) -> Result<(), StorageError> {
+        // Repack writes additional physical frames. Keep accounting for old
+        // frames in packs that remain live; retirement prunes contributions
+        // for packs that are actually removed.
+        self.add_collection_disk_bytes(collection_id, new_disk_bytes);
+        if self.omits_collection_index(collection_id) {
+            // Packs stay authoritative. Refreshing the directory from the
+            // copied frames keeps shard retention correct without building or
+            // publishing an index the derived run would replace anyway.
+            let mut slot_counts: HashMap<u16, u64> = HashMap::new();
+            for (_, slot, _, _) in offsets {
+                let count = slot_counts.entry(*slot).or_default();
+                *count = count.saturating_add(1);
+            }
+            self.replace_collection_shard_counts(
+                collection_id,
+                &self.slot_counts_to_pack_id_counts(&slot_counts),
+            );
+            return Ok(());
+        }
+        let index = Self::build_index(offsets, self.index_config)?;
+        self.replace_collection_shard_counts(
+            collection_id,
+            &self.slot_counts_to_pack_id_counts(&index.slot_counts()),
+        );
+        // The repack index is rebuilt from current frames and is therefore
+        // complete.
+        let cache = self.generation(collection_id).map(|g| g.cache.clone());
+        self.store_generation(collection_id, index, cache, true)?;
+        Ok(())
+    }
+
     /// Rewrite a collection's records in topological order, optionally performing
     /// garbage collection.
     ///
@@ -852,34 +896,7 @@ impl PackfileStorage {
             }
         }
 
-        // Repack writes additional physical frames. Keep accounting for old
-        // frames in packs that remain live; retirement prunes contributions
-        // for packs that are actually removed.
-        self.add_collection_disk_bytes(collection_id, &new_disk_bytes);
-        if self.omits_collection_index(collection_id) {
-            // Packs stay authoritative. Refreshing the directory from the
-            // copied frames keeps shard retention correct without building or
-            // publishing an index the derived run would replace anyway.
-            let mut slot_counts: HashMap<u16, u64> = HashMap::new();
-            for (_, slot, _, _) in &new_offsets {
-                let count = slot_counts.entry(*slot).or_default();
-                *count = count.saturating_add(1);
-            }
-            self.replace_collection_shard_counts(
-                collection_id,
-                &self.slot_counts_to_pack_id_counts(&slot_counts),
-            );
-        } else {
-            let index = Self::build_index(&new_offsets, self.index_config)?;
-            self.replace_collection_shard_counts(
-                collection_id,
-                &self.slot_counts_to_pack_id_counts(&index.slot_counts()),
-            );
-            // The repack index is rebuilt from current frames and is therefore
-            // complete.
-            let cache = self.generation(collection_id).map(|g| g.cache.clone());
-            self.store_generation(collection_id, index, cache, true)?;
-        }
+        self.publish_repack_offsets(collection_id, &new_offsets, &new_disk_bytes)?;
         self.retire_empty_shards(collection_id);
 
         self.repack_count.fetch_add(1, Ordering::Relaxed);
@@ -1194,28 +1211,7 @@ impl PackfileStorage {
                 &mut output_state,
             )?;
             let kept = new_offsets.len();
-            self.add_collection_disk_bytes(collection_id, &new_disk_bytes);
-            if self.omits_collection_index(collection_id) {
-                let mut slot_counts: HashMap<u16, u64> = HashMap::new();
-                for (_, slot, _, _) in &new_offsets {
-                    let count = slot_counts.entry(*slot).or_default();
-                    *count = count.saturating_add(1);
-                }
-                self.replace_collection_shard_counts(
-                    collection_id,
-                    &self.slot_counts_to_pack_id_counts(&slot_counts),
-                );
-            } else {
-                let index = Self::build_index(&new_offsets, self.index_config)?;
-                self.replace_collection_shard_counts(
-                    collection_id,
-                    &self.slot_counts_to_pack_id_counts(&index.slot_counts()),
-                );
-                // The repack index is rebuilt from current frames and is therefore
-                // complete.
-                let cache = self.generation(collection_id).map(|g| g.cache.clone());
-                self.store_generation(collection_id, index, cache, true)?;
-            }
+            self.publish_repack_offsets(collection_id, &new_offsets, &new_disk_bytes)?;
             // The batch path does a full cold-start scan (scan_collection_record_maps),
             // so we have no incremental adjacency to carry forward. Pass an empty
             // map so the next single-collection repack starts with a fresh cache
