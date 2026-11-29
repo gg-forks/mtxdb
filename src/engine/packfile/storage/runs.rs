@@ -184,12 +184,14 @@ impl RunBinding {
 
     /// Every live record, flushed or not, from one view of the store. They are
     /// collected here so no scan holds the store lock while it is consumed.
-    pub(crate) fn live_entries(&self) -> Result<Vec<LiveRecord>, StorageError> {
-        self.store
-            .read()
+    pub(crate) fn live_entries(&self) -> Result<(Vec<LiveRecord>, u64), StorageError> {
+        let store = self.store.read();
+        let covered = store.coverage_lsn();
+        let entries = store
             .iter_live()
             .and_then(Iterator::collect)
-            .map_err(store_error)
+            .map_err(store_error)?;
+        Ok((entries, covered))
     }
 
     /// The LSN through which the runs durably hold this collection.

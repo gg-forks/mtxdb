@@ -71,8 +71,8 @@ impl PackfileStorage {
         // override them: a reader's overlay starts at its pack checkpoint,
         // which can lag the runs, so older entries there already live in the
         // runs and may precede a newer run record for the same id.
-        let durable = binding.live_entries()?;
-        let (puts, removes, deleted) = self.scan_overlay(collection_id, binding.covered_lsn())?;
+        let (durable, covered_lsn) = binding.live_entries()?;
+        let (puts, removes, deleted) = self.scan_overlay(collection_id, covered_lsn)?;
         let mut work: Vec<ScanWork> = if deleted {
             Vec::new()
         } else {
