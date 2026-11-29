@@ -3922,12 +3922,23 @@ fn open_path_label(path: OpenPath) -> &'static str {
 #[allow(clippy::too_many_lines)]
 fn print_stats_table(dir: &Path, stats: &RuntimeStats, summaries: &[mtxdb::shard::ShardSummary]) {
     println!("mtxdb stats: {}", dir.display());
-    println!(
-        "  created by     mtxdb {}",
-        mtxdb::shard::store_created_by_version(dir)
-            .as_deref()
-            .unwrap_or("unknown (created before version tracking, or marker unreadable)")
-    );
+    let creator = dir
+        .parent()
+        .and_then(|root| DatabaseLayout::open_read_only(root.to_path_buf()).ok());
+    if let Some(creator) = creator {
+        println!(
+            "  created by     mtxdb {} (commit {})",
+            creator.created_by(),
+            creator.creator_commit().unwrap_or("not recorded")
+        );
+    } else {
+        println!(
+            "  created by     mtxdb {}",
+            mtxdb::shard::store_created_by_version(dir)
+                .as_deref()
+                .unwrap_or("unknown (created before version tracking, or marker unreadable)")
+        );
+    }
     println!();
     println!("  open");
     match &stats.last_open_timings {
