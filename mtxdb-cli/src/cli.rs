@@ -740,6 +740,17 @@ fn limit_arg() -> Arg {
         .help("Maximum rows to show (default: 50; 0 or negative means unlimited)")
 }
 
+fn decode_arg() -> Arg {
+    Arg::new("decode")
+        .long("decode")
+        .value_name("FORMAT")
+        .num_args(0..=1)
+        .default_missing_value("auto")
+        .require_equals(true)
+        .value_parser(["auto", "json", "hamt", "state", "raw"])
+        .help("Decode and display payload format (e.g. json, hamt, state, raw, or auto)")
+}
+
 fn sort_arg(help: &'static str) -> Arg {
     Arg::new("sort")
         .short('s')
@@ -824,16 +835,7 @@ fn scan_command(pack_only: bool) -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Print frame header details (offsets, sizes, flags, and metadata TLVs)"),
         )
-        .arg(
-            Arg::new("decode")
-                .long("decode")
-                .value_name("FORMAT")
-                .num_args(0..=1)
-                .default_missing_value("auto")
-                .require_equals(true)
-                .value_parser(["auto", "json", "hamt", "state", "raw"])
-                .help("Decode and display payload format (e.g. json, hamt, state, raw, or auto)"),
-        )
+        .arg(decode_arg())
         .arg(
             Arg::new("id")
                 .long("id")
@@ -1421,7 +1423,7 @@ fn sub_put() -> Command {
 
 fn sub_get() -> Command {
     Command::new("get")
-        .about("Retrieve a record")
+        .about("Retrieve matching records (all collections by default)")
         .arg(Arg::new("collection").short('r').long("collection"))
         .arg(
             Arg::new("id")
@@ -1447,15 +1449,7 @@ fn sub_get() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Print frame header and collection metadata details to stderr"),
         )
-        .arg(
-            Arg::new("decode")
-                .long("decode")
-                .value_name("FORMAT")
-                .num_args(0..=1)
-                .default_missing_value("auto")
-                .require_equals(true)
-                .help("Decode and display payload format (e.g. json, hamt, state, raw, or auto)"),
-        )
+        .arg(decode_arg())
 }
 
 /// Carry runtime read settings into the `--read-plan` policy. Commands apply

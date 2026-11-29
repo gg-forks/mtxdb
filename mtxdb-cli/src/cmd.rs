@@ -1205,39 +1205,10 @@ fn cmd_put(cli: &Cli, collection: &str, id: &str, data: &str) -> anyhow::Result<
 }
 
 fn emit_get_data(data: &NodeData, raw: bool, decode: Option<&str>) -> anyhow::Result<()> {
-    let emitted = if raw || decode == Some("raw") {
+    let emitted = if raw {
         data.bytes.to_vec()
-    } else if let Some(mode) = decode {
-        match mode {
-            "json" => pretty_json_stream(&data.bytes)
-                .ok_or_else(|| anyhow::anyhow!("payload is not valid JSON"))?,
-            "hamt" => decode_hamt_root(&data.bytes)
-                .or_else(|| decode_hamt_node(&data.bytes))
-                .ok_or_else(|| anyhow::anyhow!("payload is not a valid HAMT root or node"))?,
-            "state" => {
-                if let Some(hamt) =
-                    decode_hamt_root(&data.bytes).or_else(|| decode_hamt_node(&data.bytes))
-                {
-                    hamt
-                } else {
-                    bail!("payload is not a HAMT root or node");
-                }
-            }
-            "auto" => {
-                if let Some(rendered) = pretty_print_payload(&data.bytes) {
-                    rendered
-                } else {
-                    hex_bytes(&data.bytes).into_bytes()
-                }
-            }
-            other => {
-                bail!("unsupported decode format `{other}`; choose json, hamt, state, raw, or auto")
-            }
-        }
-    } else if let Some(rendered) = pretty_print_payload(&data.bytes) {
-        rendered
     } else {
-        hex_bytes(&data.bytes).into_bytes()
+        decode_payload(&data.bytes, decode)?
     };
     io::stdout().write_all(&emitted)?;
     // Raw output stays byte-exact. All textual output is
@@ -1400,7 +1371,7 @@ fn extract_origin_server_ts(bytes: &[u8]) -> Option<u64> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments,clippy::too_many_lines)]
 fn cmd_get_single(
     cli: &Cli,
     collection: Option<&str>,
@@ -1437,21 +1408,31 @@ fn cmd_get_single(
                 }
                 emit_get_data(data, raw, decode)
             }
-            _ => {
-                let locations = matches
-                    .iter()
-                    .map(|(shard_type, col_id, _)| {
-                        format!(
-                            "-t {} collection {}",
-                            shard_type.as_str(),
-                            format_id(col_id)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                bail!(
-                    "node ID {id} is present in multiple pools/collections ({locations}); specify -t and/or --collection"
-                );
+            many => {
+                for (shard_type, collection_id, data) in many {
+                    eprintln!(
+                        "record: pool={} collection={}",
+                        shard_type.as_str(),
+                        format_id(collection_id)
+                    );
+                    if header {
+                        let store = pool_dir(&db_layout, *shard_type)
+                            .ok()
+                            .and_then(|dir| open_pool_read_only(dir).ok());
+                        print_get_header(
+                            &node_id,
+                            collection_id,
+                            *shard_type,
+                            data,
+                            store.as_ref(),
+                        );
+                    }
+                    if verbose {
+                        print_get_verbose(id, &node_id, *shard_type, collection_id, data);
+                    }
+                    emit_get_data(data, raw, decode)?;
+                }
+                Ok(())
             }
         }
     } else {
@@ -1474,14 +1455,35 @@ fn cmd_get_single(
                 }
                 emit_get_data(data, raw, decode)
             }
-            _ => bail!(
-                "node ID {id} is present in multiple collections ({}); specify --collection",
-                matches
-                    .iter()
-                    .map(|(collection_id, _)| format_id(collection_id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            many => {
+                for (collection_id, data) in many {
+                    eprintln!(
+                        "record: pool={} collection={}",
+                        cli.require_shard_type()?.as_str(),
+                        format_id(collection_id)
+                    );
+                    if header {
+                        print_get_header(
+                            &node_id,
+                            collection_id,
+                            cli.require_shard_type()?,
+                            data,
+                            Some(&store),
+                        );
+                    }
+                    if verbose {
+                        print_get_verbose(
+                            id,
+                            &node_id,
+                            cli.require_shard_type()?,
+                            collection_id,
+                            data,
+                        );
+                    }
+                    emit_get_data(data, raw, decode)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -8179,7 +8181,7 @@ fn scan_pack(
         }
         if should_decode {
             if let Some(data) = data.filter(|data| scan_payload_suffix(&data.data).is_none()) {
-                print_scan_payload(&data.data, opts.decode.as_deref());
+                print_scan_payload(&data.data, opts.decode.as_deref())?;
             }
         }
     }
@@ -8598,7 +8600,7 @@ fn render_live_scan_rows(
             *offset,
             record.as_ref(),
             &mut context,
-        );
+        )?;
     }
     let frames = context.frames;
     if bounded && total_live > max_rows {
@@ -8824,7 +8826,7 @@ fn print_collection_record(
     let data = need_record
         .then(|| ShardPool::read_at_committed(shard, offset, true))
         .transpose()?;
-    print_collection_record_with_data(shard, record_id, offset, data.as_ref(), context);
+    print_collection_record_with_data(shard, record_id, offset, data.as_ref(), context)?;
     Ok(())
 }
 
@@ -8834,7 +8836,7 @@ fn print_collection_record_with_data(
     offset: u64,
     data: Option<&mtxdb::packfile::Record>,
     context: &mut CollectionScanContext,
-) {
+) -> anyhow::Result<()> {
     if !context.header_printed {
         if context.show_section_header {
             if context.needs_section_spacing {
@@ -8870,9 +8872,10 @@ fn print_collection_record_with_data(
     }
     if should_decode {
         if let Some(data) = data.filter(|data| scan_payload_suffix(&data.data).is_none()) {
-            print_scan_payload(&data.data, context.decode.as_deref());
+            print_scan_payload(&data.data, context.decode.as_deref())?;
         }
     }
+    Ok(())
 }
 
 fn print_scan_record_header(record: &mtxdb::packfile::Record, collection_id: &[u8; 16]) {
@@ -8937,29 +8940,34 @@ fn print_scan_limit_note(total: usize, limit: usize) {
 
 /// Print a readable payload for `scan --verbose` without ever treating an
 /// arbitrary binary record as terminal text.
-fn print_scan_payload(data: &[u8], decode: Option<&str>) {
-    let rendered = if let Some(mode) = decode {
-        match mode {
-            "json" => pretty_json_stream(data),
-            "hamt" => decode_hamt_root(data)
-                .or_else(|| decode_hamt_node(data))
-                .or_else(|| decode_state_group(data)),
-            "state" => decode_hamt_root(data)
-                .or_else(|| decode_hamt_node(data))
-                .or_else(|| decode_state_group(data)),
-            "raw" => Some(hex_bytes(data).into_bytes()),
-            _ => pretty_print_payload(data),
-        }
-    } else {
-        pretty_print_payload(data)
-    };
-    if let Some(pretty) = rendered {
-        for line in String::from_utf8_lossy(&pretty).lines() {
-            println!("    {line}");
-        }
-    } else {
-        println!("    {}", hex_bytes(data));
+fn print_scan_payload(data: &[u8], decode: Option<&str>) -> anyhow::Result<()> {
+    let rendered = decode_payload(data, decode)?;
+    for line in String::from_utf8_lossy(&rendered).lines() {
+        println!("    {line}");
     }
+    Ok(())
+}
+
+/// Shared payload decoder for `get` and `scan`. Both commands now use the
+/// same format recognition, strict explicit decoders, and binary fallback.
+fn decode_payload(data: &[u8], decode: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    let decoded = match decode {
+        Some("raw") => return Ok(data.to_vec()),
+        Some("json") => Some(
+            pretty_json_stream(data).ok_or_else(|| anyhow::anyhow!("payload is not valid JSON"))?,
+        ),
+        Some("hamt" | "state") => Some(
+            decode_hamt_root(data)
+                .or_else(|| decode_hamt_node(data))
+                .or_else(|| decode_state_group(data))
+                .ok_or_else(|| anyhow::anyhow!("payload is not a valid HAMT or state group"))?,
+        ),
+        Some("auto") | None => pretty_print_payload(data),
+        Some(other) => {
+            bail!("unsupported decode format `{other}`; choose json, hamt, state, raw, or auto")
+        }
+    };
+    Ok(decoded.unwrap_or_else(|| hex_bytes(data).into_bytes()))
 }
 
 /// Return an inline summary for a payload `pretty_print_payload` can't
