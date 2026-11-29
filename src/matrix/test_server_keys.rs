@@ -1319,6 +1319,61 @@ fn admitted_evidence_survives_a_later_update() {
 }
 
 #[test]
+fn evidence_pins_a_body_when_pending_storage_refused_the_copy() {
+    let (db, root) = open("pin-evidence-no-pending");
+    let limits = KeyLimits {
+        signed_payloads: 1,
+        pending_bytes_total: 1,
+        ..KeyLimits::default()
+    };
+    let first = [retired("ed25519:a", b"AAAA", 9_000, 10)];
+    let mut batch = update("o", KeySighting::Notary, "n", &first, 10);
+    batch.notary = Some(b"payload for ed25519:a");
+    assert!(update_server_keys(&db, &with_limits(batch, limits))
+        .unwrap()
+        .issues
+        .is_empty());
+
+    // The history is full and pending storage is too small, so neither keeps
+    // the second response.
+    let second = [retired("ed25519:b", b"BBBB", 9_000, 10)];
+    let mut batch = update("o", KeySighting::Notary, "n", &second, 20);
+    batch.notary = Some(b"payload for ed25519:b");
+    let refused = update_server_keys(&db, &with_limits(batch, limits)).unwrap();
+    assert!(refused
+        .issues
+        .iter()
+        .any(|issue| issue.kind == KeyIssueKind::PayloadNotStored));
+    let max_age = KeyLimits::default().pending_max_age_ms;
+    assert!(read_pending_payloads(db.server_info(), b"o", 20, max_age)
+        .unwrap()
+        .is_empty());
+    assert_eq!(payload_count(&db), 1);
+
+    // The response that was just fetched is enough to prove the pin.
+    let wanted = [pin("ed25519:b", b"BBBB")];
+    let offered = [evidence(
+        b"payload for ed25519:b",
+        KeySighting::Notary,
+        21,
+        &second,
+    )];
+    pin_event_keys_with_evidence(&db, b"$one", &wanted, &offered).unwrap();
+    assert_eq!(payload_count(&db), 2);
+    assert_eq!(
+        read_event_pins(db.server_info(), b"$one").unwrap(),
+        BTreeSet::from(wanted.clone())
+    );
+
+    db.server_info().sync_all().unwrap();
+    drop(db);
+    let db = Database::open(root.clone()).unwrap();
+    assert_eq!(read_pinned_keys(db.server_info(), b"o").unwrap(), wanted);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn evidence_without_the_body_pins_and_stores_nothing() {
     let (db, root) = open("pin-evidence-missing");
     attest(&db, "ed25519:a", b"AAAA", 20);
