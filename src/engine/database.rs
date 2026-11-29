@@ -823,10 +823,32 @@ impl DatabaseTransaction<'_> {
     /// transaction cannot be rolled back and recovery will retry it.
     pub fn commit(&self) -> Result<(), StorageError> {
         let _lifecycle = self.lifecycle.lock();
+        if self.stage.state() == TxnStageState::Active && self.stage.is_empty() {
+            return self.publish_empty_stage();
+        }
+        if matches!(
+            self.stage.state(),
+            TxnStageState::Published | TxnStageState::Discarded
+        ) {
+            return Ok(());
+        }
+        // Hold one lock from the recovery pass through this stage's
+        // materialization. Releasing it between registration and applying the
+        // stage would let a later commit recover this stage and mark it
+        // finished while this thread is still between its state checks.
+        let started = Instant::now();
+        let _recovery_lifecycle = self.database.recovery_lifecycle.lock();
+        self.database
+            .commit_phases
+            .register_wait
+            .add(started.elapsed());
+        // Drain older published work before allocating a newer journal
+        // position. The lifecycle lock stays held through this stage's
+        // materialization, so a later commit cannot publish while recovery is
+        // incomplete. On a retry this also applies the stage itself if it is
+        // still queued.
+        self.database.recover_pending_transactions_locked()?;
         if self.stage.state() == TxnStageState::Active {
-            if self.stage.is_empty() {
-                return self.publish_empty_stage();
-            }
             let started = Instant::now();
             let mut overlay = Some(
                 self.database
@@ -837,16 +859,6 @@ impl DatabaseTransaction<'_> {
                 &self.stage.expectations(),
                 &self.stage.record_expectations(),
             )?;
-            // Drain older published work before allocating a newer journal
-            // position. Holding this lifecycle lock through publication keeps
-            // a later commit from publishing while recovery is incomplete.
-            let started = Instant::now();
-            let _recovery_lifecycle = self.database.recovery_lifecycle.lock();
-            self.database
-                .commit_phases
-                .register_wait
-                .add(started.elapsed());
-            self.database.recover_pending_transactions_locked()?;
             let started = Instant::now();
             let published = self.database.publish_transaction(&self.stage);
             self.database.commit_phases.publish.add(started.elapsed());
@@ -879,30 +891,21 @@ impl DatabaseTransaction<'_> {
                 &mut overlay,
             )?;
         }
-        if matches!(self.stage.state(), TxnStageState::JournalPublished) {
-            self.stage
-                .begin_materialization()
-                .map_err(StorageError::Io)?;
-        }
         self.materialize_published()?;
         Ok(())
     }
 
-    /// Apply a published stage, waiting for its turn behind older queued work.
+    /// Apply a published stage. The caller holds `recovery_lifecycle`, so the
+    /// recovery queue cannot change between the state check and the apply.
     fn materialize_published(&self) -> Result<(), StorageError> {
         if matches!(
             self.stage.state(),
             TxnStageState::JournalPublished | TxnStageState::Materializing
         ) {
-            // Take this lock before checking the recovery queue. A recovery
-            // worker may otherwise finish and remove this stage between the
-            // membership check and lock acquisition.
-            let started = Instant::now();
-            let _recovery_lifecycle = self.database.recovery_lifecycle.lock();
             self.database
                 .commit_phases
                 .materialize_wait
-                .add(started.elapsed());
+                .add(std::time::Duration::ZERO);
             match self.stage.state() {
                 TxnStageState::JournalPublished => {
                     self.stage
@@ -920,21 +923,6 @@ impl DatabaseTransaction<'_> {
                 hook();
             }
             let started = Instant::now();
-            #[cfg(test)]
-            let materialized = if self
-                .database
-                .materialize_failure_hook
-                .lock()
-                .clone()
-                .is_some_and(|hook| hook())
-            {
-                Err(StorageError::WouldBlock(
-                    "test injected a transient materialization failure".to_owned(),
-                ))
-            } else {
-                self.database.materialize_transaction(&self.stage)
-            };
-            #[cfg(not(test))]
             let materialized = self.database.materialize_transaction(&self.stage);
             self.database
                 .commit_phases
@@ -1363,6 +1351,17 @@ impl Database {
     }
 
     fn materialize_transaction(&self, stage: &TxnStage) -> Result<(), StorageError> {
+        #[cfg(test)]
+        if self
+            .materialize_failure_hook
+            .lock()
+            .clone()
+            .is_some_and(|hook| hook())
+        {
+            return Err(StorageError::WouldBlock(
+                "test injected a transient materialization failure".to_owned(),
+            ));
+        }
         // The published group's last LSN is stamped into each record it writes,
         // so a record's optimistic token survives reclaim of the group's WAL.
         let write_lsn = stage
@@ -1438,7 +1437,7 @@ impl Database {
     /// # Errors
     /// Returns an error if staging is inactive, the coordinator is poisoned,
     /// or the journal group cannot be appended.
-    pub fn publish_transaction(&self, stage: &TxnStage) -> io::Result<()> {
+    pub(super) fn publish_transaction(&self, stage: &TxnStage) -> io::Result<()> {
         for expectation in stage.expectations() {
             self.pool(expectation.pool)
                 .check_collection_healthy(&expectation.collection_id)

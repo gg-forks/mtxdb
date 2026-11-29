@@ -6841,8 +6841,6 @@ fn a_later_commit_cannot_apply_before_an_earlier_published_one() {
         !second_finished_early,
         "a later journal group must not materialize ahead of the earlier group"
     );
-    db.pool(ShardType::State).sync_all().unwrap();
-
     let live = db
         .pool(ShardType::State)
         .get(&collection, &key)
@@ -6910,9 +6908,9 @@ fn a_new_commit_recovers_an_earlier_failed_group_before_publishing() {
     let key = node(1);
     let policies = run_collection_policies(collection);
     let db = Arc::new(Database::open_with_policies(root.clone(), policies).unwrap());
-    let fail_once = Arc::new(AtomicBool::new(true));
-    *db.materialize_failure_hook.lock() =
-        Some(Arc::new(move || fail_once.swap(false, Ordering::AcqRel)));
+    let fail_apply = Arc::new(AtomicBool::new(true));
+    let hook_flag = Arc::clone(&fail_apply);
+    *db.materialize_failure_hook.lock() = Some(Arc::new(move || hook_flag.load(Ordering::Acquire)));
 
     let first = Arc::clone(&db);
     let first = std::thread::spawn(move || {
@@ -6930,9 +6928,22 @@ fn a_new_commit_recovers_an_earlier_failed_group_before_publishing() {
         "the failed publication must remain queued and hold the materialization floor"
     );
 
+    let after_first = db.coordinator().committed_lsn();
     let txn = db.begin_transaction();
     txn.put(ShardType::State, collection, key, &data(b"second!!"))
         .unwrap();
+    let blocked = txn.commit();
+    assert!(
+        blocked.is_err(),
+        "a later commit must fail before publishing while an older group cannot apply"
+    );
+    assert_eq!(
+        db.coordinator().committed_lsn(),
+        after_first,
+        "the blocked commit must not allocate a new journal group"
+    );
+
+    fail_apply.store(false, Ordering::Release);
     txn.commit().unwrap();
     *db.materialize_failure_hook.lock() = None;
     db.pool(ShardType::State).sync_all().unwrap();
