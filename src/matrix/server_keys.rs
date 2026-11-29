@@ -260,7 +260,8 @@ pub struct KeyUpdate<'a> {
     pub limits: KeyLimits,
 }
 
-/// How far ahead of `now_ms` an `expired_ts` may be before it is malformed.
+/// Legacy clock-skew threshold retained for API compatibility. `expired_ts`
+/// values are stored as signed, including values ahead of `now_ms`.
 pub const EXPIRED_TS_SKEW_MS: u64 = 5 * 60 * 1000;
 
 /// What went wrong, or notable, for one key of a batch. The caller logs these.
@@ -272,8 +273,7 @@ pub enum KeyIssueKind {
     Displaced,
     /// A different `expired_ts` arrived for a key that already has one.
     ExpiredTsConflict,
-    /// The entry's `expired_ts` was too far in the future; the entry was
-    /// dropped and nothing about it stored.
+    /// Legacy issue kind. Future `expired_ts` values are now retained.
     FutureExpiredTs,
     /// A new key id was refused because its bucket is at the digest cap.
     DigestCapReached,
@@ -1053,9 +1053,9 @@ fn stored_ids(db: &Database, collection: &[u8; 16]) -> Result<Vec<[u8; 16]>, Sto
 ///
 /// Reads the stored records of the carried key ids and applies the binding
 /// rules in order (a key id repeated in `observed` sees the earlier result).
-/// An entry whose `expired_ts` is more than [`EXPIRED_TS_SKEW_MS`] ahead is
-/// dropped without touching its slot. A key id new to its digest bucket is
-/// refused once the bucket is at [`KeyLimits::digest_cap`]. A snapshot, or any
+/// An `expired_ts` is stored as signed, including values ahead of `now_ms`. A
+/// key id new to its digest bucket is refused once the bucket is at
+/// [`KeyLimits::digest_cap`]. A snapshot, or any
 /// update that meets a new key id, also reads the origin's remaining records:
 /// that is what retires keys a direct snapshot omits, counts the digest
 /// buckets, and enforces the retired-key ceiling by evicting key bytes while
@@ -1436,7 +1436,6 @@ fn try_update(
     collection: [u8; 16],
     signed_payload: Option<&[u8]>,
 ) -> Result<KeyMerge, StorageError> {
-    let latest = update.now_ms.saturating_add(EXPIRED_TS_SKEW_MS);
     let mut ids = Vec::new();
     for observed in update.observed {
         let id = origin_key_record_id(&observed.key_id);
@@ -1489,11 +1488,6 @@ fn try_update(
             key_id: observed.key_id.clone(),
             kind,
         };
-        if observed.expired_ts.is_some_and(|expired| expired > latest) {
-            issues.push(issue(KeyIssueKind::FutureExpiredTs));
-            rejected = true;
-            continue;
-        }
         let id = origin_key_record_id(&observed.key_id);
         if !current.contains_key(&id) {
             let tier = match update.sighting {
