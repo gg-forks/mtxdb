@@ -1162,26 +1162,7 @@ fn stage_signed_payload(
     let collection = derive_id(SIGNED_PAYLOADS_DOMAIN, origin);
     let (_, version) = tx.get_with_collection_version(SERVER_INFO_POOL, &collection, &[])?;
     let node = derive_id(SIGNED_PAYLOAD_NODE_DOMAIN, &key_digest(payload));
-    let mut rows: Vec<(u64, [u8; 16], SignedPayloadRecord)> = Vec::new();
-    for item in db.server_info().scan_collection(&collection)? {
-        let (id, data) = item?;
-        if data.bytes.len() < 8 {
-            return Err(corrupt("signed key payload"));
-        }
-        let (timestamp, body) = data.bytes.split_at(8);
-        let timestamp = u64::from_le_bytes(
-            timestamp
-                .try_into()
-                .map_err(|_| corrupt("signed key payload timestamp"))?,
-        );
-        let record = decode_signed_payload_record(body)?;
-        if id == node && record.payload != payload {
-            return Err(StorageError::Collision(
-                "signed key payload digest collision".to_owned(),
-            ));
-        }
-        rows.push((timestamp, id, record));
-    }
+    let mut rows = read_signed_payload_rows(db, collection, node, payload)?;
 
     let newest_direct_seen_ms = rows
         .iter()
@@ -1264,6 +1245,37 @@ fn stage_signed_payload(
         }
     }
     Ok(())
+}
+
+/// Read every retained payload for `collection`, rejecting a digest collision
+/// with the incoming payload.
+fn read_signed_payload_rows(
+    db: &Database,
+    collection: [u8; 16],
+    node: [u8; 16],
+    payload: &[u8],
+) -> Result<Vec<(u64, [u8; 16], SignedPayloadRecord)>, StorageError> {
+    let mut rows = Vec::new();
+    for item in db.server_info().scan_collection(&collection)? {
+        let (id, data) = item?;
+        if data.bytes.len() < 8 {
+            return Err(corrupt("signed key payload"));
+        }
+        let (timestamp, body) = data.bytes.split_at(8);
+        let timestamp = u64::from_le_bytes(
+            timestamp
+                .try_into()
+                .map_err(|_| corrupt("signed key payload timestamp"))?,
+        );
+        let record = decode_signed_payload_record(body)?;
+        if id == node && record.payload != payload {
+            return Err(StorageError::Collision(
+                "signed key payload digest collision".to_owned(),
+            ));
+        }
+        rows.push((timestamp, id, record));
+    }
+    Ok(rows)
 }
 
 fn select_signed_payloads_to_keep(
