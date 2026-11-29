@@ -173,69 +173,87 @@ impl PackfileStorage {
 
     /// The saved version table to carry forward when no journal is enabled, or
     /// `None` with a live journal or on a store that has none.
+    ///
+    /// A writable open promotes a trusted delta version table into
+    /// `index.versions` before this handle can checkpoint (see
+    /// `promote_delta_versions`), so the two files cover everything it may
+    /// claim. The checkpoint body is read only when its header shows more
+    /// coverage than the versions file.
     fn offline_versions(
         &self,
     ) -> Result<Option<crate::index::versions::VersionsSnapshot>, StorageError> {
         if self.journal().is_some() {
             return Ok(None);
         }
-        let saved = crate::index::versions::read_versions_strict(&Self::index_versions_path(
-            &self.base_dir,
-        ))
-        .map_err(StorageError::Io)?;
+        let versions_path = Self::index_versions_path(&self.base_dir);
+        let saved = crate::index::versions::read_versions_strict(&versions_path)
+            .map_err(StorageError::Io)?;
         let checkpoint_path = Self::index_checkpoint_path(&self.base_dir);
-        // A checkpoint can be newer than the versions file if a previous tail
-        // installed its checkpoint and crashed before installing the matching
-        // versions file. Preserve whichever durable snapshot has higher
-        // coverage; otherwise an offline maintenance checkpoint could roll the
-        // version baseline back to the older file.
-        let checkpoint = crate::index::checkpoint::read_checkpoint(&checkpoint_path);
-        if saved.is_none()
-            && (self.has_saved_versions || checkpoint_path.exists() && checkpoint.is_none())
+        let summary = crate::index::checkpoint::read_checkpoint_summary(&checkpoint_path);
+
+        let Some(saved) = saved else {
+            let has_checkpoint_versions = match &summary {
+                Ok(Some(summary)) => summary.logical_version_count > 0,
+                Ok(None) => false,
+                // An unreadable header may hide the only copy of a floor.
+                Err(_) => true,
+            };
+            if has_checkpoint_versions || self.has_saved_versions {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "index.versions is missing for a store with saved collection versions",
+                )));
+            }
+            return Ok(summary
+                .ok()
+                .flatten()
+                .filter(|summary| summary.covered_lsn > 0)
+                .map(|summary| crate::index::versions::VersionsSnapshot {
+                    covered_lsn: summary.covered_lsn,
+                    versions: Vec::new(),
+                }));
+        };
+
+        // With a readable versions file, a damaged header is not fatal: the
+        // versions file is a complete baseline on its own.
+        let Ok(Some(summary)) = summary else {
+            return Ok(Some(saved));
+        };
+        if summary.covered_lsn > saved.covered_lsn {
+            let checkpoint = crate::index::checkpoint::read_checkpoint(&checkpoint_path)
+                .ok_or_else(|| {
+                    StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "index.checkpoint covers more than index.versions but is unreadable",
+                    ))
+                })?;
+            return Ok(Some(crate::index::versions::VersionsSnapshot {
+                covered_lsn: checkpoint.covered_lsn,
+                versions: checkpoint.logical_versions,
+            }));
+        }
+        if summary.covered_lsn == saved.covered_lsn
+            && usize::try_from(summary.logical_version_count) != Ok(saved.versions.len())
         {
             return Err(StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "index.checkpoint is unreadable and index.versions is missing",
+                "index.versions and index.checkpoint disagree at the same coverage",
             )));
         }
-        match (saved, checkpoint) {
-            (Some(versions), Some(checkpoint)) if checkpoint.covered_lsn > versions.covered_lsn => {
-                Ok(Some(crate::index::versions::VersionsSnapshot {
-                    covered_lsn: checkpoint.covered_lsn,
-                    versions: checkpoint.logical_versions,
-                }))
-            }
-            (Some(versions), Some(checkpoint))
-                if checkpoint.covered_lsn == versions.covered_lsn
-                    && checkpoint.logical_versions != versions.versions =>
-            {
-                Err(StorageError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "index.versions and index.checkpoint disagree at the same coverage",
-                )))
-            }
-            (Some(versions), _) => Ok(Some(versions)),
-            (None, Some(checkpoint))
-                if checkpoint.covered_lsn > 0 || !checkpoint.logical_versions.is_empty() =>
-            {
-                Ok(Some(crate::index::versions::VersionsSnapshot {
-                    covered_lsn: checkpoint.covered_lsn,
-                    versions: checkpoint.logical_versions,
-                }))
-            }
-            (None, _) => Ok(None),
-        }
+        Ok(Some(saved))
     }
 
     /// Whether the checkpoint on disk records any collection version.
+    ///
+    /// Reads only the header. A checkpoint with coverage but no version entries
+    /// is not versioned history; only a damaged header is treated as unknown,
+    /// because it may hide the only copy of a floor.
     pub(super) fn checkpoint_has_versions(base_dir: &std::path::Path) -> bool {
         let path = Self::index_checkpoint_path(base_dir);
-        match crate::index::checkpoint::read_checkpoint(&path) {
-            Some(checkpoint) => !checkpoint.logical_versions.is_empty(),
-            // A damaged checkpoint may have held the only recoverable copy of
-            // a version floor. Treat its contents as unknown rather than
-            // allowing a journal-less write to assume the pool is unversioned.
-            None => path.exists(),
+        match crate::index::checkpoint::read_checkpoint_summary(&path) {
+            Ok(Some(summary)) => summary.logical_version_count > 0,
+            Ok(None) => false,
+            Err(_) => true,
         }
     }
 

@@ -741,6 +741,10 @@ pub struct CheckpointSummary {
     pub covered_lsn: u64,
     /// The highest redo `delta_seq` it incorporates.
     pub base_delta_seq: u64,
+    /// Number of `(collection, last_write_lsn)` entries in the body. Read from
+    /// the header so callers can decide whether a version table exists without
+    /// parsing and checksumming every index blob.
+    pub logical_version_count: u32,
 }
 
 /// Lightweight read of a checkpoint's header: its `pack_fingerprint` and the
@@ -778,6 +782,7 @@ pub fn read_checkpoint_summary(
         fingerprint: header.pack_fingerprint,
         covered_lsn: header.covered_lsn,
         base_delta_seq: header.base_delta_seq,
+        logical_version_count: header.logical_version_count,
     }))
 }
 

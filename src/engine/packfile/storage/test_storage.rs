@@ -5042,6 +5042,172 @@ fn an_offline_checkpoint_preserves_the_persisted_version_floor() {
 }
 
 #[test]
+fn an_unjournaled_store_without_saved_versions_still_allows_direct_writes() {
+    let dir = test_dir("offline_unversioned_direct_write");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    store
+        .put(
+            &TEST_COLLECTION,
+            &distinct_id(0x31),
+            &NodeData::new(bytes::Bytes::from_static(b"x")),
+        )
+        .unwrap();
+    store.sync_all().unwrap();
+    drop(store);
+
+    let versions =
+        crate::index::versions::read_versions(&PackfileStorage::index_versions_path(&dir)).unwrap();
+    assert!(
+        versions.versions.is_empty() && versions.covered_lsn == 0,
+        "the fixture has no collection versions"
+    );
+
+    // An unversioned, never-journaled pool must not be blocked: there is no
+    // floor a direct write could fail to advance.
+    let store = PackfileStorage::open(dir).unwrap();
+    store
+        .put(
+            &TEST_COLLECTION,
+            &distinct_id(0x32),
+            &NodeData::new(bytes::Bytes::from_static(b"y")),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_missing_versions_file_with_a_versioned_checkpoint_refuses_direct_writes() {
+    use crate::journal::{JournalCoordinator, Mutation};
+
+    let dir = test_dir("offline_versioned_checkpoint_only");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let pack_dir = dir.join("packs");
+    let wal = dir.join("wal.bin");
+    let collection = [0xD5; 16];
+    {
+        let (journal, scan) = Journal::open_shared(&wal).unwrap();
+        let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+        let store = PackfileStorage::open(pack_dir.clone()).unwrap();
+        store
+            .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
+            .unwrap();
+        let mutation = Mutation::Put {
+            collection_id: collection,
+            node_id: distinct_id(0x33),
+            payload: b"value!!!".to_vec(),
+        };
+        let receipt = coordinator
+            .publish_group_tagged(
+                crate::layout::ShardType::State,
+                std::slice::from_ref(&mutation),
+            )
+            .unwrap();
+        store
+            .apply_transaction_mutation(&mutation, receipt.last_lsn)
+            .unwrap();
+        coordinator.transaction_materialized(receipt.first_lsn);
+        store.sync_all().unwrap();
+    }
+    fs::remove_file(&wal).unwrap();
+    fs::remove_file(PackfileStorage::index_versions_path(&pack_dir)).unwrap();
+
+    // The checkpoint's header still records a version, so the pool counts as
+    // versioned even though the versions file is gone.
+    let store = PackfileStorage::open(pack_dir).unwrap();
+    let error = store
+        .put(
+            &collection,
+            &distinct_id(0x34),
+            &NodeData::new(bytes::Bytes::from_static(b"z")),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, StorageError::Unsupported(_)),
+        "a versioned pool must refuse a direct write: {error:?}"
+    );
+    let error = store.force_index_checkpoint().unwrap_err();
+    assert!(
+        error.to_string().contains("saved collection versions"),
+        "the error names the missing baseline, not a damaged checkpoint: {error}"
+    );
+}
+
+#[test]
+fn a_damaged_checkpoint_and_missing_versions_fails_closed() {
+    let dir = test_dir("offline_damaged_checkpoint");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    store
+        .put(
+            &TEST_COLLECTION,
+            &distinct_id(0x35),
+            &NodeData::new(bytes::Bytes::from_static(b"x")),
+        )
+        .unwrap();
+    store.sync_all().unwrap();
+
+    fs::remove_file(PackfileStorage::index_versions_path(&dir)).unwrap();
+    fs::write(PackfileStorage::index_checkpoint_path(&dir), b"damaged").unwrap();
+    // The header is unreadable, so the store cannot prove it had no versions:
+    // fail closed instead of replacing a possible floor with an empty table.
+    let error = store.force_index_checkpoint().unwrap_err();
+    assert!(
+        error.to_string().contains("saved collection versions"),
+        "the unreadable baseline is reported as missing history: {error}"
+    );
+}
+
+#[test]
+fn an_offline_open_promotes_a_newer_delta_version_table() {
+    let shared = open_shared_wal_store("offline_delta_versions");
+    shared.coordinator.set_reclaim_trigger_len(1);
+    shared.put(&TEST_COLLECTION, 0..3);
+    shared.sync_and_reclaim();
+    shared.put(&TEST_COLLECTION, 3..6);
+    shared.sync_and_reclaim();
+
+    let table = PackfileStorage::delta_version_table(&shared.store_dir)
+        .expect("the delta log carries a version table");
+    let versions_path = PackfileStorage::index_versions_path(&shared.store_dir);
+    let before = crate::index::versions::read_versions(&versions_path).unwrap();
+    assert!(
+        table.covered_lsn > before.covered_lsn,
+        "the fixture needs a delta newer than index.versions ({} vs {})",
+        table.covered_lsn,
+        before.covered_lsn
+    );
+
+    let SharedWalStore {
+        store_dir,
+        store,
+        coordinator,
+        ..
+    } = shared;
+    drop(store);
+    drop(coordinator);
+
+    // Every writable open promotes the trusted delta table before a checkpoint
+    // can run, so the offline handle never sees a newer baseline only in the
+    // log.
+    let reopened = PackfileStorage::open(store_dir).unwrap();
+    let promoted = crate::index::versions::read_versions(&versions_path).unwrap();
+    assert!(
+        promoted.covered_lsn >= table.covered_lsn,
+        "index.versions was not promoted to the delta's coverage"
+    );
+    for (collection, version) in &table.entries {
+        assert!(
+            promoted
+                .versions
+                .iter()
+                .any(|(id, saved)| id == collection && saved >= version),
+            "the delta's collection version was not promoted"
+        );
+    }
+    drop(reopened);
+}
+
+#[test]
 fn pack_frames_rebuild_inline_runs_after_remove_delete_recreate_and_repack() {
     use crate::index::sorted_run::RunOp;
     use crate::journal::JournalCoordinator;

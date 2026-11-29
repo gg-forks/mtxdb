@@ -756,16 +756,14 @@ impl PackfileStorage {
         // before the index was loaded. Bound to the loaded index, never
         // re-read from disk by the overlay.
         let read_covered_lsn = AtomicU64::new(read_covered);
-        // A damaged file counts as saved history: it cannot be shown to be empty.
+        // A damaged file counts as saved history: it cannot be shown to be
+        // empty. Coverage without version entries is not versioned history, so
+        // only the entry count or a damaged header blocks a direct write.
         let has_saved_versions = match crate::index::versions::read_versions_strict(
             &Self::index_versions_path(&base_dir),
         ) {
-            Ok(Some(snapshot)) => {
-                snapshot.covered_lsn > 0
-                    || !snapshot.versions.is_empty()
-                    || Self::checkpoint_has_versions(&base_dir)
-            }
-            Ok(None) => read_covered > 0 || Self::checkpoint_has_versions(&base_dir),
+            Ok(Some(snapshot)) => !snapshot.versions.is_empty(),
+            Ok(None) => Self::checkpoint_has_versions(&base_dir),
             Err(_) => true,
         };
         // This cache tracks the raw file, not the broader recovered coverage
