@@ -7166,3 +7166,63 @@ fn a_retried_commit_reports_that_it_is_already_published() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A stage that has not published must not borrow the published wording just
+/// because a *different*, earlier stage failed during the recovery drain.
+#[test]
+fn an_unpublished_retry_reports_that_its_changes_were_discarded() {
+    use crate::storage::StorageError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = test_root("retried_unpublished_commit");
+    let collection = [0x58; 16];
+    let policies = run_collection_policies(collection);
+    let db = Arc::new(Database::open_with_policies(root.clone(), policies).unwrap());
+    let fail_apply = Arc::new(AtomicBool::new(true));
+    let hook_flag = Arc::clone(&fail_apply);
+    *db.materialize_failure_hook.lock() = Some(Arc::new(move || hook_flag.load(Ordering::Acquire)));
+
+    // The first stage publishes, then fails to materialize, and stays queued.
+    let published = db.begin_transaction();
+    published
+        .put(ShardType::State, collection, node(1), &data(b"publish!"))
+        .unwrap();
+    assert!(matches!(published.commit(), Err(StorageError::Internal(_))));
+
+    // The second stage never publishes: its commit retries the drain, which
+    // fails again on the first stage.
+    let unpublished = db.begin_transaction();
+    unpublished
+        .put(ShardType::State, collection, node(2), &data(b"discard!"))
+        .unwrap();
+    match unpublished.commit() {
+        Err(StorageError::Internal(message)) => {
+            assert!(
+                message.contains("transaction was not published"),
+                "{message}"
+            );
+            assert!(!message.contains("do not rewrite it"), "{message}");
+        }
+        other => panic!("expected an unpublished-stage error, got {other:?}"),
+    }
+
+    fail_apply.store(false, Ordering::Release);
+    db.recover_pending_transactions().unwrap();
+    *db.materialize_failure_hook.lock() = None;
+    let pool = db.pool(ShardType::State);
+    assert_eq!(
+        pool.get(&collection, &node(1))
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"publish!"
+    );
+    assert!(
+        pool.get(&collection, &node(2)).unwrap().is_none(),
+        "the unpublished stage's write must not appear"
+    );
+    pool.sync_all().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}

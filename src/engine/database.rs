@@ -848,7 +848,7 @@ impl DatabaseTransaction<'_> {
         // incomplete. On a retry this also applies the stage itself if it is
         // still queued.
         if let Err(error) = self.database.recover_pending_transactions_locked() {
-            return Err(self.published_apply_failure(error));
+            return Err(self.published_apply_failure(&error));
         }
         if self.stage.state() == TxnStageState::Active {
             let started = Instant::now();
@@ -932,7 +932,7 @@ impl DatabaseTransaction<'_> {
                 .add(started.elapsed());
             materialized.map_err(|error| {
                 self.database.note_materialization_failure(&error);
-                self.published_apply_failure(error)
+                self.published_apply_failure(&error)
             })?;
             self.stage.mark_published().map_err(StorageError::Io)?;
             self.database.finish_recovery_stage(&self.stage)?;
@@ -940,16 +940,21 @@ impl DatabaseTransaction<'_> {
         Ok(())
     }
 
-    /// Describe an apply failure once this stage's journal group is durable.
-    /// A caller must not re-stage it; recovery owns the remaining work.
-    fn published_apply_failure(&self, error: StorageError) -> StorageError {
-        if self.stage.published_receipt().is_none() {
-            return error;
+    /// Describe an apply failure in terms of *this* stage's durability, which
+    /// need not match whichever queued stage failed during recovery. A caller
+    /// must not re-stage a published stage; recovery owns the remaining work.
+    /// An unpublished stage was never made visible, so its changes are gone.
+    fn published_apply_failure(&self, error: &StorageError) -> StorageError {
+        if self.stage.published_receipt().is_some() {
+            StorageError::Internal(format!(
+                "transaction is published but not yet materialized; do not rewrite it, \
+                 recover_pending_transactions will finish it: {error}"
+            ))
+        } else {
+            StorageError::Internal(format!(
+                "transaction was not published; its changes were discarded: {error}"
+            ))
         }
-        StorageError::Internal(format!(
-            "transaction is published but not yet materialized; do not rewrite it, \
-             recover_pending_transactions will finish it: {error}"
-        ))
     }
 
     /// Publish a stage that carries only preconditions.
