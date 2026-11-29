@@ -49,6 +49,9 @@ const UPDATE_ATTEMPTS: usize = 32;
 const OBSERVATION_RETRIES: usize = 8;
 const OBSERVATION_BATCH_SIZE: usize = 256;
 const UPDATE_LOCK_STRIPES: usize = 64;
+const SIGNED_PAYLOADS_DOMAIN: &[u8] = b"server-key-signed-payloads-v1";
+const SIGNED_PAYLOAD_NODE_DOMAIN: &[u8] = b"server-key-signed-payload-v1";
+const MAX_SIGNED_PAYLOADS_PER_ORIGIN: usize = 3_000;
 
 /// Fixed process-local lock stripes for origin updates. Different origins can
 /// occasionally share a stripe, avoiding an unbounded per-origin registry.
@@ -533,6 +536,19 @@ pub fn read_notary_payload(
     Ok(Some(payload.to_vec()))
 }
 
+/// Read the bounded history of complete signed payloads for one origin.
+pub fn read_signed_payloads(store: &PackfileStorage, origin: &[u8]) -> Result<Vec<Vec<u8>>, StorageError> {
+    let collection = derive_id(SIGNED_PAYLOADS_DOMAIN, origin);
+    let mut payloads = Vec::new();
+    for item in store.scan_collection(&collection)? {
+        let (_, data) = item?;
+        if data.bytes.len() < 8 { return Err(corrupt("signed key payload")); }
+        payloads.push(data.bytes[8..].to_vec());
+    }
+    payloads.sort();
+    Ok(payloads)
+}
+
 /// Stage `key` as a record of `origin`, replacing any record of the same key
 /// id. No merge rules apply; use [`update_server_keys`] for those.
 ///
@@ -902,17 +918,23 @@ fn stored_ids(db: &Database, collection: &[u8; 16]) -> Result<Vec<[u8; 16]>, Sto
 /// corrupt, if the pool cannot be read or written, or if retries are exhausted
 /// because of a stale read or a full journal segment.
 pub fn update_server_keys(db: &Database, update: &KeyUpdate<'_>) -> Result<KeyMerge, StorageError> {
+    update_server_keys_with_signed_payload(db, update, update.notary)
+}
+
+/// Merge key metadata and retain the complete source payload atomically.
+pub fn update_server_keys_with_signed_payload(
+    db: &Database,
+    update: &KeyUpdate<'_>,
+    signed_payload: Option<&[u8]>,
+) -> Result<KeyMerge, StorageError> {
     validate(update)?;
-    if update.observed.is_empty() && update.notary.is_none() && !update.snapshot {
-        return Ok(KeyMerge {
-            keys: Vec::new(),
-            issues: Vec::new(),
-        });
+    if update.observed.is_empty() && update.notary.is_none() && signed_payload.is_none() && !update.snapshot {
+        return Ok(KeyMerge { keys: Vec::new(), issues: Vec::new() });
     }
     let collection = origin_keys_collection_id(update.origin);
     let collection_lock = update_lock(&collection);
     let _update_guard = collection_lock.lock();
-    retry_transient_update(|| try_update(db, update, collection))
+    retry_transient_update(|| try_update(db, update, collection, signed_payload))
 }
 
 fn retry_transient_update<T>(
@@ -963,10 +985,47 @@ fn load(
     Ok(())
 }
 
+fn stage_signed_payload(
+    tx: &DatabaseTransaction<'_>,
+    db: &Database,
+    origin: &[u8],
+    payload: &[u8],
+    now_ms: u64,
+) -> Result<(), StorageError> {
+    let collection = derive_id(SIGNED_PAYLOADS_DOMAIN, origin);
+    let (_, version) = tx.get_with_collection_version(SERVER_INFO_POOL, &collection, &[])?;
+    let node = derive_id(SIGNED_PAYLOAD_NODE_DOMAIN, &key_digest(payload));
+    let mut rows = Vec::new();
+    for item in db.server_info().scan_collection(&collection)? {
+        let (id, data) = item?;
+        if data.bytes.len() < 8 { return Err(corrupt("signed key payload")); }
+        let (timestamp, body) = data.bytes.split_at(8);
+        let timestamp = u64::from_le_bytes(timestamp.try_into().map_err(|_| corrupt("signed key payload timestamp"))?);
+        if id == node && body != payload {
+            return Err(StorageError::Collision("signed key payload digest collision".to_owned()));
+        }
+        rows.push((timestamp, id));
+    }
+    tx.expect_collection_version(SERVER_INFO_POOL, collection, version)?;
+    if !rows.iter().any(|(_, id)| *id == node) {
+        let mut bytes = Vec::with_capacity(payload.len().saturating_add(8));
+        bytes.extend_from_slice(&now_ms.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        tx.put(SERVER_INFO_POOL, collection, node, &NodeData::new(Bytes::from(bytes)))?;
+        rows.push((now_ms, node));
+    }
+    rows.sort_unstable();
+    let remove_count = rows.len().saturating_sub(MAX_SIGNED_PAYLOADS_PER_ORIGIN);
+    let remove: Vec<_> = rows.into_iter().take(remove_count).map(|(_, id)| id).collect();
+    tx.remove_many(SERVER_INFO_POOL, collection, &remove)?;
+    Ok(())
+}
+
 fn try_update(
     db: &Database,
     update: &KeyUpdate<'_>,
     collection: [u8; 16],
+    signed_payload: Option<&[u8]>,
 ) -> Result<KeyMerge, StorageError> {
     let latest = update.now_ms.saturating_add(EXPIRED_TS_SKEW_MS);
     let mut ids = Vec::new();
@@ -1067,6 +1126,9 @@ fn try_update(
     }
     if let Some(payload) = update.notary.filter(|_| !rejected) {
         put_notary_payload(&tx, update.origin, payload)?;
+    }
+    if let Some(payload) = signed_payload {
+        stage_signed_payload(&tx, db, update.origin, payload, update.now_ms)?;
     }
     tx.commit()?;
     Ok(KeyMerge {
