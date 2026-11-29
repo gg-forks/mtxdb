@@ -1257,6 +1257,7 @@ fn print_get_header(
     collection_id: &[u8; 16],
     shard_type: ShardType,
     data: &NodeData,
+    metadata: Option<&mtxdb::packfile::FrameMetadata>,
     store: Option<&PackfileStorage>,
 ) {
     eprintln!("header:");
@@ -1314,6 +1315,9 @@ fn print_get_header(
             eprintln!("    identity:  {verify_str}");
         }
     }
+    if *node_id != mtxdb::COLLECTION_METADATA_RECORD_ID {
+        eprintln!("  {}", frame_metadata_header_text(metadata));
+    }
 }
 
 fn print_get_verbose(
@@ -1360,30 +1364,67 @@ fn print_get_verbose(
     }
 }
 
+type GetMatch = ([u8; 16], NodeData, Option<mtxdb::packfile::FrameMetadata>);
+
 fn get_matches_in_store(
     store: &PackfileStorage,
+    pool: Option<&ShardPool>,
     collection: Option<&str>,
     node_id: &[u8; 16],
-) -> anyhow::Result<Vec<([u8; 16], NodeData)>> {
+    read_metadata: bool,
+) -> anyhow::Result<Vec<GetMatch>> {
+    let with_metadata = |collection_id, data| {
+        let metadata = match (read_metadata, pool) {
+            (true, Some(pool)) => frame_metadata_for_node(store, pool, &collection_id, node_id)?,
+            _ => None,
+        };
+        Ok((collection_id, data, metadata))
+    };
     match collection {
         Some(collection) => {
             let collection_id = parse_collection_selector(collection)?;
-            Ok(store
-                .get(&collection_id, node_id)?
-                .map(|data| vec![(collection_id, data)])
-                .unwrap_or_default())
+            store.get(&collection_id, node_id)?.map_or_else(
+                || Ok(Vec::new()),
+                |data| with_metadata(collection_id, data).map(|match_| vec![match_]),
+            )
         }
         None => store
             .collection_summaries()
             .into_iter()
             .map(|s| s.0)
             .filter_map(|collection_id| match store.get(&collection_id, node_id) {
-                Ok(Some(data)) => Some(Ok((collection_id, data))),
+                Ok(Some(data)) => Some(with_metadata(collection_id, data)),
                 Ok(None) => None,
                 Err(error) => Some(Err(anyhow::Error::from(error))),
             })
             .collect(),
     }
+}
+
+/// Read the metadata from the durable frame that `get` resolves for `node_id`.
+///
+/// `get` itself returns the payload through the collection index, which does
+/// not carry the frame's metadata block. The live index still points at the
+/// winning frame, so ask it for the slot/offset and parse that frame once. The
+/// CLI is read-only here, so there is no transaction overlay to reconcile.
+fn frame_metadata_for_node(
+    store: &PackfileStorage,
+    pool: &ShardPool,
+    collection_id: &[u8; 16],
+    node_id: &[u8; 16],
+) -> anyhow::Result<Option<mtxdb::packfile::FrameMetadata>> {
+    let Some((slot, offset)) = store.get_slot_location(collection_id, node_id)? else {
+        return Ok(None);
+    };
+    let Some((_, shard)) = pool
+        .all_shards()
+        .into_iter()
+        .find(|(shard_slot, _)| *shard_slot == slot)
+    else {
+        return Ok(None);
+    };
+    let record = ShardPool::read_at_committed(&shard, offset, true)?;
+    Ok(record.metadata)
 }
 
 fn extract_origin_server_ts(bytes: &[u8]) -> Option<u64> {
@@ -1417,24 +1458,46 @@ fn cmd_get_single(
     let node_id = parse_get_id(id)?;
     if cli.shard_type.is_none() {
         let db_layout = open_layout(cli)?;
-        let mut matches: Vec<(ShardType, [u8; 16], NodeData)> = Vec::new();
+        let mut matches: Vec<(
+            ShardType,
+            [u8; 16],
+            NodeData,
+            Option<mtxdb::packfile::FrameMetadata>,
+        )> = Vec::new();
         for shard_type in cli.shard_types() {
             let dir = pool_dir(&db_layout, shard_type)?;
-            let Ok(store) = open_pool_read_only(dir) else {
+            let Ok(store) = open_pool_read_only(dir.clone()) else {
                 continue;
             };
-            for (col_id, data) in get_matches_in_store(&store, collection, &node_id)? {
-                matches.push((shard_type, col_id, data));
+            let pool = if header {
+                Some(
+                    ShardPool::open_read_only(dir)
+                        .context("failed to open shard store for frame metadata")?,
+                )
+            } else {
+                None
+            };
+            for (col_id, data, metadata) in
+                get_matches_in_store(&store, pool.as_ref(), collection, &node_id, header)?
+            {
+                matches.push((shard_type, col_id, data, metadata));
             }
         }
         match matches.as_slice() {
             [] => bail!("not found"),
-            [(shard_type, collection_id, data)] => {
+            [(shard_type, collection_id, data, metadata)] => {
                 if header {
                     let store = pool_dir(&db_layout, *shard_type)
                         .ok()
                         .and_then(|dir| open_pool_read_only(dir).ok());
-                    print_get_header(&node_id, collection_id, *shard_type, data, store.as_ref());
+                    print_get_header(
+                        &node_id,
+                        collection_id,
+                        *shard_type,
+                        data,
+                        metadata.as_ref(),
+                        store.as_ref(),
+                    );
                 }
                 if verbose {
                     print_get_verbose(id, &node_id, *shard_type, collection_id, data);
@@ -1442,7 +1505,7 @@ fn cmd_get_single(
                 emit_get_data(data, raw, decode)
             }
             many => {
-                for (shard_type, collection_id, data) in many {
+                for (shard_type, collection_id, data, metadata) in many {
                     eprintln!(
                         "record: pool={} collection={}",
                         shard_type.as_str(),
@@ -1457,6 +1520,7 @@ fn cmd_get_single(
                             collection_id,
                             *shard_type,
                             data,
+                            metadata.as_ref(),
                             store.as_ref(),
                         );
                     }
@@ -1470,16 +1534,25 @@ fn cmd_get_single(
         }
     } else {
         let store = open_store_read_only(cli)?;
-        let matches = get_matches_in_store(&store, collection, &node_id)?;
+        let pool = if header {
+            Some(
+                ShardPool::open_read_only(selected_pool_dir(cli)?)
+                    .context("failed to open shard store for frame metadata")?,
+            )
+        } else {
+            None
+        };
+        let matches = get_matches_in_store(&store, pool.as_ref(), collection, &node_id, header)?;
         match matches.as_slice() {
             [] => bail!("not found{}", other_shard_type_node_hint(cli, &node_id)),
-            [(collection_id, data)] => {
+            [(collection_id, data, metadata)] => {
                 if header {
                     print_get_header(
                         &node_id,
                         collection_id,
                         cli.require_shard_type()?,
                         data,
+                        metadata.as_ref(),
                         Some(&store),
                     );
                 }
@@ -1489,7 +1562,7 @@ fn cmd_get_single(
                 emit_get_data(data, raw, decode)
             }
             many => {
-                for (collection_id, data) in many {
+                for (collection_id, data, metadata) in many {
                     eprintln!(
                         "record: pool={} collection={}",
                         cli.require_shard_type()?.as_str(),
@@ -1501,6 +1574,7 @@ fn cmd_get_single(
                             collection_id,
                             cli.require_shard_type()?,
                             data,
+                            metadata.as_ref(),
                             Some(&store),
                         );
                     }
@@ -1521,6 +1595,60 @@ fn cmd_get_single(
     }
 }
 
+struct CoalescedGetCandidate {
+    db_dir: PathBuf,
+    shard_type: ShardType,
+    collection_id: [u8; 16],
+    data: NodeData,
+    metadata: Option<mtxdb::packfile::FrameMetadata>,
+    origin_server_ts: Option<u64>,
+}
+
+fn collect_coalesced_get_candidates(
+    valid_dirs: &[PathBuf],
+    shard_types: &[ShardType],
+    collection: Option<&str>,
+    node_id: &[u8; 16],
+    read_metadata: bool,
+) -> anyhow::Result<Vec<CoalescedGetCandidate>> {
+    let mut candidates = Vec::new();
+    for db_dir in valid_dirs {
+        let Ok(layout) = DatabaseLayout::open_read_only(db_dir.clone()) else {
+            continue;
+        };
+        for &shard_type in shard_types {
+            let Ok(dir) = pool_dir(&layout, shard_type) else {
+                continue;
+            };
+            let Ok(store) = open_pool_read_only(dir.clone()) else {
+                continue;
+            };
+            let pool = if read_metadata {
+                Some(
+                    ShardPool::open_read_only(dir)
+                        .context("failed to open shard store for frame metadata")?,
+                )
+            } else {
+                None
+            };
+            for (col_id, data, metadata) in
+                get_matches_in_store(&store, pool.as_ref(), collection, node_id, read_metadata)?
+            {
+                let origin_server_ts = extract_origin_server_ts(&data.bytes);
+                candidates.push(CoalescedGetCandidate {
+                    db_dir: db_dir.clone(),
+                    shard_type,
+                    collection_id: col_id,
+                    data,
+                    metadata,
+                    origin_server_ts,
+                });
+            }
+        }
+    }
+    Ok(candidates)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_get_coalesced(
     cli: &Cli,
@@ -1531,47 +1659,14 @@ fn cmd_get_coalesced(
     header: bool,
     decode: Option<&str>,
 ) -> anyhow::Result<()> {
-    struct Candidate {
-        db_dir: PathBuf,
-        shard_type: ShardType,
-        collection_id: [u8; 16],
-        data: NodeData,
-        origin_server_ts: Option<u64>,
-    }
-
     let valid_dirs = valid_database_dirs(cli)?;
     let node_id = parse_get_id(id)?;
-
-    let mut candidates = Vec::new();
-    let shard_types: Vec<ShardType> = if let Some(st) = cli.shard_type {
-        vec![st]
-    } else {
-        cli.shard_types().collect()
-    };
-
-    for db_dir in &valid_dirs {
-        let Ok(layout) = DatabaseLayout::open_read_only(db_dir.clone()) else {
-            continue;
-        };
-        for &shard_type in &shard_types {
-            let Ok(dir) = pool_dir(&layout, shard_type) else {
-                continue;
-            };
-            let Ok(store) = open_pool_read_only(dir) else {
-                continue;
-            };
-            for (col_id, data) in get_matches_in_store(&store, collection, &node_id)? {
-                let origin_server_ts = extract_origin_server_ts(&data.bytes);
-                candidates.push(Candidate {
-                    db_dir: db_dir.clone(),
-                    shard_type,
-                    collection_id: col_id,
-                    data,
-                    origin_server_ts,
-                });
-            }
-        }
-    }
+    let shard_types = cli.shard_type.map_or_else(
+        || cli.shard_types().collect(),
+        |shard_type| vec![shard_type],
+    );
+    let candidates =
+        collect_coalesced_get_candidates(&valid_dirs, &shard_types, collection, &node_id, header)?;
 
     if candidates.is_empty() {
         bail!("not found in any of the {} databases", valid_dirs.len());
@@ -1583,7 +1678,7 @@ fn cmd_get_coalesced(
     let winner = if all_identical {
         &candidates[0]
     } else {
-        let mut sorted_candidates: Vec<&Candidate> = candidates.iter().collect();
+        let mut sorted_candidates: Vec<&CoalescedGetCandidate> = candidates.iter().collect();
         sorted_candidates.sort_by(|a, b| {
             b.origin_server_ts
                 .cmp(&a.origin_server_ts)
@@ -1626,6 +1721,7 @@ fn cmd_get_coalesced(
             &winner.collection_id,
             winner.shard_type,
             &winner.data,
+            winner.metadata.as_ref(),
             store.as_ref(),
         );
     }
@@ -9072,25 +9168,40 @@ fn print_scan_record_header(record: &mtxdb::packfile::Record, collection_id: &[u
         } else {
             println!("    [header] genesis metadata (corrupt TLV block)");
         }
-    } else if let Some(meta) = &record.metadata {
-        let mut details = Vec::new();
-        if let Some(logical_id) = &meta.logical_id {
-            details.push(format!("logical_id: 0x{}", hex::encode(logical_id)));
-        }
-        if let Some(content_digest) = &meta.content_digest {
-            details.push(format!("digest: 0x{}", hex::encode(content_digest)));
-        }
-        if let Some(role) = &meta.role {
-            details.push(format!("role: {}", String::from_utf8_lossy(role)));
-        }
-        if details.is_empty() {
-            println!("    [header] frame metadata block present (no recognized fields)");
-        } else {
-            println!("    [header] frame metadata: {}", details.join(", "));
-        }
     } else {
-        println!("    [header] standard frame (no metadata block)");
+        println!(
+            "    {}",
+            frame_metadata_header_text(record.metadata.as_ref())
+        );
     }
+}
+
+/// The one-line frame-header description shared by `get --header` and
+/// `scan --header`. Both commands must describe a frame's metadata block the
+/// same way, including the "no recognized fields" case for a block that only
+/// carries tags this build does not know.
+fn frame_metadata_header_text(metadata: Option<&mtxdb::packfile::FrameMetadata>) -> String {
+    match metadata {
+        Some(meta) => frame_metadata_details(meta).map_or_else(
+            || "[header] frame metadata block present (no recognized fields)".to_owned(),
+            |details| format!("[header] frame metadata: {details}"),
+        ),
+        None => "[header] standard frame (no metadata block)".to_owned(),
+    }
+}
+
+fn frame_metadata_details(metadata: &mtxdb::packfile::FrameMetadata) -> Option<String> {
+    let mut details = Vec::new();
+    if let Some(logical_id) = &metadata.logical_id {
+        details.push(format!("logical_id: 0x{}", hex::encode(logical_id)));
+    }
+    if let Some(content_digest) = &metadata.content_digest {
+        details.push(format!("digest: 0x{}", hex::encode(content_digest)));
+    }
+    if let Some(role) = &metadata.role {
+        details.push(format!("role: {}", String::from_utf8_lossy(role)));
+    }
+    (!details.is_empty()).then(|| details.join(", "))
 }
 
 fn scan_limit(limit: i64) -> usize {

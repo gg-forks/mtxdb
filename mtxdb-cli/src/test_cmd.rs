@@ -8,10 +8,10 @@ use super::{
     default_matrix_import_template, derive_template_key, direct_import_enabled,
     dirty_closure_exceeds_half, display_collection_role, event_id, event_room_id, event_short_id,
     export_envelope_line, extract_pointer_string, finish_import, fmt_disk_megabytes, fmt_megabytes,
-    format_canonical_display, format_id, forward_short_id_present, glob_pack_files, import_data,
-    import_pdu_events, import_pdu_events_with_raw, interleaving_worth_noting,
-    is_server_keys_export, json_string, keys_first, listing_shard_types, load_collection_events,
-    load_state_groups, matrix_batch_has_create, matrix_room_collection_id,
+    format_canonical_display, format_id, forward_short_id_present, frame_metadata_header_text,
+    glob_pack_files, import_data, import_pdu_events, import_pdu_events_with_raw,
+    interleaving_worth_noting, is_server_keys_export, json_string, keys_first, listing_shard_types,
+    load_collection_events, load_state_groups, matrix_batch_has_create, matrix_room_collection_id,
     matrix_room_extension_from_store, meta_checkpoints, meta_lock_line, meta_pools, meta_raw,
     overlay_auth_projection, pack_identity, parse_federation_input, parse_pack_id_selector,
     parse_pack_selectors, partial_topo_sort_dag, prepare_state_collection, pretty_print_payload,
@@ -1202,6 +1202,32 @@ fn export_envelope_carries_exact_bytes_and_frame_metadata() {
     assert_eq!(
         unknown.encode(),
         "[{\"tag\":127,\"value_base64\":\"3q0=\"}]"
+    );
+}
+
+#[test]
+fn get_and_scan_share_the_frame_metadata_header_text() {
+    let mut metadata = mtxdb::packfile::FrameMetadata {
+        logical_id: Some([0x33u8; 32]),
+        content_digest: Some([0x44u8; 32]),
+        ..mtxdb::packfile::FrameMetadata::default()
+    };
+    metadata.role = Some(b"event".to_vec());
+    assert_eq!(
+        frame_metadata_header_text(Some(&metadata)),
+        "[header] frame metadata: logical_id: 0x3333333333333333333333333333333333333333333333333333333333333333, digest: 0x4444444444444444444444444444444444444444444444444444444444444444, role: event"
+    );
+
+    // A frame that carries a metadata block this build does not interpret
+    // must still say the block is there, rather than looking like a generic
+    // frame.
+    assert_eq!(
+        frame_metadata_header_text(Some(&mtxdb::packfile::FrameMetadata::default())),
+        "[header] frame metadata block present (no recognized fields)"
+    );
+    assert_eq!(
+        frame_metadata_header_text(None),
+        "[header] standard frame (no metadata block)"
     );
 }
 
