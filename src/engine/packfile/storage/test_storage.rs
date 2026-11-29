@@ -17201,3 +17201,37 @@ fn rebuild_uses_pack_coverage_not_a_lagging_run_limit() {
         "a lagging run store must not bound the pack scan"
     );
 }
+
+/// A lookup that never sees a stable shard set must fail, not answer from the
+/// packs it happened to open. Removing every file under the open shards makes
+/// every attempt report a missing pack, so the bounded retry is exhausted.
+#[test]
+fn omitted_lookup_errors_after_every_pack_file_keeps_disappearing() {
+    let dir = test_dir("omitted_repeated_missing");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xE7; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let store = open_omitted(&dir, &omitted, None);
+    let key = omitted_filler_key(1);
+    store.put(&collection, &key, &omitted_value(3)).unwrap();
+    store.sync_all().unwrap();
+
+    let shards: Vec<_> = store.shards.all_shards();
+    assert!(!shards.is_empty(), "the fixture wrote at least one pack");
+    for (_, shard) in shards {
+        let path = shard.data_path();
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove {}: {error}", path.display()),
+        }
+    }
+
+    let error = store
+        .get(&collection, &key)
+        .expect_err("a lookup that keeps losing packs must report an error");
+    assert!(
+        error.to_string().contains("kept disappearing"),
+        "the error names the unstable shard set: {error}"
+    );
+}
