@@ -435,6 +435,7 @@ fn confirm(prompt: &str) -> anyhow::Result<bool> {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
+    warn_database_creator_commits(cli);
     if cli.coalesce {
         // clap only accepts `--coalesce` on commands that aggregate; in-place
         // repack is the one that still needs `--out`.
@@ -710,6 +711,38 @@ pub(crate) fn run(cli: &Cli) -> anyhow::Result<()> {
         Commands::Init => {
             cli.require_single_dir("init")?;
             cmd_init(cli)
+        }
+    }
+}
+
+fn creator_commit_warning(created_by: &str, creator_commit: Option<&str>) -> Option<String> {
+    let current_commit = mtxdb::BUILD_COMMIT;
+    match creator_commit {
+        Some(creator_commit) if creator_commit == current_commit && current_commit != "unknown" => {
+            None
+        }
+        Some(creator_commit) => Some(format!(
+            "database creator commit {creator_commit} (mtxdb {created_by}) differs from running mtxdb commit {current_commit}"
+        )),
+        None => Some(format!(
+            "database creator commit was not recorded (mtxdb {created_by}); running mtxdb commit is {current_commit}"
+        )),
+    }
+}
+
+fn warn_database_creator_commits(cli: &Cli) {
+    let mut checked = HashSet::new();
+    for root in cli.dirs_or_default() {
+        let Ok(layout) = DatabaseLayout::open_read_only(root) else {
+            continue;
+        };
+        let root = layout.root().to_path_buf();
+        if !checked.insert(root.clone()) {
+            continue;
+        }
+        if let Some(warning) = creator_commit_warning(layout.created_by(), layout.creator_commit())
+        {
+            eprintln!("warning: {}: {warning}", root.display());
         }
     }
 }
@@ -5437,18 +5470,30 @@ fn meta_db(root: &Path, report: &mut MetaReport) {
     };
     let descriptor_fields = bytes.get(13..).and_then(|tail| {
         let version_len = usize::from(*tail.first()?);
-        let pools_offset = 1_usize.checked_add(version_len)?;
+        let mut pools_offset = 1_usize.checked_add(version_len)?;
         let created_by = String::from_utf8_lossy(tail.get(1..pools_offset)?).into_owned();
+        let creator_commit = if bytes.get(4).copied() == Some(3) {
+            let commit_len = usize::from(*tail.get(pools_offset)?);
+            pools_offset = pools_offset.checked_add(1)?.checked_add(commit_len)?;
+            let commit_start = 2_usize.checked_add(version_len)?;
+            let commit = tail.get(commit_start..pools_offset)?;
+            (!commit.is_empty()).then(|| String::from_utf8_lossy(commit).into_owned())
+        } else {
+            None
+        };
         let pools = String::from_utf8_lossy(tail.get(pools_offset..)?)
             .lines()
             .filter(|pool| !pool.is_empty())
             .collect::<Vec<_>>()
             .join(", ");
-        Some((created_by, pools))
+        Some((created_by, creator_commit, pools))
     });
-    let details = descriptor_fields.map_or_else(
-        || "created_by=<truncated>, pools=<truncated>".to_owned(),
-        |(created_by, pools)| format!("created_by={created_by:?}, pools={pools}"),
+    let details = descriptor_fields.as_ref().map_or_else(
+        || "created_by=<truncated>, creator_commit=<truncated>, pools=<truncated>".to_owned(),
+        |(created_by, creator_commit, pools)| {
+            let creator_commit = creator_commit.as_deref().unwrap_or("not recorded");
+            format!("created_by={created_by:?}, creator_commit={creator_commit}, pools={pools}")
+        },
     );
     report.line(format!(
         "db.meta: {} bytes ({}, {details})",

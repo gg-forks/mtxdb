@@ -43,6 +43,10 @@
 // site); nightly resolves the bare labels and flags them as redundant.
 #![allow(rustdoc::redundant_explicit_links)]
 
+/// Exact Git commit of this `mtxdb` library build, or `"unknown"` when the
+/// source archive did not include Git metadata.
+pub const BUILD_COMMIT: &str = env!("MTXDB_CREATOR_COMMIT");
+
 // On disk the source is grouped by layer, with each module's tests beside it:
 //   engine/  the storage engine: packfiles, shards, journal, database, layout,
 //            the hash index, templates and record classes;

@@ -29,9 +29,10 @@ impl Drop for TempFileGuard {
 }
 /// Immutable descriptor at a database root.
 ///
-/// Layout: `magic(4) | version(1) | seed(8) | version_len(1) | created_by |
-/// pool list`. The seed is random and nonzero, written once when the root is
-/// created; every pool's index seed derives from it (see
+/// Layout v3: `magic(4) | version(1) | seed(8) | version_len(1) | created_by |
+/// commit_len(1) | creator_commit | pool list`. V2 descriptors omit the
+/// creator commit and remain readable. The seed is random and nonzero, written
+/// once when the root is created; every pool's index seed derives from it (see
 /// [`DatabaseLayout::pool_seed`]), so a reader knows a pool's seed before the
 /// pool exists on disk. `created_by` is the `mtxdb` version that created the
 /// root (diagnostic only). The descriptor is parsed, not compared
@@ -42,7 +43,8 @@ impl Drop for TempFileGuard {
 /// [`PackfileStorage`](crate::PackfileStorage) remains available as a
 /// lower-level single-pool API.
 const DB_META_MAGIC: &[u8; 4] = b"MTXD";
-const DB_META_VERSION: u8 = 2;
+const DB_META_VERSION: u8 = 3;
+const DB_META_PRE_SHA_VERSION: u8 = 2;
 const DB_META_SEED_LEN: usize = 8;
 /// The pool list a descriptor must carry, built from the pool directory names
 /// so it can never drift from them. A root whose descriptor lists other names
@@ -72,6 +74,7 @@ const DB_META_FIXED_LEN: usize = 4 + 1 + DB_META_SEED_LEN + 1;
 struct DbMeta {
     seed: u64,
     created_by: String,
+    creator_commit: Option<String>,
 }
 
 /// A fresh nonzero random seed.
@@ -91,9 +94,17 @@ fn db_meta_bytes(seed: u64) -> Vec<u8> {
     let pool_list = db_meta_pool_list();
     let created_by = env!("CARGO_PKG_VERSION").as_bytes();
     let created_by = &created_by[..created_by.len().min(usize::from(u8::MAX))];
+    let creator_commit = env!("MTXDB_CREATOR_COMMIT");
+    let creator_commit = if creator_commit == "unknown" {
+        &[][..]
+    } else {
+        creator_commit.as_bytes()
+    };
     let mut buf = Vec::with_capacity(
         DB_META_FIXED_LEN
             .saturating_add(created_by.len())
+            .saturating_add(1)
+            .saturating_add(creator_commit.len())
             .saturating_add(pool_list.len()),
     );
     buf.extend_from_slice(DB_META_MAGIC);
@@ -101,6 +112,8 @@ fn db_meta_bytes(seed: u64) -> Vec<u8> {
     buf.extend_from_slice(&seed.to_le_bytes());
     buf.push(u8::try_from(created_by.len()).unwrap_or(u8::MAX));
     buf.extend_from_slice(created_by);
+    buf.push(u8::try_from(creator_commit.len()).unwrap_or(u8::MAX));
+    buf.extend_from_slice(creator_commit);
     buf.extend_from_slice(&pool_list);
     buf
 }
@@ -110,7 +123,7 @@ fn db_meta_bytes(seed: u64) -> Vec<u8> {
 fn parse_db_meta(contents: &[u8]) -> Option<DbMeta> {
     if contents.len() < DB_META_FIXED_LEN
         || &contents[..4] != DB_META_MAGIC
-        || contents[4] != DB_META_VERSION
+        || !matches!(contents[4], DB_META_PRE_SHA_VERSION | DB_META_VERSION)
     {
         return None;
     }
@@ -122,7 +135,31 @@ fn parse_db_meta(contents: &[u8]) -> Option<DbMeta> {
     let created_end = DB_META_FIXED_LEN.checked_add(version_len)?;
     let created_by =
         String::from_utf8(contents.get(DB_META_FIXED_LEN..created_end)?.to_vec()).ok()?;
-    (contents[created_end..] == db_meta_pool_list()[..]).then_some(DbMeta { seed, created_by })
+    let (creator_commit, pool_start) = if contents[4] == DB_META_VERSION {
+        let commit_len = usize::from(*contents.get(created_end)?);
+        let commit_start = created_end.checked_add(1)?;
+        let pool_start = commit_start.checked_add(commit_len)?;
+        let commit_bytes = contents.get(commit_start..pool_start)?;
+        let creator_commit = if commit_bytes.is_empty() {
+            None
+        } else {
+            let commit = String::from_utf8(commit_bytes.to_vec()).ok()?;
+            if commit != "unknown"
+                && (commit.len() != 40 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return None;
+            }
+            (commit != "unknown").then_some(commit)
+        };
+        (creator_commit, pool_start)
+    } else {
+        (None, created_end)
+    };
+    (contents.get(pool_start..)? == db_meta_pool_list().as_slice()).then_some(DbMeta {
+        seed,
+        created_by,
+        creator_commit,
+    })
 }
 
 fn read_db_meta(path: &Path) -> io::Result<DbMeta> {
@@ -319,6 +356,8 @@ impl ShardType {
 pub struct DatabaseLayout {
     root: PathBuf,
     seed: u64,
+    created_by: String,
+    creator_commit: Option<String>,
 }
 
 impl DatabaseLayout {
@@ -338,7 +377,12 @@ impl DatabaseLayout {
         let meta = read_db_meta(&meta_path)?;
         Self::validate_current_layout(&root)?;
         let seed = meta.seed;
-        Ok(Self { root, seed })
+        Ok(Self {
+            root,
+            seed,
+            created_by: meta.created_by,
+            creator_commit: meta.creator_commit,
+        })
     }
 
     /// The index seed of `shard_type`'s pool, derived from the root seed so it
@@ -422,13 +466,30 @@ impl DatabaseLayout {
         Self::validate_current_layout(&root)?;
         let seed = meta.seed;
         Self::reject_flat_store(&root)?;
-        Ok(Self { root, seed })
+        Ok(Self {
+            root,
+            seed,
+            created_by: meta.created_by,
+            creator_commit: meta.creator_commit,
+        })
     }
 
     /// The database root this layout was opened from.
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Version of the mtxdb build that created this database root.
+    #[must_use]
+    pub fn created_by(&self) -> &str {
+        &self.created_by
+    }
+
+    /// Exact source commit that created this root, if the descriptor records it.
+    #[must_use]
+    pub fn creator_commit(&self) -> Option<&str> {
+        self.creator_commit.as_deref()
     }
 
     /// Path of the root-level shared WAL, `<root>/wal.bin`.
