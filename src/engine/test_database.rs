@@ -7112,3 +7112,57 @@ fn a_new_commit_recovers_an_earlier_failed_group_before_publishing() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Retrying a published transaction must report that recovery owns it, not
+/// return the raw apply error as if the stage could be re-staged.
+#[test]
+fn a_retried_commit_reports_that_it_is_already_published() {
+    use crate::storage::StorageError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = test_root("retried_published_commit");
+    let collection = [0x57; 16];
+    let policies = run_collection_policies(collection);
+    let db = Arc::new(Database::open_with_policies(root.clone(), policies).unwrap());
+    let fail_apply = Arc::new(AtomicBool::new(true));
+    let hook_flag = Arc::clone(&fail_apply);
+    *db.materialize_failure_hook.lock() = Some(Arc::new(move || hook_flag.load(Ordering::Acquire)));
+
+    let txn = db.begin_transaction();
+    txn.put(ShardType::State, collection, node(1), &data(b"retry!!!"))
+        .unwrap();
+    assert!(matches!(txn.commit(), Err(StorageError::Internal(_))));
+
+    match txn.commit() {
+        Err(StorageError::Internal(message)) => assert!(
+            message.contains("published but not yet materialized"),
+            "{message}"
+        ),
+        other => panic!("expected a published-apply error, got {other:?}"),
+    }
+
+    fail_apply.store(false, Ordering::Release);
+    txn.commit().unwrap();
+    *db.materialize_failure_hook.lock() = None;
+    assert_eq!(
+        db.coordinator().unmaterialized_floor(),
+        u64::MAX,
+        "the retry must drain its own published group"
+    );
+    db.pool(ShardType::State).sync_all().unwrap();
+    drop(db);
+
+    let reopened = Database::open_with_policies(root.clone(), policies).unwrap();
+    assert_eq!(
+        reopened
+            .pool(ShardType::State)
+            .get(&collection, &node(1))
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"retry!!!"
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}

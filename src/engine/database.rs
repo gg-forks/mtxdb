@@ -847,7 +847,9 @@ impl DatabaseTransaction<'_> {
         // materialization, so a later commit cannot publish while recovery is
         // incomplete. On a retry this also applies the stage itself if it is
         // still queued.
-        self.database.recover_pending_transactions_locked()?;
+        if let Err(error) = self.database.recover_pending_transactions_locked() {
+            return Err(self.published_apply_failure(error));
+        }
         if self.stage.state() == TxnStageState::Active {
             let started = Instant::now();
             let mut overlay = Some(
@@ -930,15 +932,24 @@ impl DatabaseTransaction<'_> {
                 .add(started.elapsed());
             materialized.map_err(|error| {
                 self.database.note_materialization_failure(&error);
-                StorageError::Internal(format!(
-                    "transaction is published but not yet materialized; do not \
-                     rewrite it, recover_pending_transactions will finish it: {error}"
-                ))
+                self.published_apply_failure(error)
             })?;
             self.stage.mark_published().map_err(StorageError::Io)?;
             self.database.finish_recovery_stage(&self.stage)?;
         }
         Ok(())
+    }
+
+    /// Describe an apply failure once this stage's journal group is durable.
+    /// A caller must not re-stage it; recovery owns the remaining work.
+    fn published_apply_failure(&self, error: StorageError) -> StorageError {
+        if self.stage.published_receipt().is_none() {
+            return error;
+        }
+        StorageError::Internal(format!(
+            "transaction is published but not yet materialized; do not rewrite it, \
+             recover_pending_transactions will finish it: {error}"
+        ))
     }
 
     /// Publish a stage that carries only preconditions.
