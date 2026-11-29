@@ -76,6 +76,13 @@ pub use pins::{
     read_pinned_keys, release_event_keys, PinEvidence, PinnedKey,
 };
 
+#[path = "server_key_pending.rs"]
+mod pending;
+pub use pending::{
+    prune_expired_pending, read_pending_origins, read_pending_payloads, read_pending_totals,
+    PendingOrigin, PendingPayload,
+};
+
 /// How firmly a key is bound to its origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyTier {
@@ -223,6 +230,17 @@ pub struct KeyLimits {
     /// [`pin_event_keys_with_evidence`] never declines a payload that a new pin
     /// needs.
     pub signed_payloads: usize,
+    /// Most declined signed payloads kept pending per origin. A declined
+    /// payload that does not fit is reported as [`KeyIssueKind::PayloadNotStored`].
+    pub pending_per_origin: usize,
+    /// Most pending bytes kept per origin. A declined payload that does not fit
+    /// is reported as [`KeyIssueKind::PayloadNotStored`].
+    pub pending_bytes_per_origin: usize,
+    /// Most pending bytes kept across all origins. A declined payload that does
+    /// not fit is reported as [`KeyIssueKind::PayloadNotStored`].
+    pub pending_bytes_total: usize,
+    /// How long a pending response is kept before it is pruned.
+    pub pending_max_age_ms: u64,
 }
 
 impl Default for KeyLimits {
@@ -233,6 +251,10 @@ impl Default for KeyLimits {
             retired_retained: 3_000,
             digest_cap: 30_000,
             signed_payloads: 3_000,
+            pending_per_origin: 16,
+            pending_bytes_per_origin: 4 * 1024 * 1024,
+            pending_bytes_total: 256 * 1024 * 1024,
+            pending_max_age_ms: 7 * 24 * 60 * 60 * 1_000,
         }
     }
 }
@@ -295,8 +317,13 @@ pub enum KeyIssueKind {
     EvictedCorroborated,
     /// The signed payload was not added to the history, which has no room for
     /// it under [`KeyLimits::signed_payloads`]. The key records were still
-    /// merged. Its [`KeyIssue::key_id`] is empty.
+    /// merged. Its [`KeyIssue::key_id`] is empty. A copy is kept pending under
+    /// [`KeyLimits::pending_per_origin`] so a later pin can recover it.
     PayloadDeclined,
+    /// The signed payload was neither retained nor kept pending: the history
+    /// is full and the pending limits refuse another copy. The key records
+    /// were still merged. Its [`KeyIssue::key_id`] is empty.
+    PayloadNotStored,
 }
 
 /// One [`KeyIssueKind`] and the key id it concerns.
@@ -1234,11 +1261,30 @@ fn stage_signed_payload(
     // Observed evidence cannot be pruned, and releasing pins can leave more of
     // it than the limit allows. Decline the new payload instead of failing the
     // key update, and leave the history untouched: rows that only this payload
-    // would have superseded must stay.
+    // would have superseded must stay. Keep a pending copy in this transaction
+    // so a later pin can still prove a body only this payload presented.
     if keep.len() > limit {
+        // The stored row merges this payload's observations with any already
+        // held for the same digest, so the pending copy keeps all of them.
+        let pending_record = rows
+            .iter()
+            .find(|(_, id, _)| *id == node)
+            .map_or_else(|| incoming.clone(), |(_, _, record)| record.clone());
+        let stored = pending::stage_declined_payload(
+            db,
+            tx,
+            origin,
+            update.now_ms,
+            &pending_record,
+            &update.limits,
+        )?;
         return Ok(Some(KeyIssue {
             key_id: Vec::new(),
-            kind: KeyIssueKind::PayloadDeclined,
+            kind: if stored {
+                KeyIssueKind::PayloadDeclined
+            } else {
+                KeyIssueKind::PayloadNotStored
+            },
         }));
     }
 

@@ -1027,11 +1027,17 @@ fn pinned_payloads_are_exempt_and_releasing_them_never_blocks_updates() {
     assert!(declined(&merged));
     assert_eq!(stored(), 3);
     assert_eq!(bound(&db, "ed25519:d").key, b"DDDD");
-    // A body whose payload was declined has no evidence to pin.
-    assert!(matches!(
-        pin_event_keys(&db, b"$two", &[pin("ed25519:d", b"DDDD")]),
-        Err(StorageError::NotFound(_))
-    ));
+    // A body whose payload was declined is recovered from the pending copy.
+    pin_event_keys(&db, b"$two", &[pin("ed25519:d", b"DDDD")]).unwrap();
+    assert_eq!(stored(), 4);
+    assert!(read_pending_payloads(
+        db.server_info(),
+        b"o",
+        50,
+        KeyLimits::default().pending_max_age_ms
+    )
+    .unwrap()
+    .is_empty());
     drop(db);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1048,6 +1054,170 @@ fn publish_limited(db: &Database, key_id: &str, body: &[u8], signed_payloads: us
         ..KeyLimits::default()
     };
     update_server_keys(db, &with_limits(batch, limits)).unwrap()
+}
+
+#[test]
+fn declined_payload_is_pending_until_its_pin_moves_it() {
+    let (db, root) = open("pending-decline");
+    publish_limited(&db, "ed25519:a", b"AAAA", 1);
+    let declined = publish_limited(&db, "ed25519:b", b"BBBB", 1);
+    assert!(declined
+        .issues
+        .iter()
+        .any(|issue| issue.kind == KeyIssueKind::PayloadDeclined));
+
+    let max_age = KeyLimits::default().pending_max_age_ms;
+    let pending = read_pending_payloads(db.server_info(), b"o", 10, max_age).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].record.payload.as_slice(),
+        b"payload for ed25519:b"
+    );
+    let origins = read_pending_origins(db.server_info()).unwrap();
+    assert_eq!(origins.len(), 1);
+    assert_eq!(origins[0].origin, b"o");
+    assert_eq!(origins[0].count, 1);
+    assert_eq!(read_pending_totals(db.server_info()).unwrap().0, 1);
+
+    // The pending copy survives a restart.
+    db.server_info().sync_all().unwrap();
+    drop(db);
+    let db = Database::open(root.clone()).unwrap();
+    assert_eq!(
+        read_pending_payloads(db.server_info(), b"o", 10, max_age)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let wanted = [pin("ed25519:b", b"BBBB")];
+    pin_event_keys(&db, b"$one", &wanted).unwrap();
+    assert_eq!(
+        read_event_pins(db.server_info(), b"$one").unwrap(),
+        BTreeSet::from(wanted.clone())
+    );
+    assert!(read_pending_payloads(db.server_info(), b"o", 10, max_age)
+        .unwrap()
+        .is_empty());
+    assert!(read_pending_origins(db.server_info()).unwrap().is_empty());
+    assert_eq!(read_pending_totals(db.server_info()).unwrap(), (0, 0));
+    assert!(read_signed_payload_records(db.server_info(), b"o")
+        .unwrap()
+        .iter()
+        .any(|record| record.payload.as_slice() == b"payload for ed25519:b"));
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn pending_copies_are_refused_when_unexpired_ones_fill_the_limit() {
+    let (db, root) = open("pending-full");
+    let publish = |key_id: &str, body: &[u8]| {
+        let keys = [retired(key_id, body, 9_000, 10)];
+        let payload = format!("payload for {key_id}");
+        let mut batch = update("o", KeySighting::Notary, "n", &keys, 10);
+        batch.notary = Some(payload.as_bytes());
+        let limits = KeyLimits {
+            signed_payloads: 1,
+            pending_per_origin: 1,
+            ..KeyLimits::default()
+        };
+        update_server_keys(&db, &with_limits(batch, limits)).unwrap()
+    };
+    assert!(publish("ed25519:a", b"AAAA").issues.is_empty());
+    let declined = publish("ed25519:b", b"BBBB");
+    assert!(declined
+        .issues
+        .iter()
+        .any(|issue| issue.kind == KeyIssueKind::PayloadDeclined));
+    let refused = publish("ed25519:c", b"CCCC");
+    assert!(refused
+        .issues
+        .iter()
+        .any(|issue| issue.kind == KeyIssueKind::PayloadNotStored));
+
+    let max_age = KeyLimits::default().pending_max_age_ms;
+    let pending = read_pending_payloads(db.server_info(), b"o", 10, max_age).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].record.payload.as_slice(),
+        b"payload for ed25519:b"
+    );
+    assert!(matches!(
+        pin_event_keys(&db, b"$c", &[pin("ed25519:c", b"CCCC")]),
+        Err(StorageError::NotFound(_))
+    ));
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn pending_copies_expire_and_are_then_unavailable() {
+    let (db, root) = open("pending-expiry");
+    let max_age = KeyLimits::default().pending_max_age_ms;
+    publish_limited(&db, "ed25519:a", b"AAAA", 1);
+    publish_limited(&db, "ed25519:b", b"BBBB", 1);
+    assert_eq!(
+        read_pending_payloads(db.server_info(), b"o", 10, max_age)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let at = 10_u64.saturating_add(max_age).saturating_add(1);
+    assert_eq!(prune_expired_pending(&db, at, max_age).unwrap(), 1);
+    assert!(read_pending_payloads(db.server_info(), b"o", at, max_age)
+        .unwrap()
+        .is_empty());
+    assert!(read_pending_origins(db.server_info()).unwrap().is_empty());
+    assert_eq!(read_pending_totals(db.server_info()).unwrap(), (0, 0));
+    assert!(matches!(
+        pin_event_keys(&db, b"$late", &[pin("ed25519:b", b"BBBB")]),
+        Err(StorageError::NotFound(_))
+    ));
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn pending_total_limit_refuses_a_copy_without_removing_history() {
+    let (db, root) = open("pending-total");
+    let keys = [retired("ed25519:a", b"AAAA", 9_000, 10)];
+    let mut batch = update("o", KeySighting::Notary, "n", &keys, 10);
+    batch.notary = Some(b"payload for ed25519:a");
+    let limits = KeyLimits {
+        signed_payloads: 1,
+        pending_bytes_total: 1,
+        ..KeyLimits::default()
+    };
+    assert!(update_server_keys(&db, &with_limits(batch, limits))
+        .unwrap()
+        .issues
+        .is_empty());
+    let keys = [retired("ed25519:b", b"BBBB", 9_000, 10)];
+    let mut batch = update("o", KeySighting::Notary, "n", &keys, 20);
+    batch.notary = Some(b"payload for ed25519:b");
+    let refused = update_server_keys(&db, &with_limits(batch, limits)).unwrap();
+    assert!(refused
+        .issues
+        .iter()
+        .any(|issue| issue.kind == KeyIssueKind::PayloadNotStored));
+    let max_age = KeyLimits::default().pending_max_age_ms;
+    assert!(read_pending_payloads(db.server_info(), b"o", 20, max_age)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        read_signed_payload_records(db.server_info(), b"o")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn evidence<'a>(

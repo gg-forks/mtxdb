@@ -240,29 +240,70 @@ fn without_signed_payloads<'a>(
     Ok(missing)
 }
 
+type EvidenceRows = BTreeMap<([u8; 16], [u8; 16]), (u64, SignedPayloadRecord)>;
+
 /// Stage the payloads from `evidence` that the bodies in `missing` need, adding
-/// to any stored copy. Evidence that no body needs is not stored.
+/// to any stored copy. Evidence that no body needs is not stored. When neither
+/// `evidence` nor the retained history holds a body, a pending copy kept from a
+/// declined update is moved into the history and removed.
 ///
 /// [`KeyLimits::signed_payloads`](super::KeyLimits::signed_payloads) does not
 /// apply, since each staged payload is held for a pin, and no stored payload is
 /// pruned here.
 fn stage_evidence(
+    db: &Database,
     tx: &DatabaseTransaction<'_>,
     missing: &[&PinnedKey],
     evidence: &[PinEvidence<'_>],
 ) -> Result<(), StorageError> {
     let mut chosen: Vec<&PinEvidence<'_>> = Vec::new();
+    let mut from_pending: Vec<super::pending::PendingPayload> = Vec::new();
+    let mut removals: Vec<super::pending::PendingRemoval> = Vec::new();
+    let mut consumed: BTreeSet<[u8; 16]> = BTreeSet::new();
     for key in missing {
-        if chosen.iter().any(|offer| offer.carries(key)) {
+        if chosen.iter().any(|offer| offer.carries(key))
+            || from_pending
+                .iter()
+                .any(|payload| payload_carries(&payload.record, key))
+        {
             continue;
         }
-        match evidence.iter().find(|offer| offer.carries(key)) {
-            Some(offer) => chosen.push(offer),
+        if let Some(offer) = evidence.iter().find(|offer| offer.carries(key)) {
+            chosen.push(offer);
+            continue;
+        }
+        match super::pending::take_pending_evidence(
+            db,
+            tx,
+            &key.origin,
+            &key.key_id,
+            key_digest(&key.body),
+            &mut consumed,
+        )? {
+            Some(payload) => {
+                if let Some(removal) =
+                    super::pending::pending_removal(tx, &payload.origin, &payload.record.payload)?
+                {
+                    removals.push(removal);
+                }
+                from_pending.push(payload);
+            }
             None => return Err(StorageError::NotFound(body_node(key)?)),
         }
     }
+    // A payload that an offer supplied may also sit pending; the same response
+    // is about to be retained, so drop the duplicate.
+    let mut discarded: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for offer in &chosen {
+        if !discarded.insert(key_digest(offer.payload)) {
+            continue;
+        }
+        if let Some(removal) = super::pending::pending_removal(tx, offer.origin, offer.payload)? {
+            removals.push(removal);
+        }
+    }
     // Collected first so that each payload row is written once.
-    let mut rows: BTreeMap<([u8; 16], [u8; 16]), (u64, SignedPayloadRecord)> = BTreeMap::new();
+    let mut rows: EvidenceRows = BTreeMap::new();
     for offer in chosen {
         let slot = (
             derive_id(SIGNED_PAYLOADS_DOMAIN, offer.origin),
@@ -274,15 +315,17 @@ fn stage_evidence(
             (offer.sighting == KeySighting::Direct).then_some(offer.received_ms),
             offer.observed,
         );
-        if let Some((timestamp, staged)) = rows.get_mut(&slot) {
-            if staged.payload != record.payload {
-                return Err(payload_collision());
-            }
-            merge_signed_payload_record(staged, &record);
-            *timestamp = (*timestamp).max(offer.received_ms);
-        } else {
-            rows.insert(slot, (offer.received_ms, record));
-        }
+        merge_row(&mut rows, slot, offer.received_ms, record)?;
+    }
+    for payload in from_pending {
+        let slot = (
+            derive_id(SIGNED_PAYLOADS_DOMAIN, &payload.origin),
+            derive_id(
+                SIGNED_PAYLOAD_NODE_DOMAIN,
+                &key_digest(&payload.record.payload),
+            ),
+        );
+        merge_row(&mut rows, slot, payload.received_ms, payload.record)?;
     }
     for ((collection, node), (mut timestamp, mut record)) in rows {
         if let Some(bytes) = read_versioned(tx, collection, node)? {
@@ -298,6 +341,33 @@ fn stage_evidence(
             timestamp = timestamp.max(u64::from_le_bytes(*stored_at));
         }
         put_signed_payload_row(tx, collection, node, timestamp, &record)?;
+    }
+    super::pending::apply_removals(db, tx, &removals)?;
+    Ok(())
+}
+
+fn payload_carries(record: &SignedPayloadRecord, key: &PinnedKey) -> bool {
+    let digest = key_digest(&key.body);
+    record
+        .observations
+        .iter()
+        .any(|observation| observation.key_id == key.key_id && observation.body_digest == digest)
+}
+
+fn merge_row(
+    rows: &mut EvidenceRows,
+    slot: ([u8; 16], [u8; 16]),
+    timestamp: u64,
+    record: SignedPayloadRecord,
+) -> Result<(), StorageError> {
+    if let Some((stored_at, staged)) = rows.get_mut(&slot) {
+        if staged.payload != record.payload {
+            return Err(payload_collision());
+        }
+        merge_signed_payload_record(staged, &record);
+        *stored_at = (*stored_at).max(timestamp);
+    } else {
+        rows.insert(slot, (timestamp, record));
     }
     Ok(())
 }
@@ -503,7 +573,7 @@ pub fn pin_event_keys_with_evidence(
             return Ok(());
         }
         let missing = without_signed_payloads(db, &tx, &added)?;
-        stage_evidence(&tx, &missing, evidence)?;
+        stage_evidence(db, &tx, &missing, evidence)?;
         stage_pins(&tx, event_id, &existing, &added)?;
         tx.commit()
     })
