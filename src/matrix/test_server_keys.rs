@@ -1030,14 +1030,16 @@ fn pinned_payloads_are_exempt_and_releasing_them_never_blocks_updates() {
     // A body whose payload was declined is recovered from the pending copy.
     pin_event_keys(&db, b"$two", &[pin("ed25519:d", b"DDDD")]).unwrap();
     assert_eq!(stored(), 4);
-    assert!(read_pending_payloads(
+    // Only that copy moved; the unpinned one stays pending.
+    let pending = read_pending_payloads(
         db.server_info(),
         b"o",
         50,
-        KeyLimits::default().pending_max_age_ms
+        KeyLimits::default().pending_max_age_ms,
     )
-    .unwrap()
-    .is_empty());
+    .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].record.payload, b"payload for ed25519:c");
     drop(db);
     let _ = std::fs::remove_dir_all(root);
 }
