@@ -537,12 +537,17 @@ pub fn read_notary_payload(
 }
 
 /// Read the bounded history of complete signed payloads for one origin.
-pub fn read_signed_payloads(store: &PackfileStorage, origin: &[u8]) -> Result<Vec<Vec<u8>>, StorageError> {
+pub fn read_signed_payloads(
+    store: &PackfileStorage,
+    origin: &[u8],
+) -> Result<Vec<Vec<u8>>, StorageError> {
     let collection = derive_id(SIGNED_PAYLOADS_DOMAIN, origin);
     let mut payloads = Vec::new();
     for item in store.scan_collection(&collection)? {
         let (_, data) = item?;
-        if data.bytes.len() < 8 { return Err(corrupt("signed key payload")); }
+        if data.bytes.len() < 8 {
+            return Err(corrupt("signed key payload"));
+        }
         payloads.push(data.bytes[8..].to_vec());
     }
     payloads.sort();
@@ -928,8 +933,15 @@ pub fn update_server_keys_with_signed_payload(
     signed_payload: Option<&[u8]>,
 ) -> Result<KeyMerge, StorageError> {
     validate(update)?;
-    if update.observed.is_empty() && update.notary.is_none() && signed_payload.is_none() && !update.snapshot {
-        return Ok(KeyMerge { keys: Vec::new(), issues: Vec::new() });
+    if update.observed.is_empty()
+        && update.notary.is_none()
+        && signed_payload.is_none()
+        && !update.snapshot
+    {
+        return Ok(KeyMerge {
+            keys: Vec::new(),
+            issues: Vec::new(),
+        });
     }
     let collection = origin_keys_collection_id(update.origin);
     let collection_lock = update_lock(&collection);
@@ -998,11 +1010,19 @@ fn stage_signed_payload(
     let mut rows = Vec::new();
     for item in db.server_info().scan_collection(&collection)? {
         let (id, data) = item?;
-        if data.bytes.len() < 8 { return Err(corrupt("signed key payload")); }
+        if data.bytes.len() < 8 {
+            return Err(corrupt("signed key payload"));
+        }
         let (timestamp, body) = data.bytes.split_at(8);
-        let timestamp = u64::from_le_bytes(timestamp.try_into().map_err(|_| corrupt("signed key payload timestamp"))?);
+        let timestamp = u64::from_le_bytes(
+            timestamp
+                .try_into()
+                .map_err(|_| corrupt("signed key payload timestamp"))?,
+        );
         if id == node && body != payload {
-            return Err(StorageError::Collision("signed key payload digest collision".to_owned()));
+            return Err(StorageError::Collision(
+                "signed key payload digest collision".to_owned(),
+            ));
         }
         rows.push((timestamp, id));
     }
@@ -1011,12 +1031,21 @@ fn stage_signed_payload(
         let mut bytes = Vec::with_capacity(payload.len().saturating_add(8));
         bytes.extend_from_slice(&now_ms.to_le_bytes());
         bytes.extend_from_slice(payload);
-        tx.put(SERVER_INFO_POOL, collection, node, &NodeData::new(Bytes::from(bytes)))?;
+        tx.put(
+            SERVER_INFO_POOL,
+            collection,
+            node,
+            &NodeData::new(Bytes::from(bytes)),
+        )?;
         rows.push((now_ms, node));
     }
     rows.sort_unstable();
     let remove_count = rows.len().saturating_sub(MAX_SIGNED_PAYLOADS_PER_ORIGIN);
-    let remove: Vec<_> = rows.into_iter().take(remove_count).map(|(_, id)| id).collect();
+    let remove: Vec<_> = rows
+        .into_iter()
+        .take(remove_count)
+        .map(|(_, id)| id)
+        .collect();
     tx.remove_many(SERVER_INFO_POOL, collection, &remove)?;
     Ok(())
 }

@@ -2077,6 +2077,9 @@ fn pretty_print_payload(bytes: &[u8]) -> Option<Vec<u8>> {
     if let Some(plain) = pretty_json_stream(bytes) {
         return Some(plain);
     }
+    if let Some(reference) = decode_event_reference(bytes) {
+        return Some(reference);
+    }
     if let Some(root) = decode_hamt_root(bytes) {
         return Some(root);
     }
@@ -2097,6 +2100,33 @@ fn pretty_print_payload(bytes: &[u8]) -> Option<Vec<u8>> {
     output.extend_from_slice(&json);
     output.push(b'\n');
     Some(output)
+}
+
+/// Decode the compact event-reference payload: version, event collection ID,
+/// little-endian event-ID length, then the canonical `$event_id` bytes. The
+/// room ID is not stored.
+fn decode_event_reference(bytes: &[u8]) -> Option<Vec<u8>> {
+    const PREFIX_LEN: usize = 1 + 16 + 2;
+    if bytes.len() < PREFIX_LEN || bytes[0] != 1 {
+        return None;
+    }
+    let collection_id: [u8; 16] = bytes[1..17].try_into().ok()?;
+    let event_id_len = usize::from(u16::from_le_bytes([bytes[17], bytes[18]]));
+    if event_id_len != bytes.len().checked_sub(PREFIX_LEN)? {
+        return None;
+    }
+    let event_id = std::str::from_utf8(&bytes[PREFIX_LEN..]).ok()?;
+    if !event_id.starts_with('$') || event_id.bytes().any(|byte| byte.is_ascii_control()) {
+        return None;
+    }
+
+    Some(
+        format!(
+            "// event reference (format_version=1)\ncollection: {}\nevent_id: {event_id}\n",
+            format_id(&collection_id)
+        )
+        .into_bytes(),
+    )
 }
 
 /// Resolve the pool set for commands that can list every independent pool.
