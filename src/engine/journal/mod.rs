@@ -65,21 +65,22 @@ const FH_SLOTS: std::ops::Range<usize> = 28..32;
 const FH_MARKS_AT: usize = 32;
 const POOL_SLOTS: usize = ShardType::ALL.len();
 
-/// Size of the unit a torn write can damage. 4096 matches common 4 KiB
-/// physical sectors (advanced-format disks), which is the usual atomic write unit, though no filesystem or device guarantees it: with 512-byte
-/// spacing both slots and the base header could share one such unit and a
-/// single torn write could reach all three. It costs 12 KiB per segment.
+/// Spacing reserved around each durability mark. The 4KiB spacing isolates
+/// marks from writes confined to a 4KiB region, but neither filesystems nor
+/// devices guarantee that torn writes are limited to that size. This is an
+/// on-disk layout unit, not the host's virtual-memory page size. It costs
+/// 12KiB per segment.
 const MARK_SECTOR_LEN: usize = 4096;
 /// The durability mark lives in two alternating slots, each alone in its own
-/// [`MARK_SECTOR_LEN`] unit after the one that holds the immutable base header. A torn write
-/// of one slot can therefore damage only that slot: never the other slot, and
-/// never the base header, which nothing rewrites after the file is created.
+/// [`MARK_SECTOR_LEN`] region after the immutable base header. Writes confined
+/// to one such region cannot reach the other mark or the base header, which
+/// nothing rewrites after file creation.
 /// Each slot is `generation(8) | durable_len(8) | crc(4)`; an
 /// all-zero slot has never been written and claims nothing.
 const MARK_SLOT_OFFSETS: [usize; 2] = [MARK_SECTOR_LEN, 2 * MARK_SECTOR_LEN];
 const MARK_SLOT_LEN: usize = 20;
-/// Where journal groups begin: after the base header's sector and both mark
-/// sectors. Everything that needs "the end of the header" uses this.
+/// Where journal groups begin: after the base header region and both mark
+/// regions. Everything that needs "the end of the header" uses this.
 const FILE_HEADER_LEN: usize = 3 * MARK_SECTOR_LEN;
 
 // Group header field byte ranges (`GROUP_HEADER_LEN` is the sum of the fields).

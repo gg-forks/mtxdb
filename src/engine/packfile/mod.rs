@@ -29,9 +29,10 @@ pub const MAGIC: [u8; 4] = *b"MTDB";
 pub const VERSION: u8 = 0x01;
 
 /// Total reserved header size in bytes: every shard file's first record
-/// starts at exactly this offset. One 4KiB page — ample collection for the
-/// descriptor fields plus future growth, with no benefit to a larger
-/// reservation (see [`write_header_with_creation_seq`] for the field layout).
+/// starts at exactly this offset. This is a fixed 4KiB on-disk format block,
+/// not a promise that it matches the host's virtual-memory page size. It is
+/// ample for the descriptor fields plus future growth (see
+/// [`write_header_with_creation_seq`] for the field layout).
 pub const HEADER_LEN: usize = 4096;
 
 /// Byte length of a [`PackId`].
