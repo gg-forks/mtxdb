@@ -3381,32 +3381,32 @@ impl PackfileStorage {
         0
     }
 
-    /// Touch one byte from every 4 KiB page of every mapped shard and return
-    /// the number of pages visited.
+    /// Touch one byte at every 4 KiB interval of every mapped shard and return
+    /// the number of samples read. These intervals are not OS memory pages.
     ///
     /// Sequential-mapping control for the cold-page readahead A/B: run it
     /// after [`Self::advise_random_shards`] to check whether suppression
     /// slows access through the same mappings. Diagnostic only; the query
     /// path never calls it.
     #[must_use]
-    pub fn touch_mapped_pages(&self) -> u64 {
-        const PAGE_BYTES: usize = 4096;
-        let mut pages = 0u64;
+    pub fn touch_mapped_samples(&self) -> u64 {
+        const SAMPLE_INTERVAL_BYTES: usize = 4096;
+        let mut samples = 0u64;
         let mut sink = 0u8;
         for (_, shard) in self.shards.all_shards() {
             if let Ok(guard) = shard.mmap() {
                 if let Some(mapping) = guard.as_ref() {
-                    for offset in (0..mapping.len()).step_by(PAGE_BYTES) {
+                    for offset in (0..mapping.len()).step_by(SAMPLE_INTERVAL_BYTES) {
                         if let Some(byte) = mapping.get(offset) {
                             sink ^= *byte;
-                            pages = pages.saturating_add(1);
+                            samples = samples.saturating_add(1);
                         }
                     }
                 }
             }
         }
         std::hint::black_box(sink);
-        pages
+        samples
     }
 
     fn put_mutex(&self, collection_id: &[u8; 16]) -> Arc<parking_lot::Mutex<()>> {

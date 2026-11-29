@@ -306,11 +306,8 @@ jobs:
 
   arm64-64k:
     name: Linux ARM64 real 64 KiB kernel (full-system VM)
-    # Disabled for PR/push: GitHub-hosted ARM runners have no /dev/kvm, so the
-    # full-system 64 KiB guest runs under TCG and is too slow to run routinely.
-    # Run it manually via workflow_dispatch, or move it to a self-hosted 64K
-    # ARM runner before enabling it again.
-    if: github.event_name == 'workflow_dispatch'
+    # Hosted ARM runners have no /dev/kvm, so the full-system 64 KiB guest runs
+    # under TCG. Keep the real-page-size check in the normal platform workflow.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:

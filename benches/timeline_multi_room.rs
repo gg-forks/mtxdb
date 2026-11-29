@@ -1081,11 +1081,11 @@ fn run_mapping_control(db: &Database, root: &Path, mode: &str) {
     evict(root, EvictScope::All).expect("evict before mapping control");
     let before = IoSnapshot::read();
     let started = Instant::now();
-    let pages = db.event_dag().touch_mapped_pages();
+    let samples = db.event_dag().touch_mapped_samples();
     let elapsed = started.elapsed();
     let io = IoSnapshot::read().delta(before);
     println!(
-        "multi_room_seq_mapping advice={mode} pages={pages} walk=first elapsed_us={:.1} majflt={} disk_read_bytes={}",
+        "multi_room_seq_mapping advice={mode} samples={samples} walk=first elapsed_us={:.1} majflt={} disk_read_bytes={}",
         elapsed.as_secs_f64() * 1e6,
         io.majflt,
         io.read_bytes,
