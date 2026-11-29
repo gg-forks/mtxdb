@@ -51,7 +51,6 @@ const OBSERVATION_BATCH_SIZE: usize = 256;
 const UPDATE_LOCK_STRIPES: usize = 64;
 const SIGNED_PAYLOADS_DOMAIN: &[u8] = b"server-key-signed-payloads-v1";
 const SIGNED_PAYLOAD_NODE_DOMAIN: &[u8] = b"server-key-signed-payload-v1";
-const MAX_SIGNED_PAYLOADS_PER_ORIGIN: usize = 3_000;
 const SIGNED_PAYLOAD_METADATA_MAGIC: &[u8; 4] = b"SKH1";
 type PayloadBodyIdentity = (Vec<u8>, [u8; 32]);
 type PayloadRank = (u64, BTreeSet<[u8; 16]>);
@@ -219,6 +218,9 @@ pub struct KeyLimits {
     /// Most digest bindings per origin and bucket; a new key id past it is
     /// refused, never made room for.
     pub digest_cap: usize,
+    /// Most signed payloads kept per origin, not counting those held for pinned
+    /// bodies. A payload that would need more is declined.
+    pub signed_payloads: usize,
 }
 
 impl Default for KeyLimits {
@@ -228,6 +230,7 @@ impl Default for KeyLimits {
             retired_per_response: 3_000,
             retired_retained: 3_000,
             digest_cap: 30_000,
+            signed_payloads: 3_000,
         }
     }
 }
@@ -288,6 +291,10 @@ pub enum KeyIssueKind {
     Evicted,
     /// Like [`Self::Evicted`], but the key was corroborated: the flood signal.
     EvictedCorroborated,
+    /// The signed payload was not added to the history, which has no room for
+    /// it under [`KeyLimits::signed_payloads`]. The key records were still
+    /// merged. Its [`KeyIssue::key_id`] is empty.
+    PayloadDeclined,
 }
 
 /// One [`KeyIssueKind`] and the key id it concerns.
@@ -1172,7 +1179,7 @@ fn stage_signed_payload(
     db: &Database,
     update: &KeyUpdate<'_>,
     payload: &[u8],
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let origin = update.origin;
     let now_ms = update.now_ms;
     let collection = derive_id(SIGNED_PAYLOADS_DOMAIN, origin);
@@ -1218,7 +1225,16 @@ fn stage_signed_payload(
     }
 
     let mut keep = select_signed_payloads_to_keep(&rows);
-    if keep.len() > MAX_SIGNED_PAYLOADS_PER_ORIGIN {
+    // Payloads held for pinned bodies are exempt from the limit. The caller
+    // holds the origin's update lock, as every pin change does.
+    let max = update.limits.signed_payloads;
+    let exempt = if keep.len() > max {
+        payloads_held_for_pins(&rows, &keep, &pinned_identities(db, origin)?)
+    } else {
+        0
+    };
+    let limit = max.saturating_add(exempt);
+    if keep.len() > limit {
         let mut legacy: Vec<_> = rows
             .iter()
             .filter(|(_, id, record)| {
@@ -1230,16 +1246,18 @@ fn stage_signed_payload(
             .collect();
         legacy.sort_unstable();
         for (_, id) in legacy {
-            if keep.len() <= MAX_SIGNED_PAYLOADS_PER_ORIGIN {
+            if keep.len() <= limit {
                 break;
             }
             keep.remove(&id);
         }
     }
-    if keep.len() > MAX_SIGNED_PAYLOADS_PER_ORIGIN {
-        return Err(StorageError::Internal(
-            "retained signing-key evidence exceeds the per-origin payload limit".to_owned(),
-        ));
+    // Observed evidence cannot be pruned, and releasing pins can leave more of
+    // it than the limit allows. Decline the new payload instead of failing the
+    // key update, and leave the history untouched: rows that only this payload
+    // would have superseded must stay.
+    if keep.len() > limit {
+        return Ok(false);
     }
 
     tx.expect_collection_version(SERVER_INFO_POOL, collection, version)?;
@@ -1260,7 +1278,7 @@ fn stage_signed_payload(
             tx.remove(SERVER_INFO_POOL, collection, id)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Read every retained payload for `collection`, rejecting a digest collision
@@ -1294,6 +1312,53 @@ fn read_signed_payload_rows(
     Ok(rows)
 }
 
+/// The `(key id, body digest)` of every body of `origin` that an event pins.
+fn pinned_identities(
+    db: &Database,
+    origin: &[u8],
+) -> Result<BTreeSet<PayloadBodyIdentity>, StorageError> {
+    Ok(read_pinned_keys(db.server_info(), origin)?
+        .into_iter()
+        .map(|key| (key.key_id, key_digest(&key.body)))
+        .collect())
+}
+
+/// The size of one set of kept payloads that holds every pinned body any of
+/// them holds. Payloads are sorted once, by how many pinned bodies each holds,
+/// then taken in that order if they add a body not yet covered. The set may not
+/// be the smallest, so the count can exceed the minimum but never fall below it.
+fn payloads_held_for_pins(
+    rows: &[(u64, [u8; 16], SignedPayloadRecord)],
+    keep: &BTreeSet<[u8; 16]>,
+    pinned: &BTreeSet<PayloadBodyIdentity>,
+) -> usize {
+    let mut holders: Vec<BTreeSet<PayloadBodyIdentity>> = rows
+        .iter()
+        .filter(|(_, id, _)| keep.contains(id))
+        .map(|(_, _, record)| {
+            record
+                .observations
+                .iter()
+                .map(|observation| (observation.key_id.clone(), observation.body_digest))
+                .filter(|identity| pinned.contains(identity))
+                .collect::<BTreeSet<_>>()
+        })
+        .filter(|held| !held.is_empty())
+        .collect();
+    holders.sort_by_key(|held| std::cmp::Reverse(held.len()));
+    let mut covered = BTreeSet::new();
+    let mut count = 0_usize;
+    for held in holders {
+        if !held.is_subset(&covered) {
+            covered.extend(held);
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Which payloads to keep. Every `(key id, body)` that any row records an
+/// observation of stays held by at least one kept row; pins rely on this.
 fn select_signed_payloads_to_keep(
     rows: &[(u64, [u8; 16], SignedPayloadRecord)],
 ) -> BTreeSet<[u8; 16]> {
@@ -1546,10 +1611,7 @@ fn try_update(
         }
     }
     // The caller holds the origin's update lock, as every pin change does.
-    let pinned = read_pinned_keys(db.server_info(), update.origin)?
-        .into_iter()
-        .map(|key| (key.key_id, key_digest(&key.body)))
-        .collect();
+    let pinned = pinned_identities(db, update.origin)?;
     issues.extend(retire_and_evict(&mut current, &seen, update, &pinned));
     for (id, key) in &current {
         if stored.get(id) != Some(key) {
@@ -1560,7 +1622,12 @@ fn try_update(
         put_notary_payload(&tx, update.origin, payload)?;
     }
     if let Some(payload) = signed_payload {
-        stage_signed_payload(&tx, db, update, payload)?;
+        if !stage_signed_payload(&tx, db, update, payload)? {
+            issues.push(KeyIssue {
+                key_id: Vec::new(),
+                kind: KeyIssueKind::PayloadDeclined,
+            });
+        }
     }
     tx.commit()?;
     Ok(KeyMerge {

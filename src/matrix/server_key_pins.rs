@@ -26,10 +26,10 @@
 
 use super::{
     corrupt, derive_id, key_digest, load, lock_stripe, origin_key_record_id,
-    origin_keys_collection_id, push_field, put_server_key, retry_transient_update, take_field,
-    BTreeMap, BTreeSet, Bytes, Database, DatabaseTransaction, LazyLock, Mutex, NodeData,
-    PackfileStorage, StorageEngine, StorageError, MAX_KEY_ID_BYTES, SERVER_INFO_POOL, UPDATE_LOCKS,
-    UPDATE_LOCK_STRIPES,
+    origin_keys_collection_id, push_field, put_server_key, read_signed_payload_records,
+    retry_transient_update, take_field, BTreeMap, BTreeSet, Bytes, Database, DatabaseTransaction,
+    LazyLock, Mutex, NodeData, PackfileStorage, StorageEngine, StorageError, MAX_KEY_ID_BYTES,
+    SERVER_INFO_POOL, UPDATE_LOCKS, UPDATE_LOCK_STRIPES,
 };
 
 const PIN_BODIES_DOMAIN: &[u8] = b"server-key-pin-bodies-v1";
@@ -181,6 +181,38 @@ fn put_bytes(
     Ok(())
 }
 
+/// Fail unless every body in `keys` is already pinned or is recorded by a
+/// retained signed payload of its origin.
+fn require_signed_payloads(
+    db: &Database,
+    tx: &DatabaseTransaction<'_>,
+    keys: &[&PinnedKey],
+) -> Result<(), StorageError> {
+    // A pinned body passed this check and its payload has been retained since,
+    // so only a body's first pin needs to read the origin's payloads.
+    let mut unproven: BTreeMap<&[u8], Vec<&PinnedKey>> = BTreeMap::new();
+    for &key in keys {
+        if read_versioned(tx, bodies_collection(&key.origin), body_node(key)?)?.is_none() {
+            unproven.entry(&key.origin).or_default().push(key);
+        }
+    }
+    for (origin, keys) in unproven {
+        let payloads = read_signed_payload_records(db.server_info(), origin)?;
+        for key in keys {
+            let digest = key_digest(&key.body);
+            let held = payloads.iter().any(|payload| {
+                payload.observations.iter().any(|observation| {
+                    observation.key_id == key.key_id && observation.body_digest == digest
+                })
+            });
+            if !held {
+                return Err(StorageError::NotFound(body_node(key)?));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The bodies `event_id` pins; empty if it pins none.
 ///
 /// # Errors
@@ -231,14 +263,17 @@ pub fn read_pinned_keys(
 /// id. If it is the bound body and its bytes were evicted, they are restored.
 /// Repeating a call writes nothing.
 ///
-/// Signed payloads are not touched, and a pin does not check that one holds the
-/// body. Payload retention keeps one for each key id and body it has recorded
-/// observations for, but does not consult pins, so it gives no such guarantee
-/// for a payload stored without observations.
+/// A body can only be pinned once a retained signed payload records an
+/// observation of it; payload retention then always keeps such a payload.
+/// A payload stored without observations does not count. Submitting it again
+/// with an update records them. The payload's signature is the caller's to
+/// check, as for any stored payload.
 ///
 /// # Errors
-/// Returns an error if an argument is empty, a key id is too long, or the
-/// records cannot be read or committed. The caller must then not treat the
+/// Returns [`StorageError::NotFound`], pinning nothing, if no signed payload
+/// holds one of the bodies. Also returns an error if an argument is empty, a
+/// key id is too long, or the records cannot be read or committed. The caller
+/// must then not treat the
 /// event as protected.
 pub fn pin_event_keys(
     db: &Database,
@@ -274,6 +309,7 @@ pub fn pin_event_keys(
         if added.is_empty() {
             return Ok(());
         }
+        require_signed_payloads(db, &tx, &added)?;
         let mut restored = BTreeSet::new();
         for key in &added {
             let bodies = bodies_collection(&key.origin);

@@ -819,7 +819,9 @@ fn evictions(db: &Database, keys: &[ObservedKey], retained: usize, now_ms: u64) 
         retired_retained: retained,
         ..KeyLimits::default()
     };
-    let batch = update("o", KeySighting::Direct, "d", keys, now_ms);
+    let payload = format!("{keys:?} at {now_ms}");
+    let mut batch = update("o", KeySighting::Direct, "d", keys, now_ms);
+    batch.notary = Some(payload.as_bytes());
     let mut evicted: Vec<_> = update_server_keys(db, &with_limits(batch, limits))
         .unwrap()
         .issues
@@ -834,6 +836,12 @@ fn evictions(db: &Database, keys: &[ObservedKey], retained: usize, now_ms: u64) 
         .collect();
     evicted.sort();
     evicted
+}
+
+/// Store a signed payload listing `body` under `key_id` as retired.
+fn attest(db: &Database, key_id: &str, body: &[u8], now_ms: u64) {
+    let keys = [retired(key_id, body, 9_000, 10)];
+    evictions(db, &keys, 3_000, now_ms);
 }
 
 fn bound(db: &Database, key_id: &str) -> ServerKey {
@@ -921,6 +929,7 @@ fn a_body_other_than_the_bound_one_can_be_pinned() {
     let (db, root) = open("pin-alternate");
     let a = [retired("ed25519:a", b"AAAA", 9_000, 10)];
     assert!(evictions(&db, &a, 1, 20).is_empty());
+    attest(&db, "ed25519:a", b"XXXX", 30);
     pin_event_keys(&db, b"$one", &[pin("ed25519:a", b"XXXX")]).unwrap();
     assert_eq!(
         read_pinned_keys(db.server_info(), b"o").unwrap(),
@@ -939,11 +948,134 @@ fn a_body_other_than_the_bound_one_can_be_pinned() {
 }
 
 #[test]
+fn a_body_without_a_signed_payload_cannot_be_pinned() {
+    let (db, root) = open("pin-no-payload");
+    // Bound, but merged without any payload.
+    let a = [retired("ed25519:a", b"AAAA", 9_000, 10)];
+    merge(&db, &update("o", KeySighting::Direct, "d", &a, 20)).unwrap();
+    let keys = [pin("ed25519:a", b"AAAA")];
+    assert!(matches!(
+        pin_event_keys(&db, b"$one", &keys),
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(read_pinned_keys(db.server_info(), b"o").unwrap().is_empty());
+    assert!(read_pinned_event_ids(db.server_info()).unwrap().is_empty());
+
+    // One body with a payload and one without pins neither.
+    attest(&db, "ed25519:a", b"AAAA", 30);
+    let both = [pin("ed25519:a", b"AAAA"), pin("ed25519:a", b"XXXX")];
+    assert!(pin_event_keys(&db, b"$one", &both).is_err());
+    assert!(read_pinned_keys(db.server_info(), b"o").unwrap().is_empty());
+
+    pin_event_keys(&db, b"$one", &keys).unwrap();
+    // Newer payloads that leave the body out must not drop its evidence.
+    for n in 0..5 {
+        let newer = [observed("ed25519:b", b"BBBB", 10_000 + n)];
+        evictions(&db, &newer, 3_000, 100 + n);
+    }
+    let digest = key_digest(b"AAAA");
+    assert!(read_signed_payload_records(db.server_info(), b"o")
+        .unwrap()
+        .iter()
+        .any(|record| record
+            .observations
+            .iter()
+            .any(|observation| observation.body_digest == digest)));
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn pinned_payloads_are_exempt_and_releasing_them_never_blocks_updates() {
+    let (db, root) = open("pin-payload-limit");
+    let limits = KeyLimits {
+        signed_payloads: 2,
+        ..KeyLimits::default()
+    };
+    // Each payload is the only holder of its own key, so none can be pruned.
+    let publish = |key_id: &str, body: &[u8], now_ms: u64| {
+        let keys = [retired(key_id, body, 9_000, now_ms)];
+        let payload = format!("payload for {key_id}");
+        let mut batch = update("o", KeySighting::Notary, "n", &keys, now_ms);
+        batch.notary = Some(payload.as_bytes());
+        update_server_keys(&db, &with_limits(batch, limits)).unwrap()
+    };
+    let declined = |merge: &KeyMerge| {
+        merge
+            .issues
+            .iter()
+            .any(|issue| issue.kind == KeyIssueKind::PayloadDeclined)
+    };
+    let stored = || {
+        read_signed_payload_records(db.server_info(), b"o")
+            .unwrap()
+            .len()
+    };
+
+    assert!(!declined(&publish("ed25519:p", b"PPPP", 10)));
+    pin_event_keys(&db, b"$one", &[pin("ed25519:p", b"PPPP")]).unwrap();
+    assert!(!declined(&publish("ed25519:a", b"AAAA", 20)));
+    // Over the limit of two only because of the pinned payload.
+    assert!(!declined(&publish("ed25519:b", b"BBBB", 30)));
+    assert_eq!(stored(), 3);
+    assert!(declined(&publish("ed25519:c", b"CCCC", 40)));
+    assert_eq!(stored(), 3);
+
+    release_event_keys(&db, b"$one").unwrap();
+    // Three payloads now exceed the limit, but the key still merges.
+    let merged = publish("ed25519:d", b"DDDD", 50);
+    assert!(declined(&merged));
+    assert_eq!(stored(), 3);
+    assert_eq!(bound(&db, "ed25519:d").key, b"DDDD");
+    // A body whose payload was declined has no evidence to pin.
+    assert!(matches!(
+        pin_event_keys(&db, b"$two", &[pin("ed25519:d", b"DDDD")]),
+        Err(StorageError::NotFound(_))
+    ));
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn payloads_held_for_pins_count_a_shared_payload_once() {
+    let row = |id: u8, bodies: &[&str]| {
+        let record = SignedPayloadRecord {
+            payload: vec![id],
+            sighting: KeySighting::Notary,
+            direct_seen_ms: None,
+            valid_until_ts: 0,
+            observations: bodies
+                .iter()
+                .map(|body| SignedPayloadObservation {
+                    key_id: body.as_bytes().to_vec(),
+                    body_digest: key_digest(body.as_bytes()),
+                    valid_until_ts: Some(1),
+                    expired_ts: None,
+                })
+                .collect(),
+        };
+        (0_u64, [id; 16], record)
+    };
+    let identity = |body: &str| (body.as_bytes().to_vec(), key_digest(body.as_bytes()));
+    let rows = [
+        row(1, &["a"]),
+        row(2, &["a", "b"]),
+        row(3, &["c"]),
+        row(4, &["unpinned"]),
+    ];
+    let keep: BTreeSet<[u8; 16]> = rows.iter().map(|(_, id, _)| *id).collect();
+    let pinned = ["a", "b", "c"].into_iter().map(identity).collect();
+    assert_eq!(payloads_held_for_pins(&rows, &keep, &pinned), 2);
+    assert_eq!(payloads_held_for_pins(&rows, &keep, &BTreeSet::new()), 0);
+}
+
+#[test]
 fn every_body_published_under_one_key_id_is_pinned_independently() {
     let (db, root) = open("pin-reused-id");
     let bodies: Vec<Vec<u8>> = (0..10u8).map(|n| vec![n + 1; 4]).collect();
     for (n, body) in bodies.iter().enumerate() {
         let event_id = format!("$event{n}");
+        attest(&db, "ed25519:a", body, 100 + n as u64);
         pin_event_keys(&db, event_id.as_bytes(), &[pin("ed25519:a", body)]).unwrap();
     }
     let held = |db: &Database| -> Vec<Vec<u8>> {
