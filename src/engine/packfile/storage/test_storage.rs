@@ -16645,3 +16645,304 @@ fn omitted_index_collection_keeps_packs_fences_and_shard_retention() {
         "saved version {version} is below the committed LSN {k2_lsn}"
     );
 }
+
+/// The shard directory sidecar is best-effort. Losing it must not let shard
+/// retirement delete the packs of a collection that has no index.
+#[test]
+fn an_omitted_collection_survives_retirement_without_the_shard_sidecar() {
+    let dir = test_dir("omitted_retire_without_sidecar");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xD8; 16];
+    let other = [0x72; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    {
+        let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+        store
+            .put(&other, &distinct_id(1), &omitted_value(9))
+            .unwrap();
+        for n in 0..300 {
+            store
+                .put(&collection, &omitted_filler_key(n), &omitted_value(7))
+                .unwrap();
+        }
+        store.sync_all().unwrap();
+    }
+    let _ = fs::remove_file(dir.join("shard_collections.bin"));
+
+    let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+    assert!(store.collection_exists(&collection));
+    store
+        .put(&other, &distinct_id(2), &omitted_value(9))
+        .unwrap();
+    store
+        .repack_collection_reachable(&other, |_, _| Vec::new())
+        .unwrap();
+    for n in 0..300 {
+        assert!(
+            store
+                .get(&collection, &omitted_filler_key(n))
+                .unwrap()
+                .is_some(),
+            "record {n} was lost to shard retirement"
+        );
+    }
+}
+
+/// An open that does not name the omitted collection would trust a checkpoint
+/// that lacks it, so it is refused rather than reporting the data absent.
+#[test]
+fn reopening_without_the_omitted_setting_is_refused() {
+    let dir = test_dir("omitted_setting_required");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xD9; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    {
+        let store = open_omitted(&dir, &omitted, None);
+        store
+            .put(&collection, &distinct_id(5), &omitted_value(7))
+            .unwrap();
+        store.sync_all().unwrap();
+    }
+    for error in [
+        PackfileStorage::open(dir.clone()).err(),
+        PackfileStorage::open_read_only(dir.clone()).err(),
+    ] {
+        assert_eq!(
+            error.expect("the open must be refused").kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    let store = open_omitted(&dir, &omitted, None);
+    assert!(store.get(&collection, &distinct_id(5)).unwrap().is_some());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bounded_pack_rebuild_matches_an_independent_full_scan() {
+    use crate::journal::JournalCoordinator;
+
+    let dir = test_dir("bounded_pack_rebuild");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let pack_dir = dir.join("packs");
+    let run_dir = dir.join("bounded-run");
+    let expected_dir = dir.join("expected-run");
+    let wal = dir.join("wal.bin");
+    let collection = [0xC3; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let max_shard_bytes = Some(64 * 1024);
+
+    let value = |byte: u8| NodeData::new(bytes::Bytes::from(vec![byte; 8]));
+    let key = |index: u32| {
+        let mut id = [0u8; 16];
+        id[0] = 0x20;
+        id[8..12].copy_from_slice(&index.to_le_bytes());
+        id[15] = 0x9D;
+        id
+    };
+    let resize = 5_000u32;
+
+    {
+        let (journal, scan) = Journal::open_shared(&wal).unwrap();
+        let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+        let store = PackfileStorage::open_with_omitted_index_collections(
+            pack_dir.clone(),
+            max_shard_bytes,
+            omitted.clone(),
+        )
+        .unwrap();
+        store
+            .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
+            .unwrap();
+
+        // A generation that the recreate below must fence out entirely.
+        store
+            .put(&collection, &key(u32::MAX), &value(0xEE))
+            .unwrap();
+        store.delete_collection(&collection).unwrap();
+
+        for index in 0..resize {
+            store.put(&collection, &key(index), &value(1)).unwrap();
+        }
+        for index in (0..resize).step_by(7) {
+            store.put(&collection, &key(index), &value(2)).unwrap();
+        }
+        for index in (0..resize).step_by(11) {
+            store.remove(&collection, &key(index)).unwrap();
+        }
+        assert!(store.collections_read().get(&collection).is_none());
+        store
+            .repack_collection_reachable(&collection, |_, _| Vec::new())
+            .unwrap();
+        // Repack cleared the dirty flag before the journal barrier advanced.
+        // One final write makes the sync persist coverage and versions.
+        store.put(&collection, &key(0), &value(2)).unwrap();
+        store.sync_all().unwrap();
+    }
+
+    // Reopen without the retained log, as after reclamation, and add one
+    // unjournaled frame whose LSN is 0.
+    fs::remove_file(&wal).unwrap();
+    let legacy = key(u32::MAX - 1);
+    let store = PackfileStorage::open_with_omitted_index_collections(
+        pack_dir.clone(),
+        max_shard_bytes,
+        omitted.clone(),
+    )
+    .unwrap();
+    store
+        .put_internal(&collection, &legacy, &value(3), None)
+        .unwrap();
+    store.sync_all().unwrap();
+
+    let bounded = store
+        .rebuild_run_store_with_budget(collection, 8, &run_dir, 32 * 1024)
+        .unwrap();
+    let expected = rebuild_test_run_from_pack_frames(&store, collection, &expected_dir);
+    let reopened = crate::index::run_store::RunStore::open(&run_dir, collection, 8).unwrap();
+
+    let bounded_live: std::collections::BTreeMap<_, _> = bounded
+        .iter_live()
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    let expected_live: std::collections::BTreeMap<_, _> = expected
+        .iter_live()
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    let reopened_live: std::collections::BTreeMap<_, _> = reopened
+        .iter_live()
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    assert_eq!(bounded_live.len(), expected_live.len());
+    assert_eq!(
+        bounded_live, expected_live,
+        "live values match the full scan"
+    );
+    assert_eq!(reopened_live, expected_live, "the run reopens from disk");
+
+    let mut checked = 0usize;
+    for id in expected_live.keys() {
+        let bounded_record = bounded.get(id).unwrap().expect("live key");
+        let expected_record = expected.get(id).unwrap().expect("live key");
+        assert_eq!(bounded_record, expected_record, "record for {id:?}");
+        checked = checked.saturating_add(1);
+    }
+    assert_eq!(
+        checked,
+        resize as usize - 455 + 2,
+        "5k minus removals, plus the re-added key and legacy frame"
+    );
+    assert!(
+        bounded.get(&legacy).unwrap().unwrap().lsn == 0,
+        "a frame without an LSN stays at version 0"
+    );
+    assert!(
+        bounded.get(&key(u32::MAX)).unwrap().is_none(),
+        "fenced generation"
+    );
+    assert_eq!(bounded.coverage_lsn(), store.durable_coverage());
+    assert!(
+        std::fs::read_dir(&run_dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("compact-rebuild-")),
+        "the rebuild chunks are removed after a successful rebuild"
+    );
+}
+
+#[test]
+fn omitted_put_many_is_one_journal_group() {
+    use crate::journal::JournalCoordinator;
+
+    let dir = test_dir("omitted_put_many_group");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let pack_dir = dir.join("packs");
+    let wal = dir.join("wal.bin");
+    let collection = [0xB4; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let (journal, scan) = Journal::open_shared(&wal).unwrap();
+    let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+    let store =
+        PackfileStorage::open_with_omitted_index_collections(pack_dir, None, omitted.clone())
+            .unwrap();
+    store
+        .enable_shared_journal(coordinator, crate::layout::ShardType::State)
+        .unwrap();
+
+    let entries: Vec<_> = (0..8u8)
+        .map(|byte| {
+            (
+                distinct_id(byte.saturating_add(120)),
+                NodeData::new(bytes::Bytes::from(vec![byte; 8])),
+            )
+        })
+        .collect();
+    assert_eq!(
+        store.put_many(&collection, &entries).unwrap(),
+        entries.len()
+    );
+
+    let lsns: Vec<u64> = entries
+        .iter()
+        .map(|(id, _)| {
+            store
+                .record_last_write_lsn(&collection, id)
+                .unwrap()
+                .expect("a journaled frame carries its group LSN")
+        })
+        .collect();
+    assert!(
+        lsns.windows(2).all(|pair| pair[0] == pair[1]),
+        "one batch must share one published group: {lsns:?}"
+    );
+    assert!(lsns[0] > 0);
+}
+
+#[test]
+fn omitted_reads_survive_concurrent_repack() {
+    let dir = test_dir("omitted_read_repack_race");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let pack_dir = dir.join("packs");
+    let collection = [0xA9; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let store = PackfileStorage::open_with_omitted_index_collections(
+        pack_dir,
+        Some(16 * 1024),
+        omitted.clone(),
+    )
+    .unwrap();
+    let keys: Vec<_> = (0..200u32)
+        .map(|index| {
+            let mut key = omitted_filler_key(index);
+            key[15] = 0x11;
+            key
+        })
+        .collect();
+    for key in &keys {
+        store.put(&collection, key, &omitted_value(0x77)).unwrap();
+    }
+    store.sync_all().unwrap();
+
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            for _ in 0..20 {
+                for key in &keys {
+                    assert_eq!(
+                        store.get(&collection, key).unwrap().unwrap().bytes.as_ref(),
+                        omitted_value(0x77).bytes.as_ref(),
+                        "a repack must not hide a live value"
+                    );
+                }
+            }
+        });
+        for _ in 0..4 {
+            store
+                .repack_collection_reachable(&collection, |_, _| Vec::new())
+                .unwrap();
+        }
+        reader.join().unwrap();
+    });
+}

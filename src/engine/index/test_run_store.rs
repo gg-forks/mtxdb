@@ -1466,3 +1466,22 @@ fn a_rebuild_keeps_version_zero_and_rejects_a_repeated_key() {
     ));
     assert_eq!(read(&store, 1), Some(20), "the first state is unchanged");
 }
+
+#[test]
+fn open_removes_interrupted_rebuild_chunks_and_orphan_runs() {
+    let temp = TempDir::new();
+    let dir = temp.store();
+    let store = RunStore::create(&dir, COLLECTION, 8).unwrap();
+    drop(store);
+    fs::write(dir.join("compact-rebuild-0.tmp"), b"partial chunk").unwrap();
+    let orphan_run = run_path(&dir, 1);
+    fs::write(&orphan_run, b"orphan run").unwrap();
+    let temp_manifest = manifest_path(&dir, 1).with_extension("tmp");
+    fs::write(&temp_manifest, b"partial manifest").unwrap();
+
+    let reopened = RunStore::open(&dir, COLLECTION, 8).unwrap();
+    assert_eq!(reopened.run_count(), 0);
+    assert!(!dir.join("compact-rebuild-0.tmp").exists());
+    assert!(!orphan_run.exists());
+    assert!(!temp_manifest.exists());
+}

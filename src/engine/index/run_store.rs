@@ -54,6 +54,13 @@ const MAX_COMPACTION_RUNS: usize = 8;
 const COMPACTION_SIZE_RATIO: u64 = 4;
 const SMALL_STORE_ENTRIES: u64 = 4_096;
 
+/// Where a rebuilt run and its manifest generation belong.
+struct RunPublication {
+    run_number: u64,
+    generation: u64,
+    delete_floor_lsn: u64,
+}
+
 /// Why a store operation failed.
 #[derive(Debug)]
 pub enum RunStoreError {
@@ -567,6 +574,146 @@ impl RunStore {
             sync_dir(parent)?;
         }
         Ok(Self::assemble(dir, manifest, Vec::new(), false))
+    }
+
+    /// Create a store from a single already-sorted stream, publishing one run.
+    ///
+    /// `push` receives the run writer and must add entries in strictly
+    /// increasing id order. No memtable is populated: the returned store is
+    /// immediately readable from its published run.
+    ///
+    /// # Errors
+    /// Returns [`RunStoreError::NotEmpty`], a run error from `push`, or an I/O
+    /// error.
+    pub(crate) fn create_from_stream(
+        dir: &Path,
+        collection_id: [u8; 16],
+        value_len: u16,
+        covered_lsn: u64,
+        expected_entries: u64,
+        push: impl FnOnce(&mut SortedRunWriter) -> Result<(), RunStoreError>,
+    ) -> Result<Self, RunStoreError> {
+        if value_len == 0 || value_len > MAX_VALUE_LEN {
+            return Err(RunStoreError::Corrupt("manifest parameters"));
+        }
+        fs::create_dir_all(dir)?;
+        if file_names(dir)?.iter().any(|name| !is_own_temp(name)) {
+            return Err(RunStoreError::NotEmpty);
+        }
+        Self::publish_single_run(
+            dir,
+            collection_id,
+            value_len,
+            covered_lsn,
+            &RunPublication {
+                run_number: 1,
+                generation: 1,
+                delete_floor_lsn: 0,
+            },
+            expected_entries,
+            push,
+        )
+    }
+
+    /// Replace every run with one rebuilt run, publishing a new manifest
+    /// atomically.
+    ///
+    /// The new run is written under the current manifest's `next_run` number,
+    /// then `manifest-(generation+1)` names only it. Until that manifest is
+    /// durable the old one is authoritative; afterwards the old runs are
+    /// orphaned and cleaned on the next open. A missing directory starts a new
+    /// store instead.
+    ///
+    /// # Errors
+    /// Returns a collection/value mismatch, a run error from `push`, or an I/O
+    /// error.
+    pub(crate) fn replace_with_stream(
+        dir: &Path,
+        collection_id: [u8; 16],
+        value_len: u16,
+        covered_lsn: u64,
+        expected_entries: u64,
+        push: impl FnOnce(&mut SortedRunWriter) -> Result<(), RunStoreError>,
+    ) -> Result<Self, RunStoreError> {
+        let names = file_names(dir)?;
+        let Some(generation) = newest_manifest(&names) else {
+            return Self::create_from_stream(
+                dir,
+                collection_id,
+                value_len,
+                covered_lsn,
+                expected_entries,
+                push,
+            );
+        };
+        let old = Manifest::decode(&fs::read(manifest_path(dir, generation))?)?;
+        if old.generation != generation {
+            return Err(RunStoreError::Corrupt(
+                "manifest generation differs from its name",
+            ));
+        }
+        if old.collection_id != collection_id {
+            return Err(RunStoreError::Mismatch("collection id"));
+        }
+        if old.value_len != value_len {
+            return Err(RunStoreError::Mismatch("value length"));
+        }
+        Self::publish_single_run(
+            dir,
+            collection_id,
+            value_len,
+            covered_lsn,
+            &RunPublication {
+                run_number: old.next_run,
+                generation: generation.saturating_add(1),
+                delete_floor_lsn: old.delete_floor_lsn,
+            },
+            expected_entries,
+            push,
+        )
+    }
+
+    fn publish_single_run(
+        dir: &Path,
+        collection_id: [u8; 16],
+        value_len: u16,
+        covered_lsn: u64,
+        publication: &RunPublication,
+        expected_entries: u64,
+        push: impl FnOnce(&mut SortedRunWriter) -> Result<(), RunStoreError>,
+    ) -> Result<Self, RunStoreError> {
+        let run_number = publication.run_number;
+        let generation = publication.generation;
+        let delete_floor_lsn = publication.delete_floor_lsn;
+        let path = run_path(dir, run_number);
+        let mut writer =
+            SortedRunWriter::create(&path, collection_id, value_len, expected_entries)?;
+        push(&mut writer)?;
+        let summary = writer.finish()?;
+        let mut runs = Vec::new();
+        let mut manifest = Manifest {
+            collection_id,
+            value_len,
+            generation,
+            covered_lsn,
+            delete_floor_lsn,
+            next_run: run_number,
+            runs: Vec::new(),
+        };
+        if let Some(summary) = summary {
+            let run = Arc::new(SortedRun::open(&path)?);
+            debug_assert_eq!(
+                run.entry_count(),
+                summary.entry_count,
+                "the published run summary matches the reopened run"
+            );
+            manifest.runs.push(RunRow::describe(run_number, &run));
+            manifest.next_run = run_number.saturating_add(1);
+            runs.push(run);
+        }
+        sync_dir(dir)?;
+        write_manifest(dir, &manifest)?;
+        Ok(Self::assemble(dir, manifest, runs, false))
     }
 
     fn assemble(

@@ -13,11 +13,11 @@ use crate::shard::ShardPool;
 use crate::storage::StorageError;
 
 use super::{
-    persisted_collection_order, CollectionScanOutput, DeltaLogState, IndexTables, OpenPath,
-    OpenTimings, OperationTimings, PackfileStorage, ReadPlanPolicy, ReloadMode, ScanInsertConfig,
-    StreamingOpenScan, SwizzleFn, SyncDiagnostics, SyncTotals, DEFAULT_CACHE_CAPACITY,
-    DEFAULT_DELTA_FSYNC_BUDGET_BYTES, DEFAULT_PACK_FSYNC_BUDGET_BYTES,
-    DEFAULT_REPACK_THRESHOLD_ENTRIES,
+    persisted_collection_order, read_persisted_shard_collections, CollectionScanOutput,
+    DeltaLogState, IndexTables, OpenPath, OpenTimings, OperationTimings, PackfileStorage,
+    ReadPlanPolicy, ReloadMode, ScanInsertConfig, StreamingOpenScan, SwizzleFn, SyncDiagnostics,
+    SyncTotals, DEFAULT_CACHE_CAPACITY, DEFAULT_DELTA_FSYNC_BUDGET_BYTES,
+    DEFAULT_PACK_FSYNC_BUDGET_BYTES, DEFAULT_REPACK_THRESHOLD_ENTRIES,
 };
 
 impl PackfileStorage {
@@ -400,6 +400,65 @@ impl PackfileStorage {
         )
     }
 
+    /// Record which collections this store leaves out of its index, and refuse
+    /// an open that does not name all of them. A checkpoint written without
+    /// such a collection would otherwise make it look absent.
+    ///
+    /// The record is durable before the handle can write.
+    fn require_omitted_setting(
+        base_dir: &Path,
+        configured: &HashSet<[u8; 16]>,
+        writable: bool,
+    ) -> Result<bool, std::io::Error> {
+        let path = base_dir.join("index.omitted");
+        let saved = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let chunks = saved.chunks_exact(16);
+        let saved_ids: Vec<[u8; 16]> = chunks
+            .clone()
+            .map(|id| {
+                let mut id_bytes = [0u8; 16];
+                id_bytes.copy_from_slice(id);
+                id_bytes
+            })
+            .collect();
+        let saved_set: HashSet<[u8; 16]> = saved_ids.iter().copied().collect();
+        // A duplicate entry could match the configured length while hiding a
+        // newly omitted collection, so compare the actual set.
+        if !chunks.remainder().is_empty()
+            || saved_set.len() != saved_ids.len()
+            || !saved_set.is_subset(configured)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} is damaged or names a collection this open does not leave out of its index",
+                    path.display()
+                ),
+            ));
+        }
+        if saved_set == *configured {
+            return Ok(false);
+        }
+        if !writable {
+            // The caller cannot record the wider set, so it must not trust a
+            // checkpoint that predates it.
+            return Ok(true);
+        }
+        let mut ids: Vec<_> = configured.iter().copied().collect();
+        ids.sort_unstable();
+        crate::shard::create_dir_all_durable(base_dir)?;
+        let temp = path.with_extension("omitted.tmp");
+        fs::write(&temp, ids.concat())?;
+        fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
+        fs::rename(&temp, &path)?;
+        crate::shard::sync_directory(base_dir)?;
+        Ok(true)
+    }
+
     /// Open with collections whose packs are authoritative and whose in-memory
     /// index must not be built. The set is fixed for the handle's lifetime.
     ///
@@ -565,6 +624,9 @@ impl PackfileStorage {
             .map(|(id, shard)| (id, shard.pack_id, shard.path.clone(), shard.file_len()))
             .collect();
 
+        let omitted_setting_changed =
+            Self::require_omitted_setting(&base_dir, &omitted_index_collections, writable)?;
+
         // A checkpoint from the previous session's last sync lets us skip the
         // rescan and index rebuild entirely. It is only trusted when every
         // pack on disk still matches the fingerprint it was written against.
@@ -606,19 +668,38 @@ impl PackfileStorage {
             ));
         }
         timings.metadata_load = metadata_started.elapsed();
-        let checkpoint = Self::checkpoint_scan_out(
-            &base_dir,
-            cache_capacity,
-            cache_budget.as_ref(),
-            &shards,
-            &open_shards,
-            &deleted_collections,
-            writable,
-            ReloadMode::Strict,
-            index_config,
-            &omitted_index_collections,
-            &mut timings,
-        );
+        // A checkpoint holds nothing for an index-less collection, and the
+        // shard directory sidecar is best-effort. A pack scan is guaranteed to
+        // find every pack such a collection still needs, but it is only needed
+        // when the sidecar cannot be trusted for this pack set or the omitted
+        // setting just changed. Missing one lets shard retirement delete live
+        // data.
+        let sidecar_current = !omitted_index_collections.is_empty()
+            && !omitted_setting_changed
+            && read_persisted_shard_collections(&base_dir).is_some_and(|directory| {
+                let packs: Vec<(PackId, u64)> = open_shards
+                    .iter()
+                    .map(|(_, pack_id, _, file_len)| (*pack_id, *file_len))
+                    .collect();
+                directory.fingerprint == crate::index::checkpoint::pack_fingerprint(&packs)
+            });
+        let checkpoint = if omitted_index_collections.is_empty() || sidecar_current {
+            Self::checkpoint_scan_out(
+                &base_dir,
+                cache_capacity,
+                cache_budget.as_ref(),
+                &shards,
+                &open_shards,
+                &deleted_collections,
+                writable,
+                ReloadMode::Strict,
+                index_config,
+                &omitted_index_collections,
+                &mut timings,
+            )
+        } else {
+            None
+        };
         if let Some((scan_out, collection_order, delta_state, checkpoint_covered)) = checkpoint {
             timings.path = OpenPath::Checkpoint;
             let assemble_started = std::time::Instant::now();

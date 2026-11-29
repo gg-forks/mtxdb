@@ -9,12 +9,13 @@
 //! The pool does not use this yet.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
+use super::{packfile, PackfileStorage};
 use crate::index::run_store::{CompactionOutcome, RunStore, RunStoreError};
 use crate::index::sorted_run::{RunOp, RunRecord};
 use crate::journal::{JournalCoordinator, Mutation};
@@ -280,3 +281,410 @@ impl RunBinding {
 #[cfg(test)]
 #[path = "test_runs.rs"]
 mod tests;
+
+/// Hard memory budget for one in-memory rebuild chunk. Skew cannot grow a
+/// chunk past this: it is flushed as a sorted, deduplicated temp run.
+const REBUILD_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+/// Prefix of the sorted chunks a rebuild leaves in the run directory. The
+/// store's open path treats these as its own stale temporary files.
+const REBUILD_TEMP_PREFIX: &str = "compact-rebuild-";
+const REBUILD_RECORD_HEADER: usize = 16 + 8 + 8 + 1;
+
+#[derive(Clone)]
+struct RebuildEntry {
+    id: [u8; 16],
+    seq: u64,
+    lsn: u64,
+    op: RunOp,
+}
+
+impl RebuildEntry {
+    fn memory_bytes(&self) -> usize {
+        let value = match &self.op {
+            RunOp::Put(value) => value.len(),
+            RunOp::Delete => 0,
+        };
+        std::mem::size_of::<Self>().saturating_add(value)
+    }
+}
+
+fn read_exact_or_eof(reader: &mut impl std::io::Read, buf: &mut [u8]) -> io::Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) if filled == 0 => return Ok(false),
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(read) => filled = filled.saturating_add(read),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+fn read_rebuild_record(
+    reader: &mut impl std::io::Read,
+    value_len: usize,
+) -> io::Result<Option<RebuildEntry>> {
+    let mut header = [0u8; REBUILD_RECORD_HEADER];
+    if !read_exact_or_eof(reader, &mut header)? {
+        return Ok(None);
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&header[..16]);
+    let mut seq = [0u8; 8];
+    seq.copy_from_slice(&header[16..24]);
+    let mut lsn = [0u8; 8];
+    lsn.copy_from_slice(&header[24..32]);
+    let mut value = vec![0u8; value_len];
+    reader.read_exact(&mut value)?;
+    let op = match header[32] {
+        0 => RunOp::Put(value),
+        1 => RunOp::Delete,
+        _ => return Err(io::Error::from(io::ErrorKind::InvalidData)),
+    };
+    Ok(Some(RebuildEntry {
+        id,
+        seq: u64::from_le_bytes(seq),
+        lsn: u64::from_le_bytes(lsn),
+        op,
+    }))
+}
+
+fn write_rebuild_record(
+    writer: &mut impl std::io::Write,
+    entry: &RebuildEntry,
+    value_len: usize,
+) -> io::Result<()> {
+    writer.write_all(&entry.id)?;
+    writer.write_all(&entry.seq.to_le_bytes())?;
+    writer.write_all(&entry.lsn.to_le_bytes())?;
+    match &entry.op {
+        RunOp::Put(value) => {
+            writer.write_all(&[0])?;
+            writer.write_all(value)?;
+        }
+        RunOp::Delete => {
+            writer.write_all(&[1])?;
+            let zeros = vec![0u8; value_len];
+            writer.write_all(&zeros)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sort a chunk by physical scan order within each key and keep only the newest
+/// frame per key. `seq` records that order independently of `lsn`, so an
+/// unjournaled frame (`lsn == 0`) still wins when it was written later.
+fn dedup_rebuild_chunk(entries: &mut Vec<RebuildEntry>) {
+    entries.sort_unstable_by(|left, right| {
+        left.id
+            .cmp(&right.id)
+            .then_with(|| left.seq.cmp(&right.seq))
+    });
+    let mut write = 0;
+    for read in 1..entries.len() {
+        if entries[write].id == entries[read].id {
+            entries[write] = entries[read].clone();
+        } else {
+            write = write.saturating_add(1);
+            if write != read {
+                entries.swap(write, read);
+            }
+        }
+    }
+    if !entries.is_empty() {
+        entries.truncate(write.saturating_add(1));
+    }
+}
+
+fn write_rebuild_chunk(
+    dest: &Path,
+    number: u64,
+    entries: &mut Vec<RebuildEntry>,
+    value_len: usize,
+) -> Result<PathBuf, StorageError> {
+    dedup_rebuild_chunk(entries);
+    let path = dest.join(format!("{REBUILD_TEMP_PREFIX}{number}.tmp"));
+    let mut writer = std::io::BufWriter::new(fs::File::create(&path).map_err(StorageError::Io)?);
+    for entry in entries.iter() {
+        write_rebuild_record(&mut writer, entry, value_len).map_err(StorageError::Io)?;
+    }
+    writer.flush().map_err(StorageError::Io)?;
+    drop(writer);
+    entries.clear();
+    Ok(path)
+}
+
+impl PackfileStorage {
+    /// Rebuild a run store from the collection's authoritative pack frames
+    /// under a hard memory ceiling.
+    ///
+    /// Frames are accumulated into a chunk with a fixed byte budget. A full
+    /// chunk is sorted by `(id, physical scan order)`, deduplicated, and
+    /// spilled; the final chunk either streams directly (one chunk) or feeds a
+    /// k-way merge into one run. Skew affects chunk count, never peak memory.
+    ///
+    /// The run directory is replaced by publishing a new manifest: a crash
+    /// leaves either the old manifest or the new one authoritative, and its
+    /// temporary chunks are removed by the store's normal open cleanup.
+    pub(crate) fn rebuild_run_store_from_packs(
+        &self,
+        collection_id: [u8; 16],
+        value_len: u16,
+        dest: &Path,
+    ) -> Result<RunStore, StorageError> {
+        self.rebuild_run_store_with_budget(collection_id, value_len, dest, REBUILD_CHUNK_BYTES)
+    }
+
+    pub(crate) fn rebuild_run_store_with_budget(
+        &self,
+        collection_id: [u8; 16],
+        value_len: u16,
+        dest: &Path,
+        chunk_budget_bytes: usize,
+    ) -> Result<RunStore, StorageError> {
+        let value_len_usize = usize::from(value_len);
+        let boundary = self.durable_coverage();
+        fs::create_dir_all(dest).map_err(StorageError::Io)?;
+
+        if self.is_deleted_collection(&collection_id) {
+            return RunStore::replace_with_stream(
+                dest,
+                collection_id,
+                value_len,
+                boundary,
+                0,
+                |_| Ok(()),
+            )
+            .map_err(store_error);
+        }
+
+        let mut spill = RebuildSpill::new(dest, value_len_usize, chunk_budget_bytes);
+        let floor = self.collection_generation_floor(&collection_id);
+        let verify = self.shards.checksum_policy().verifies_reads();
+        let mut shards = self.shards.all_shards();
+        shards.sort_by_key(|(slot, shard)| (shard.creation_seq, *slot));
+        let mut seq = 0u64;
+        for (_, shard) in shards {
+            if !shard.is_current.load(Ordering::Acquire) {
+                continue;
+            }
+            if floor.is_some_and(|floor| shard.creation_seq < floor) {
+                continue;
+            }
+            let file = shard.open_data_file().map_err(StorageError::Io)?;
+            let mut scanner =
+                packfile::scan_packfile_iter_from_file(file, false).map_err(StorageError::Io)?;
+            while let Some(entry) = scanner.next_with_removal() {
+                let entry = entry.map_err(StorageError::Io)?;
+                if entry.collection_id != collection_id {
+                    continue;
+                }
+                let record = self.read_at(&shard, entry.offset, verify)?;
+                let lsn = record
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.last_write_lsn)
+                    .unwrap_or(0);
+                if lsn > boundary {
+                    return Err(StorageError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "frame LSN {lsn} is above the pack scan boundary {boundary}; refusing to publish run coverage the packs cannot support"
+                        ),
+                    )));
+                }
+                let op = if entry.removed {
+                    RunOp::Delete
+                } else {
+                    if record.data.len() != value_len_usize {
+                        return Err(store_error(RunStoreError::Run(
+                            crate::index::sorted_run::SortedRunError::ValueLength {
+                                expected: value_len_usize,
+                                actual: record.data.len(),
+                            },
+                        )));
+                    }
+                    RunOp::Put(record.data.to_vec())
+                };
+                seq = seq.saturating_add(1);
+                spill.push(RebuildEntry {
+                    id: entry.hash,
+                    seq,
+                    lsn,
+                    op,
+                })?;
+            }
+        }
+
+        let (chunk_paths, chunk_entries, mut entries) = spill.finish()?;
+        if chunk_paths.is_empty() {
+            return finish_single_rebuild_chunk(
+                &mut entries,
+                dest,
+                collection_id,
+                value_len,
+                boundary,
+            );
+        }
+
+        let result = RunStore::replace_with_stream(
+            dest,
+            collection_id,
+            value_len,
+            boundary,
+            chunk_entries,
+            |run| merge_rebuild_chunks(run, &chunk_paths, value_len_usize),
+        )
+        .map_err(store_error);
+        remove_rebuild_chunks(&chunk_paths);
+        result
+    }
+}
+
+fn finish_single_rebuild_chunk(
+    entries: &mut Vec<RebuildEntry>,
+    dest: &Path,
+    collection_id: [u8; 16],
+    value_len: u16,
+    boundary: u64,
+) -> Result<RunStore, StorageError> {
+    dedup_rebuild_chunk(entries);
+    let expected = entries.len() as u64;
+    RunStore::replace_with_stream(dest, collection_id, value_len, boundary, expected, |run| {
+        for entry in entries.iter() {
+            push_rebuild_entry(run, entry)?;
+        }
+        Ok(())
+    })
+    .map_err(store_error)
+}
+
+/// Sorted, deduplicated chunks and the in-memory tail of one rebuild.
+struct RebuildSpill {
+    dest: PathBuf,
+    value_len: usize,
+    chunk_budget_bytes: usize,
+    chunk_paths: Vec<PathBuf>,
+    chunk_entries: u64,
+    entries: Vec<RebuildEntry>,
+    entries_bytes: usize,
+    next_chunk: u64,
+}
+
+impl RebuildSpill {
+    fn new(dest: &Path, value_len: usize, chunk_budget_bytes: usize) -> Self {
+        Self {
+            dest: dest.to_path_buf(),
+            value_len,
+            chunk_budget_bytes,
+            chunk_paths: Vec::new(),
+            chunk_entries: 0,
+            entries: Vec::new(),
+            entries_bytes: 0,
+            next_chunk: 0,
+        }
+    }
+
+    fn push(&mut self, entry: RebuildEntry) -> Result<(), StorageError> {
+        self.entries_bytes = self.entries_bytes.saturating_add(entry.memory_bytes());
+        self.entries.push(entry);
+        if self.entries_bytes >= self.chunk_budget_bytes && !self.entries.is_empty() {
+            self.flush_chunk()?;
+        }
+        Ok(())
+    }
+
+    fn flush_chunk(&mut self) -> Result<(), StorageError> {
+        self.chunk_entries = self.chunk_entries.saturating_add(self.entries.len() as u64);
+        self.chunk_paths.push(write_rebuild_chunk(
+            &self.dest,
+            self.next_chunk,
+            &mut self.entries,
+            self.value_len,
+        )?);
+        self.next_chunk = self.next_chunk.saturating_add(1);
+        self.entries_bytes = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(Vec<PathBuf>, u64, Vec<RebuildEntry>), StorageError> {
+        if self.chunk_paths.is_empty() {
+            return Ok((self.chunk_paths, self.chunk_entries, self.entries));
+        }
+        if !self.entries.is_empty() {
+            self.flush_chunk()?;
+        }
+        Ok((self.chunk_paths, self.chunk_entries, Vec::new()))
+    }
+}
+
+fn merge_rebuild_chunks(
+    run: &mut crate::index::sorted_run::SortedRunWriter,
+    chunk_paths: &[PathBuf],
+    value_len: usize,
+) -> Result<(), RunStoreError> {
+    let mut readers = chunk_paths
+        .iter()
+        .map(|path| {
+            fs::File::open(path)
+                .map(std::io::BufReader::new)
+                .map_err(RunStoreError::Io)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut current: Vec<Option<RebuildEntry>> = vec![None; readers.len()];
+    let mut heap = std::collections::BinaryHeap::new();
+    for (index, reader) in readers.iter_mut().enumerate() {
+        if let Some(entry) = read_rebuild_record(reader, value_len).map_err(RunStoreError::Io)? {
+            heap.push(std::cmp::Reverse((entry.id, entry.seq, index)));
+            current[index] = Some(entry);
+        }
+    }
+    let mut pending: Option<RebuildEntry> = None;
+    while let Some(std::cmp::Reverse((_, _, index))) = heap.pop() {
+        let entry = current[index]
+            .take()
+            .expect("a heap key always names a loaded chunk entry");
+        if let Some(next) =
+            read_rebuild_record(&mut readers[index], value_len).map_err(RunStoreError::Io)?
+        {
+            heap.push(std::cmp::Reverse((next.id, next.seq, index)));
+            current[index] = Some(next);
+        }
+        match &pending {
+            Some(previous) if previous.id == entry.id => {
+                pending = Some(entry);
+            }
+            Some(previous) => {
+                push_rebuild_entry(run, previous)?;
+                pending = Some(entry);
+            }
+            None => pending = Some(entry),
+        }
+    }
+    if let Some(last) = pending {
+        push_rebuild_entry(run, &last)?;
+    }
+    Ok(())
+}
+
+fn push_rebuild_entry(
+    run: &mut crate::index::sorted_run::SortedRunWriter,
+    entry: &RebuildEntry,
+) -> Result<(), RunStoreError> {
+    run.push(&crate::index::sorted_run::RunEntry {
+        id: entry.id,
+        record: RunRecord {
+            lsn: entry.lsn,
+            op: entry.op.clone(),
+        },
+    })
+    .map_err(RunStoreError::from)
+}
+
+fn remove_rebuild_chunks(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+}

@@ -4705,12 +4705,9 @@ impl PackfileStorage {
     ) -> Result<Option<u64>, StorageError> {
         let gen_guard = self.generation(collection_id);
         if gen_guard.is_none() && self.omits_collection_index(collection_id) {
-            let Some((slot, offset, _)) = self.newest_omitted_frame(collection_id, id)? else {
+            let Some((shard, offset, _)) = self.newest_omitted_frame(collection_id, id)? else {
                 return Ok(None);
             };
-            let shard = self.shards.get_shard(slot).ok_or_else(|| {
-                StorageError::Corrupt(format!("version lookup references missing shard {slot}"))
-            })?;
             let record = self.read_at(
                 &shard,
                 offset,
@@ -5770,26 +5767,59 @@ impl PackfileStorage {
         metadatas: Option<&[Option<FrameMetadata>]>,
     ) -> Result<usize, StorageError> {
         self.prepare_recreated_collection(collection_id)?;
-        let mut written: usize = 0;
+        let payload_bytes = entries.iter().fold(0_usize, |total, (_, data)| {
+            total
+                .saturating_add(data.bytes.len())
+                .saturating_add(TXN_STAGE_PUT_OVERHEAD_BYTES)
+        });
+        let batch =
+            if self.journaling_active() && payload_bytes <= PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES {
+                let mutations: Vec<_> = entries
+                    .iter()
+                    .map(|(id, data)| JournalMutation::Put {
+                        collection_id: *collection_id,
+                        node_id: *id,
+                        payload: data.bytes.to_vec(),
+                    })
+                    .collect();
+                self.publish_mutations(&mutations)?
+            } else {
+                None
+            };
+        let batch_lsn = batch.as_ref().map(|published| published.last_lsn);
         for (index, (id, data)) in entries.iter().enumerate() {
             let metadata = metadatas
                 .and_then(|metadatas| metadatas.get(index))
                 .cloned()
                 .flatten();
-            let (slot, _offset, disk_bytes, published) =
-                self.append_put_record(collection_id, id, data, metadata)?;
+            let (slot, disk_bytes, published) = if batch.is_some() {
+                let record = Record {
+                    collection_id: *collection_id,
+                    hash: *id,
+                    data: data.bytes.clone(),
+                    metadata: Self::stamp_last_write_lsn(metadata, batch_lsn),
+                };
+                let (slot, _offset, disk_bytes) = self.shards.put_record_with_len(&record)?;
+                (slot, disk_bytes, None)
+            } else {
+                let (slot, _offset, disk_bytes, published) =
+                    self.append_put_record(collection_id, id, data, metadata)?;
+                (slot, disk_bytes, published)
+            };
             let pack_id = self.pack_id_for_slot(slot)?;
             self.record_new_shard_collection(pack_id, collection_id, disk_bytes);
-            self.note_published_materialized(published);
-            written = written.saturating_add(1);
+            if batch.is_none() {
+                self.note_published_materialized(published);
+            }
         }
+        self.note_published_materialized(batch);
         // The first successful frame starts the new generation; only a
         // preceding delete sets this marker, so later writes are unaffected.
         self.clear_deleted_collection(collection_id)?;
         // Packs changed even though no index did: the next sync must still
         // persist coverage and this collection's version floor.
         self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
-        Ok(written)
+        Ok(entries.len())
     }
 
     fn put_many_internal_locked(
@@ -6030,39 +6060,63 @@ impl PackfileStorage {
 
 impl PackfileStorage {
     /// Newest physical frame for a key in a pack-authoritative collection.
-    /// Returns `(slot, offset, removed)` or `None` when the key has no frame in
-    /// the current generation.
+    /// Returns the shard handle that owns it, its offset, and whether it is a
+    /// removal marker.
+    ///
+    /// Open pack files before scanning them: a concurrent repack may retire a
+    /// shard between listing the pool and opening it, so retry once against the
+    /// new shard set. Handles already open stay readable after retirement.
     fn newest_omitted_frame(
         &self,
         collection_id: &[u8; 16],
         id: &NodeId,
-    ) -> Result<Option<(u16, u64, bool)>, StorageError> {
+    ) -> Result<Option<(Arc<Shard>, u64, bool)>, StorageError> {
         if self.is_deleted_collection(collection_id) {
             return Ok(None);
         }
         let floor = self.collection_generation_floor(collection_id);
-        let mut best: Option<(u32, u64, u16, bool)> = None;
-        let verify = self.shards.checksum_policy().verifies_reads();
-        for (slot, shard) in self.shards.all_shards() {
-            if floor.is_some_and(|floor| shard.creation_seq < floor) {
-                continue;
-            }
-            for entry in
-                shard.scan_data_path(|path| packfile::scan_packfile_with_removal(path, verify))?
-            {
-                if entry.collection_id != *collection_id || entry.hash != *id {
+        for attempt in 0..2 {
+            let mut best: Option<(u32, u64, Arc<Shard>, bool)> = None;
+            let mut saw_missing = false;
+            for (_slot, shard) in self.shards.all_shards() {
+                if floor.is_some_and(|floor| shard.creation_seq < floor) {
                     continue;
                 }
-                let position = (shard.creation_seq, entry.offset);
-                if best
-                    .as_ref()
-                    .is_none_or(|(seq, offset, _, _)| position >= (*seq, *offset))
-                {
-                    best = Some((shard.creation_seq, entry.offset, slot, entry.removed));
+                let file = match shard.open_data_file() {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        saw_missing = true;
+                        continue;
+                    }
+                    Err(error) => return Err(StorageError::Io(error)),
+                };
+                let mut scanner = packfile::scan_packfile_iter_from_file(file, false)
+                    .map_err(StorageError::Io)?;
+                while let Some(entry) = scanner.next_with_removal() {
+                    let entry = entry.map_err(StorageError::Io)?;
+                    if entry.collection_id != *collection_id || entry.hash != *id {
+                        continue;
+                    }
+                    let position = (shard.creation_seq, entry.offset);
+                    if best
+                        .as_ref()
+                        .is_none_or(|(seq, offset, _, _)| position >= (*seq, *offset))
+                    {
+                        best = Some((
+                            shard.creation_seq,
+                            entry.offset,
+                            Arc::clone(&shard),
+                            entry.removed,
+                        ));
+                    }
                 }
             }
+            if saw_missing && attempt == 0 {
+                continue;
+            }
+            return Ok(best.map(|(_, offset, shard, removed)| (shard, offset, removed)));
         }
-        Ok(best.map(|(_, offset, slot, removed)| (slot, offset, removed)))
+        Ok(None)
     }
 
     /// Point read for a collection with no in-memory index. The pack frame is
@@ -6073,15 +6127,12 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         id: &NodeId,
     ) -> Result<Option<NodeData>, StorageError> {
-        let Some((slot, offset, removed)) = self.newest_omitted_frame(collection_id, id)? else {
+        let Some((shard, offset, removed)) = self.newest_omitted_frame(collection_id, id)? else {
             return Ok(None);
         };
         if removed {
             return Ok(None);
         }
-        let shard = self.shards.get_shard(slot).ok_or_else(|| {
-            StorageError::Corrupt(format!("read references missing shard {slot}"))
-        })?;
         let record = self.read_at(
             &shard,
             offset,

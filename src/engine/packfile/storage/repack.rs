@@ -1375,10 +1375,12 @@ impl PackfileStorage {
         let mut collections_to_lock: Vec<[u8; 16]> = self
             .collections_read()
             .keys()
+            .chain(self.omitted_index_collections.iter())
             .filter(|id| *id != held_collection)
             .copied()
             .collect();
         collections_to_lock.sort_unstable();
+        collections_to_lock.dedup();
 
         // Acquire all other collections' put_mutexes. The sorted order prevents
         // deadlocks; the held collection is skipped (parking_lot is non-reentrant).
@@ -1395,8 +1397,14 @@ impl PackfileStorage {
     /// This takes every collection lock itself, unlike [`Self::retire_empty_shards`]
     /// which is called while one particular collection lock is already held.
     pub(super) fn retire_empty_shards_after_batch(&self) {
-        let mut collection_ids: Vec<[u8; 16]> = self.collections_read().keys().copied().collect();
+        let mut collection_ids: Vec<[u8; 16]> = self
+            .collections_read()
+            .keys()
+            .chain(self.omitted_index_collections.iter())
+            .copied()
+            .collect();
         collection_ids.sort_unstable();
+        collection_ids.dedup();
         let mutexes: Vec<_> = collection_ids.iter().map(|id| self.put_mutex(id)).collect();
         let _guards: Vec<_> = mutexes.iter().map(|mutex| mutex.lock()).collect();
         self.retire_empty_shards_locked();
