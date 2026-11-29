@@ -72,8 +72,8 @@ fn update_lock(collection: &[u8; 16]) -> &'static Mutex<()> {
 #[path = "server_key_pins.rs"]
 mod pins;
 pub use pins::{
-    pin_event_keys, read_event_pins, read_pinned_event_ids, read_pinned_keys, release_event_keys,
-    PinnedKey,
+    pin_event_keys, pin_event_keys_with_evidence, read_event_pins, read_pinned_event_ids,
+    read_pinned_keys, release_event_keys, PinEvidence, PinnedKey,
 };
 
 /// How firmly a key is bound to its origin.
@@ -219,7 +219,9 @@ pub struct KeyLimits {
     /// refused, never made room for.
     pub digest_cap: usize,
     /// Most signed payloads kept per origin, not counting those held for pinned
-    /// bodies. A payload that would need more is declined.
+    /// bodies. An update declines a payload that would need more.
+    /// [`pin_event_keys_with_evidence`] never declines a payload that a new pin
+    /// needs.
     pub signed_payloads: usize,
 }
 
@@ -1193,30 +1195,7 @@ fn stage_signed_payload(
         .max();
     let direct_seen_ms = (update.sighting == KeySighting::Direct)
         .then(|| newest_direct_seen_ms.map_or(now_ms, |seen| now_ms.max(seen.saturating_add(1))));
-    let incoming = SignedPayloadRecord {
-        payload: payload.to_vec(),
-        sighting: update.sighting,
-        direct_seen_ms,
-        valid_until_ts: update
-            .observed
-            .iter()
-            .map(|observed| observed.valid_until_ts)
-            .max()
-            .unwrap_or_default(),
-        observations: update
-            .observed
-            .iter()
-            .map(|observed| SignedPayloadObservation {
-                key_id: observed.key_id.clone(),
-                body_digest: key_digest(&observed.key),
-                valid_until_ts: observed
-                    .expired_ts
-                    .is_none()
-                    .then_some(observed.valid_until_ts),
-                expired_ts: observed.expired_ts,
-            })
-            .collect(),
-    };
+    let incoming = signed_payload_record(payload, update.sighting, direct_seen_ms, update.observed);
     if let Some((timestamp, _, existing)) = rows.iter_mut().find(|(_, id, _)| *id == node) {
         merge_signed_payload_record(existing, &incoming);
         *timestamp = now_ms;
@@ -1267,21 +1246,63 @@ fn stage_signed_payload(
     for (timestamp, id, record) in rows {
         if keep.contains(&id) {
             if id == node {
-                let mut bytes = Vec::with_capacity(record.payload.len().saturating_add(128));
-                bytes.extend_from_slice(&timestamp.to_le_bytes());
-                bytes.extend_from_slice(&encode_signed_payload_record(&record)?);
-                tx.put(
-                    SERVER_INFO_POOL,
-                    collection,
-                    id,
-                    &NodeData::new(Bytes::from(bytes)),
-                )?;
+                put_signed_payload_row(tx, collection, id, timestamp, &record)?;
             }
         } else {
             tx.remove(SERVER_INFO_POOL, collection, id)?;
         }
     }
     Ok(None)
+}
+
+/// The history record of `payload`, which presented the keys in `observed`.
+fn signed_payload_record(
+    payload: &[u8],
+    sighting: KeySighting,
+    direct_seen_ms: Option<u64>,
+    observed: &[ObservedKey],
+) -> SignedPayloadRecord {
+    SignedPayloadRecord {
+        payload: payload.to_vec(),
+        sighting,
+        direct_seen_ms,
+        valid_until_ts: observed
+            .iter()
+            .map(|observed| observed.valid_until_ts)
+            .max()
+            .unwrap_or_default(),
+        observations: observed
+            .iter()
+            .map(|observed| SignedPayloadObservation {
+                key_id: observed.key_id.clone(),
+                body_digest: key_digest(&observed.key),
+                valid_until_ts: observed
+                    .expired_ts
+                    .is_none()
+                    .then_some(observed.valid_until_ts),
+                expired_ts: observed.expired_ts,
+            })
+            .collect(),
+    }
+}
+
+fn put_signed_payload_row(
+    tx: &DatabaseTransaction<'_>,
+    collection: [u8; 16],
+    node: [u8; 16],
+    timestamp: u64,
+    record: &SignedPayloadRecord,
+) -> Result<(), StorageError> {
+    let mut bytes = Vec::with_capacity(record.payload.len().saturating_add(128));
+    bytes.extend_from_slice(&timestamp.to_le_bytes());
+    bytes.extend_from_slice(&encode_signed_payload_record(record)?);
+    tx.put(
+        SERVER_INFO_POOL,
+        collection,
+        node,
+        &NodeData::new(Bytes::from(bytes)),
+    )?;
+    Ok(())
 }
 
 /// Read every retained payload for `collection`, rejecting a digest collision

@@ -1036,6 +1036,181 @@ fn pinned_payloads_are_exempt_and_releasing_them_never_blocks_updates() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Publish `key_id` as a retired key in a Notary payload named after it, with
+/// room for `signed_payloads` payloads.
+fn publish_limited(db: &Database, key_id: &str, body: &[u8], signed_payloads: usize) -> KeyMerge {
+    let keys = [retired(key_id, body, 9_000, 10)];
+    let payload = format!("payload for {key_id}");
+    let mut batch = update("o", KeySighting::Notary, "n", &keys, 10);
+    batch.notary = Some(payload.as_bytes());
+    let limits = KeyLimits {
+        signed_payloads,
+        ..KeyLimits::default()
+    };
+    update_server_keys(db, &with_limits(batch, limits)).unwrap()
+}
+
+fn evidence<'a>(
+    payload: &'a [u8],
+    sighting: KeySighting,
+    received_ms: u64,
+    observed: &'a [ObservedKey],
+) -> PinEvidence<'a> {
+    PinEvidence {
+        origin: b"o",
+        sighting,
+        received_ms,
+        payload,
+        observed,
+    }
+}
+
+fn payload_count(db: &Database) -> usize {
+    read_signed_payload_records(db.server_info(), b"o")
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn evidence_is_admitted_with_its_pin_when_the_history_is_full() {
+    let (db, root) = open("pin-evidence-full");
+    publish_limited(&db, "ed25519:a", b"AAAA", 1);
+    let declined = publish_limited(&db, "ed25519:b", b"BBBB", 1);
+    assert!(declined
+        .issues
+        .iter()
+        .any(|issue| issue.kind == KeyIssueKind::PayloadDeclined));
+    let keys = [retired("ed25519:b", b"BBBB", 9_000, 10)];
+    let offered = [evidence(
+        b"payload for ed25519:b",
+        KeySighting::Notary,
+        10,
+        &keys,
+    )];
+    let wanted = [pin("ed25519:b", b"BBBB")];
+    pin_event_keys_with_evidence(&db, b"$one", &wanted, &offered).unwrap();
+    pin_event_keys_with_evidence(&db, b"$one", &wanted, &offered).unwrap();
+    // Nothing was removed to make room, and the repeat added nothing.
+    assert_eq!(payload_count(&db), 2);
+    assert_eq!(
+        read_event_pins(db.server_info(), b"$one").unwrap(),
+        BTreeSet::from(wanted.clone())
+    );
+
+    db.server_info().sync_all().unwrap();
+    drop(db);
+    let db = Database::open(root.clone()).unwrap();
+    assert_eq!(payload_count(&db), 2);
+    assert_eq!(read_pinned_keys(db.server_info(), b"o").unwrap(), wanted);
+
+    // After release the history is over its limit; evidence is still admitted.
+    release_event_keys(&db, b"$one").unwrap();
+    publish_limited(&db, "ed25519:c", b"CCCC", 1);
+    assert_eq!(payload_count(&db), 2);
+    let keys = [retired("ed25519:c", b"CCCC", 9_000, 10)];
+    let offered = [evidence(
+        b"payload for ed25519:c",
+        KeySighting::Notary,
+        10,
+        &keys,
+    )];
+    let wanted = [pin("ed25519:c", b"CCCC")];
+    pin_event_keys_with_evidence(&db, b"$two", &wanted, &offered).unwrap();
+    assert_eq!(payload_count(&db), 3);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn admitted_evidence_survives_a_later_update() {
+    let (db, root) = open("pin-evidence-update");
+    publish_limited(&db, "ed25519:a", b"AAAA", 1);
+    publish_limited(&db, "ed25519:b", b"BBBB", 1);
+    let keys = [retired("ed25519:b", b"BBBB", 9_000, 10)];
+    let offered = [evidence(
+        b"payload for ed25519:b",
+        KeySighting::Notary,
+        10,
+        &keys,
+    )];
+    let wanted = [pin("ed25519:b", b"BBBB")];
+    pin_event_keys_with_evidence(&db, b"$one", &wanted, &offered).unwrap();
+    // An update that is not declined is the one that prunes the history.
+    let merged = publish_limited(&db, "ed25519:c", b"CCCC", 10);
+    assert!(merged.issues.is_empty());
+    assert_eq!(payload_count(&db), 3);
+    release_event_keys(&db, b"$one").unwrap();
+    // With no evidence offered, only the stored payload can allow this.
+    pin_event_keys(&db, b"$two", &wanted).unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn evidence_without_the_body_pins_and_stores_nothing() {
+    let (db, root) = open("pin-evidence-missing");
+    attest(&db, "ed25519:a", b"AAAA", 20);
+    let other = [observed("ed25519:b", b"BBBB", 9_000)];
+    let offered = [evidence(b"other", KeySighting::Notary, 30, &other)];
+    // One body has retained evidence and the other has none.
+    let wanted = [pin("ed25519:a", b"AAAA"), pin("ed25519:x", b"XXXX")];
+    assert!(matches!(
+        pin_event_keys_with_evidence(&db, b"$one", &wanted, &offered),
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(read_event_pins(db.server_info(), b"$one")
+        .unwrap()
+        .is_empty());
+    assert_eq!(payload_count(&db), 1);
+    // Evidence nothing needs is not stored.
+    pin_event_keys_with_evidence(&db, b"$one", &wanted[..1], &offered).unwrap();
+    assert_eq!(payload_count(&db), 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn old_evidence_changes_no_binding_and_does_not_become_the_newest() {
+    let (db, root) = open("pin-evidence-old");
+    let current = [observed("ed25519:b", b"BBBB", 9_000)];
+    let mut batch = update("o", KeySighting::Direct, "origin", &current, 100);
+    batch.notary = Some(b"current");
+    batch.snapshot = true;
+    update_server_keys(&db, &batch).unwrap();
+    let before = bound(&db, "ed25519:b");
+
+    // A response received earlier, from before `ed25519:b` existed.
+    let old = [observed("ed25519:a", b"AAAA", 9_000)];
+    let offered = [evidence(b"old", KeySighting::Direct, 40, &old)];
+    pin_event_keys_with_evidence(&db, b"$one", &[pin("ed25519:a", b"AAAA")], &offered).unwrap();
+
+    assert_eq!(bound(&db, "ed25519:b"), before);
+    assert!(read_server_key(db.server_info(), b"o", b"ed25519:a")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        read_notary_payload(db.server_info(), b"o")
+            .unwrap()
+            .as_deref(),
+        Some(b"current".as_slice())
+    );
+    let mut seen: Vec<_> = read_signed_payload_records(db.server_info(), b"o")
+        .unwrap()
+        .into_iter()
+        .map(|record| (record.payload, record.direct_seen_ms))
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            (b"current".to_vec(), Some(100)),
+            (b"old".to_vec(), Some(40))
+        ]
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn payloads_held_for_pins_count_a_shared_payload_once() {
     let row = |id: u8, bodies: &[&str]| {

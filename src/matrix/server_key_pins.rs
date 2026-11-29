@@ -25,11 +25,13 @@
 //! pool (`db.server_info().sync_all()`).
 
 use super::{
-    corrupt, derive_id, key_digest, load, lock_stripe, origin_key_record_id,
-    origin_keys_collection_id, push_field, put_server_key, read_signed_payload_records,
-    retry_transient_update, take_field, BTreeMap, BTreeSet, Bytes, Database, DatabaseTransaction,
-    LazyLock, Mutex, NodeData, PackfileStorage, StorageEngine, StorageError, MAX_KEY_ID_BYTES,
-    SERVER_INFO_POOL, UPDATE_LOCKS, UPDATE_LOCK_STRIPES,
+    corrupt, decode_signed_payload_record, derive_id, key_digest, load, lock_stripe,
+    merge_signed_payload_record, origin_key_record_id, origin_keys_collection_id, push_field,
+    put_server_key, put_signed_payload_row, read_signed_payload_records, retry_transient_update,
+    signed_payload_record, take_field, BTreeMap, BTreeSet, Bytes, Database, DatabaseTransaction,
+    KeySighting, LazyLock, Mutex, NodeData, ObservedKey, PackfileStorage, SignedPayloadRecord,
+    StorageEngine, StorageError, MAX_KEY_ID_BYTES, SERVER_INFO_POOL, SIGNED_PAYLOADS_DOMAIN,
+    SIGNED_PAYLOAD_NODE_DOMAIN, UPDATE_LOCKS, UPDATE_LOCK_STRIPES,
 };
 
 const PIN_BODIES_DOMAIN: &[u8] = b"server-key-pin-bodies-v1";
@@ -55,6 +57,33 @@ pub struct PinnedKey {
     pub key_id: Vec<u8>,
     /// Raw public key bytes.
     pub body: Vec<u8>,
+}
+
+/// A signed key response the caller still holds, offered as the evidence a pin
+/// needs. Its signature is the caller's to check.
+#[derive(Clone, Copy, Debug)]
+pub struct PinEvidence<'a> {
+    /// The server the response is about.
+    pub origin: &'a [u8],
+    /// Whether the response came from the origin or from a notary.
+    pub sighting: KeySighting,
+    /// When the response was received, not when it is stored here, so that an
+    /// old direct response cannot pass for the newest one.
+    pub received_ms: u64,
+    /// The complete signed payload.
+    pub payload: &'a [u8],
+    /// The keys the payload carries.
+    pub observed: &'a [ObservedKey],
+}
+
+impl PinEvidence<'_> {
+    fn carries(&self, key: &PinnedKey) -> bool {
+        self.origin == key.origin
+            && self
+                .observed
+                .iter()
+                .any(|observed| observed.key_id == key.key_id && observed.key == key.body)
+    }
 }
 
 fn event_lock(event_id: &[u8]) -> &'static Mutex<()> {
@@ -181,35 +210,159 @@ fn put_bytes(
     Ok(())
 }
 
-/// Fail unless every body in `keys` is already pinned or is recorded by a
-/// retained signed payload of its origin.
-fn require_signed_payloads(
+/// The bodies in `keys` that are neither pinned already nor recorded by a
+/// retained signed payload of their origin.
+fn without_signed_payloads<'a>(
     db: &Database,
     tx: &DatabaseTransaction<'_>,
-    keys: &[&PinnedKey],
-) -> Result<(), StorageError> {
+    keys: &[&'a PinnedKey],
+) -> Result<Vec<&'a PinnedKey>, StorageError> {
     // A pinned body passed this check and its payload has been retained since,
     // so only a body's first pin needs to read the origin's payloads.
-    let mut unproven: BTreeMap<&[u8], Vec<&PinnedKey>> = BTreeMap::new();
+    let mut unpinned: BTreeMap<&[u8], Vec<&PinnedKey>> = BTreeMap::new();
     for &key in keys {
         if read_versioned(tx, bodies_collection(&key.origin), body_node(key)?)?.is_none() {
-            unproven.entry(&key.origin).or_default().push(key);
+            unpinned.entry(&key.origin).or_default().push(key);
         }
     }
-    for (origin, keys) in unproven {
+    let mut missing = Vec::new();
+    for (origin, keys) in unpinned {
         let payloads = read_signed_payload_records(db.server_info(), origin)?;
-        for key in keys {
+        missing.extend(keys.into_iter().filter(|key| {
             let digest = key_digest(&key.body);
-            let held = payloads.iter().any(|payload| {
+            !payloads.iter().any(|payload| {
                 payload.observations.iter().any(|observation| {
                     observation.key_id == key.key_id && observation.body_digest == digest
                 })
-            });
-            if !held {
-                return Err(StorageError::NotFound(body_node(key)?));
-            }
+            })
+        }));
+    }
+    Ok(missing)
+}
+
+/// Stage the payloads from `evidence` that the bodies in `missing` need, adding
+/// to any stored copy. Evidence that no body needs is not stored.
+///
+/// [`KeyLimits::signed_payloads`](super::KeyLimits::signed_payloads) does not
+/// apply, since each staged payload is held for a pin, and no stored payload is
+/// pruned here.
+fn stage_evidence(
+    tx: &DatabaseTransaction<'_>,
+    missing: &[&PinnedKey],
+    evidence: &[PinEvidence<'_>],
+) -> Result<(), StorageError> {
+    let mut chosen: Vec<&PinEvidence<'_>> = Vec::new();
+    for key in missing {
+        if chosen.iter().any(|offer| offer.carries(key)) {
+            continue;
+        }
+        match evidence.iter().find(|offer| offer.carries(key)) {
+            Some(offer) => chosen.push(offer),
+            None => return Err(StorageError::NotFound(body_node(key)?)),
         }
     }
+    // Collected first so that each payload row is written once.
+    let mut rows: BTreeMap<([u8; 16], [u8; 16]), (u64, SignedPayloadRecord)> = BTreeMap::new();
+    for offer in chosen {
+        let slot = (
+            derive_id(SIGNED_PAYLOADS_DOMAIN, offer.origin),
+            derive_id(SIGNED_PAYLOAD_NODE_DOMAIN, &key_digest(offer.payload)),
+        );
+        let record = signed_payload_record(
+            offer.payload,
+            offer.sighting,
+            (offer.sighting == KeySighting::Direct).then_some(offer.received_ms),
+            offer.observed,
+        );
+        if let Some((timestamp, staged)) = rows.get_mut(&slot) {
+            if staged.payload != record.payload {
+                return Err(payload_collision());
+            }
+            merge_signed_payload_record(staged, &record);
+            *timestamp = (*timestamp).max(offer.received_ms);
+        } else {
+            rows.insert(slot, (offer.received_ms, record));
+        }
+    }
+    for ((collection, node), (mut timestamp, mut record)) in rows {
+        if let Some(bytes) = read_versioned(tx, collection, node)? {
+            let (stored_at, body) = bytes
+                .split_first_chunk::<8>()
+                .ok_or_else(|| corrupt("signed key payload"))?;
+            let mut stored = decode_signed_payload_record(body)?;
+            if stored.payload != record.payload {
+                return Err(payload_collision());
+            }
+            merge_signed_payload_record(&mut stored, &record);
+            record = stored;
+            timestamp = timestamp.max(u64::from_le_bytes(*stored_at));
+        }
+        put_signed_payload_row(tx, collection, node, timestamp, &record)?;
+    }
+    Ok(())
+}
+
+fn payload_collision() -> StorageError {
+    StorageError::Collision("signed key payload digest collision".to_owned())
+}
+
+/// Stage the records that add `added` to the pins `event_id` already holds.
+fn stage_pins(
+    tx: &DatabaseTransaction<'_>,
+    event_id: &[u8],
+    existing: &BTreeSet<PinnedKey>,
+    added: &[&PinnedKey],
+) -> Result<(), StorageError> {
+    let node = event_node(event_id);
+    let mut restored = BTreeSet::new();
+    for &key in added {
+        let bodies = bodies_collection(&key.origin);
+        let slot = body_node(key)?;
+        if let Some(bytes) = read_versioned(tx, bodies, slot)? {
+            if decode_body(&key.origin, &slot, &bytes)? != *key {
+                return Err(StorageError::Collision(
+                    "pinned body record id collision".to_owned(),
+                ));
+            }
+        } else {
+            let mut bytes = BODY_MAGIC.to_vec();
+            push_key(&mut bytes, key)?;
+            put_bytes(tx, bodies, slot, bytes)?;
+        }
+        let mut reference = REF_MAGIC.to_vec();
+        push_field(&mut reference, event_id)?;
+        put_bytes(tx, refs_collection(key)?, node, reference)?;
+
+        let id = origin_key_record_id(&key.key_id);
+        let record = (key.origin.clone(), id);
+        if restored.contains(&record) {
+            continue;
+        }
+        let mut current = BTreeMap::new();
+        load(
+            tx,
+            origin_keys_collection_id(&key.origin),
+            &key.origin,
+            &[id],
+            &mut current,
+        )?;
+        if let Some(mut bound) = current.remove(&id).filter(|bound| {
+            bound.is_evicted()
+                && bound.key_id == key.key_id
+                && bound.digest == key_digest(&key.body)
+        }) {
+            bound.key.clone_from(&key.body);
+            put_server_key(tx, &key.origin, &bound)?;
+            restored.insert(record);
+        }
+    }
+    let all: BTreeSet<&PinnedKey> = existing.iter().chain(added.iter().copied()).collect();
+    let mut bytes = EVENT_MAGIC.to_vec();
+    push_field(&mut bytes, event_id)?;
+    for key in all {
+        push_key(&mut bytes, key)?;
+    }
+    put_bytes(tx, events_collection(), node, bytes)?;
     Ok(())
 }
 
@@ -263,6 +416,8 @@ pub fn read_pinned_keys(
 /// id. If it is the bound body and its bytes were evicted, they are restored.
 /// Repeating a call writes nothing.
 ///
+/// This is [`pin_event_keys_with_evidence`] with no evidence offered.
+///
 /// A body can only be pinned once a retained signed payload records an
 /// observation of it; payload retention then always keeps such a payload.
 /// A payload stored without observations does not count. Submitting it again
@@ -273,12 +428,36 @@ pub fn read_pinned_keys(
 /// Returns [`StorageError::NotFound`], pinning nothing, if no signed payload
 /// holds one of the bodies. Also returns an error if an argument is empty, a
 /// key id is too long, or the records cannot be read or committed. The caller
-/// must then not treat the
-/// event as protected.
+/// must then not treat the event as protected.
 pub fn pin_event_keys(
     db: &Database,
     event_id: &[u8],
     keys: &[PinnedKey],
+) -> Result<(), StorageError> {
+    pin_event_keys_with_evidence(db, event_id, keys, &[])
+}
+
+/// Like [`pin_event_keys`], but a body with no retained signed payload may be
+/// proven by one in `evidence`, which is stored in the same transaction as the
+/// pins. This lets an event be protected when the origin's payload history had
+/// no room for its evidence.
+///
+/// Only evidence that a new pin needs is stored. It is admitted whatever
+/// [`KeyLimits::signed_payloads`](super::KeyLimits::signed_payloads) says, and
+/// no other payload is removed. Key bindings, retirement and the served Notary
+/// payload are left as they are. After the pins are released the payload counts
+/// toward the limit like any other and is not removed just for exceeding it.
+///
+/// # Errors
+/// As for [`pin_event_keys`]. [`StorageError::NotFound`], storing nothing,
+/// means a body is in neither a retained payload nor `evidence`. Evidence with
+/// an empty field, a key id that is too long or a `u64::MAX` timestamp is also
+/// an error.
+pub fn pin_event_keys_with_evidence(
+    db: &Database,
+    event_id: &[u8],
+    keys: &[PinnedKey],
+    evidence: &[PinEvidence<'_>],
 ) -> Result<(), StorageError> {
     let invalid = |what: &str| StorageError::Corrupt(format!("invalid server key pin: {what}"));
     if event_id.is_empty() {
@@ -290,6 +469,20 @@ pub fn pin_event_keys(
         }
         if key.key_id.len() > MAX_KEY_ID_BYTES {
             return Err(invalid("key id is too long"));
+        }
+    }
+    for offer in evidence {
+        if offer.origin.is_empty() || offer.payload.is_empty() || offer.received_ms == u64::MAX {
+            return Err(invalid("unusable evidence"));
+        }
+        if offer.observed.iter().any(|observed| {
+            observed.key_id.is_empty()
+                || observed.key_id.len() > MAX_KEY_ID_BYTES
+                || observed.key.is_empty()
+                || observed.valid_until_ts == u64::MAX
+                || observed.expired_ts == Some(u64::MAX)
+        }) {
+            return Err(invalid("unusable key in evidence"));
         }
     }
     if keys.is_empty() {
@@ -309,56 +502,9 @@ pub fn pin_event_keys(
         if added.is_empty() {
             return Ok(());
         }
-        require_signed_payloads(db, &tx, &added)?;
-        let mut restored = BTreeSet::new();
-        for key in &added {
-            let bodies = bodies_collection(&key.origin);
-            let slot = body_node(key)?;
-            if let Some(bytes) = read_versioned(&tx, bodies, slot)? {
-                if decode_body(&key.origin, &slot, &bytes)? != **key {
-                    return Err(StorageError::Collision(
-                        "pinned body record id collision".to_owned(),
-                    ));
-                }
-            } else {
-                let mut bytes = BODY_MAGIC.to_vec();
-                push_key(&mut bytes, key)?;
-                put_bytes(&tx, bodies, slot, bytes)?;
-            }
-            let mut reference = REF_MAGIC.to_vec();
-            push_field(&mut reference, event_id)?;
-            put_bytes(&tx, refs_collection(key)?, node, reference)?;
-
-            let id = origin_key_record_id(&key.key_id);
-            let record = (key.origin.clone(), id);
-            if restored.contains(&record) {
-                continue;
-            }
-            let mut current = BTreeMap::new();
-            load(
-                &tx,
-                origin_keys_collection_id(&key.origin),
-                &key.origin,
-                &[id],
-                &mut current,
-            )?;
-            if let Some(mut bound) = current.remove(&id).filter(|bound| {
-                bound.is_evicted()
-                    && bound.key_id == key.key_id
-                    && bound.digest == key_digest(&key.body)
-            }) {
-                bound.key.clone_from(&key.body);
-                put_server_key(&tx, &key.origin, &bound)?;
-                restored.insert(record);
-            }
-        }
-        let all: BTreeSet<&PinnedKey> = existing.iter().chain(added).collect();
-        let mut bytes = EVENT_MAGIC.to_vec();
-        push_field(&mut bytes, event_id)?;
-        for key in all {
-            push_key(&mut bytes, key)?;
-        }
-        put_bytes(&tx, events_collection(), node, bytes)?;
+        let missing = without_signed_payloads(db, &tx, &added)?;
+        stage_evidence(&tx, &missing, evidence)?;
+        stage_pins(&tx, event_id, &existing, &added)?;
         tx.commit()
     })
 }
@@ -366,8 +512,8 @@ pub fn pin_event_keys(
 /// Drop every pin `event_id` holds. A body stays pinned while another event
 /// references it. Releasing an event with no pins does nothing.
 ///
-/// Pins are only added by [`pin_event_keys`], so an event that was verified
-/// again with a different body holds both until it is released.
+/// Pinning only ever adds, so an event that was verified again with a
+/// different body holds both until it is released.
 ///
 /// For each body, finding another reference scans that body's references. The
 /// scan is built in full before it is read, so the cost grows with the number
