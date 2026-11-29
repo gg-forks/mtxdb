@@ -7170,7 +7170,7 @@ fn a_retried_commit_reports_that_it_is_already_published() {
 /// A stage that has not published must not borrow the published wording just
 /// because a *different*, earlier stage failed during the recovery drain.
 #[test]
-fn an_unpublished_retry_reports_that_its_changes_were_discarded() {
+fn an_unpublished_retry_reports_that_nothing_was_written() {
     use crate::storage::StorageError;
     use std::sync::atomic::{AtomicBool, Ordering};
 
