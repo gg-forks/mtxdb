@@ -16829,6 +16829,31 @@ fn bounded_pack_rebuild_matches_an_independent_full_scan() {
         assert_eq!(bounded_record, expected_record, "record for {id:?}");
         checked = checked.saturating_add(1);
     }
+    // Tombstones must keep the removal frame's real LSN, not fall back to 0.
+    let mut tombstones = 0usize;
+    for index in (0..resize).step_by(11) {
+        let id = key(index);
+        let bounded_record = bounded.get(&id).unwrap();
+        let expected_record = expected.get(&id).unwrap();
+        assert_eq!(
+            bounded_record, expected_record,
+            "record for removed {index}"
+        );
+        if index != 0 {
+            let record = bounded_record.expect("removed key has a tombstone");
+            assert!(
+                matches!(record.op, crate::index::sorted_run::RunOp::Delete),
+                "removed {index} is a delete"
+            );
+            assert!(
+                record.lsn > 0,
+                "removed {index} kept its removal LSN, got {}",
+                record.lsn
+            );
+            tombstones = tombstones.saturating_add(1);
+        }
+    }
+    assert!(tombstones > 100, "the fixture exercised many tombstones");
     assert_eq!(
         checked,
         resize as usize - 455 + 2,
@@ -16945,4 +16970,21 @@ fn omitted_reads_survive_concurrent_repack() {
         }
         reader.join().unwrap();
     });
+}
+
+#[test]
+fn duplicate_index_omitted_entries_fail_closed() {
+    let dir = test_dir("duplicate_index_omitted");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let first = [0x11; 16];
+    let second = [0x22; 16];
+    fs::write(dir.join("index.omitted"), [first, first].concat()).unwrap();
+    let configured: HashSet<[u8; 16]> = [first, second].into_iter().collect();
+    let error = PackfileStorage::open_with_omitted_index_collections(dir, None, configured)
+        .err()
+        .expect("a duplicate entry must not hide a newly omitted collection");
+    assert!(
+        error.to_string().contains("index.omitted"),
+        "the damaged setting is named: {error}"
+    );
 }

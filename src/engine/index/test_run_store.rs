@@ -1485,3 +1485,26 @@ fn open_removes_interrupted_rebuild_chunks_and_orphan_runs() {
     assert!(!orphan_run.exists());
     assert!(!temp_manifest.exists());
 }
+
+#[test]
+fn empty_stream_leaves_no_run_or_temp_file() {
+    let temp = TempDir::new();
+    let dir = temp.store();
+    let store = RunStore::create_from_stream(&dir, COLLECTION, 8, 9, 0, |_| Ok(())).unwrap();
+    assert_eq!(store.run_count(), 0);
+    assert_eq!(store.coverage_lsn(), 9);
+    let names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|name| !name.starts_with("run-")),
+        "an empty rebuild must not leave a run file: {names:?}"
+    );
+    assert!(
+        names.iter().all(|name| !std::path::Path::new(name)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("tmp"))),
+        "an empty rebuild must not leave a temp file: {names:?}"
+    );
+}
