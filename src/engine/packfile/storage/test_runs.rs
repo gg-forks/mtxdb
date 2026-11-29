@@ -156,3 +156,36 @@ fn only_the_configured_collection_is_taken_and_a_delete_is_not_published() {
     let reopened = pool.open(PoolFacts::default()).expect("reopen");
     assert!(holds_key(&reopened), "kept until a flush covers the delete");
 }
+
+#[test]
+fn a_lagging_run_attaches_only_when_the_wal_spans_the_whole_gap() {
+    let pool = Pool::new();
+    let dir = run_collection_dir(&pool.0, CONFIG.collection_id);
+    let proof = PackDerivedProof {
+        collection_id: CONFIG.collection_id,
+        converted_through_lsn: 1,
+    };
+    RunStore::replace_with_stream(
+        &dir,
+        CONFIG.collection_id,
+        CONFIG.value_len,
+        1,
+        RunSource::pack_derived(proof),
+        0,
+        |_| Ok(()),
+    )
+    .expect("write a pack-derived manifest at LSN 1");
+
+    // The run ends at 1, packs cover 2, and the WAL holds through 2.
+    assert!(matches!(
+        inspect_run_store(&pool.0, CONFIG, 2, Some(1), Some(2)).expect("inspect"),
+        RunReadiness::Attach(_)
+    ));
+
+    // The same floor, but the WAL's newest group never reaches the pack
+    // checkpoint: the missing tail cannot be replayed.
+    assert!(matches!(
+        inspect_run_store(&pool.0, CONFIG, 2, Some(1), Some(1)).expect("inspect"),
+        RunReadiness::Rebuild(Some(1))
+    ));
+}

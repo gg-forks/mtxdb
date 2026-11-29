@@ -6362,9 +6362,13 @@ fn degraded_derived_run_blocks_reads_but_packs_accept_writes_and_rebuild() {
     let root = test_root("derived_run_degraded_rebuild");
     let collection = [0xD3; 16];
     let policies = run_collection_policies(collection);
+    let config = || RuntimeConfig {
+        reclaim_trigger_bytes: Some(1),
+        ..RuntimeConfig::default()
+    };
     let key = node(3);
     {
-        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let db = Database::open_with_policies_and_config(root.clone(), policies, config()).unwrap();
         let pool = db.pool(ShardType::State);
         let binding = pool.run_binding(&collection).unwrap();
         binding.mark_degraded(&StorageError::Internal("injected failure".into()));
@@ -6383,8 +6387,16 @@ fn degraded_derived_run_blocks_reads_but_packs_accept_writes_and_rebuild() {
             .expect_record_version(ShardType::State, collection, key, 0)
             .is_err());
         pool.sync_all().unwrap();
+        assert!(
+            db.coordinator().reclaimed_history_through(ShardType::State) > 0,
+            "a degraded binding must stop pinning the log so reclaim can pass it"
+        );
     }
-    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let db = Database::open_with_policies_and_config(root.clone(), policies, config()).unwrap();
+    assert!(
+        db.pool(ShardType::State).run_coverage_limit().unwrap() > 0,
+        "reopen must rebuild the run from packs instead of replaying a reclaimed log"
+    );
     assert_eq!(
         db.pool(ShardType::State)
             .get(&collection, &key)

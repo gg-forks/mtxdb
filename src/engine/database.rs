@@ -1084,6 +1084,14 @@ impl Database {
         }
         coordinator.configure_replay_lease_cap(config.replay_lease_max_retained_bytes);
 
+        // A readable WAL's newest retained group, or `None` when this open
+        // created the segment. A lagging run may only catch up when the log
+        // reaches the pack checkpoint.
+        let wal_ceiling_lsn = (!scan.created).then(|| {
+            scan.groups
+                .last()
+                .map_or(scan.base_lsn.saturating_sub(1), |group| group.last_lsn)
+        });
         let cache_budget = config
             .cache_bytes
             .map(|bytes| Arc::new(crate::cache::CacheBudget::new(bytes)));
@@ -1116,6 +1124,7 @@ impl Database {
                         .reclaimed_history_through(shard)
                         .max(scan.base_lsn.saturating_sub(1))
                 }),
+                wal_ceiling_lsn,
             )?;
             store.set_stats_enabled(config.stats_enabled);
             store.set_point_random_mmap(config.point_random_mmap);
@@ -1524,13 +1533,7 @@ fn finish_open_pool(
     });
     if let Some((run_config, prior_covered)) = rebuild {
         finish_run_rebuild(store, coordinator, shard, layout, run_config, prior_covered)?;
-    }
-    // A rescan leaves no checkpoint describing the pack set, so every later
-    // open would pay the same rescan until something happened to sync. Persist
-    // one now, through the normal sync path so the packs are durable first.
-    // Best effort: the packs stay authoritative. Empty pools are skipped; they
-    // are created on first write.
-    if store
+    } else if store
         .open_timings()
         .is_some_and(|t| t.path == OpenPath::FullScan)
         && !store.collection_summaries().is_empty()
@@ -1551,6 +1554,7 @@ fn prepare_run_collection(
     policy: &PoolPolicy,
     layout: &DatabaseLayout,
     wal_floor_lsn: Option<u64>,
+    wal_ceiling_lsn: Option<u64>,
 ) -> Result<Option<(crate::packfile::storage::RunCollectionConfig, Option<u64>)>, StorageError> {
     let Some(run_config) = policy.run_collection else {
         store.refuse_unconfigured_runs()?;
@@ -1564,6 +1568,7 @@ fn prepare_run_collection(
         run_config,
         store.pack_durable_coverage(),
         wal_floor_lsn,
+        wal_ceiling_lsn,
     )? {
         runs::RunReadiness::Attach(binding) => {
             let floor = store.attach_run_binding(*binding);

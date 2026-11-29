@@ -94,8 +94,9 @@ pub(crate) fn run_collection_dir(pool_dir: &Path, collection_id: [u8; 16]) -> Pa
 
 /// What a pre-replay inspection found.
 pub(crate) enum RunReadiness {
-    /// The run manifest is readable, pack-derived, and exactly as new as the
-    /// packs. Attach it before replay so both stores see every group once.
+    /// The run manifest is readable and pack-derived. It either matches pack
+    /// coverage or lags only across groups the WAL still holds. Attach it
+    /// before replay so both stores see every group once.
     Attach(Box<RunBinding>),
     /// Rebuild after replay. `Some` is the readable manifest's coverage, so a
     /// post-replay rebuild can still reject a pack rollback; `None` means the
@@ -109,6 +110,7 @@ pub(crate) fn inspect_run_store(
     config: RunCollectionConfig,
     pack_coverage: u64,
     wal_floor_lsn: Option<u64>,
+    wal_ceiling_lsn: Option<u64>,
 ) -> Result<RunReadiness, StorageError> {
     let dir = run_collection_dir(pool_dir, config.collection_id);
     let expected = directory_name(config.collection_id);
@@ -134,9 +136,13 @@ pub(crate) fn inspect_run_store(
             // A lagging run can attach when every missing group is still in
             // the WAL. `wal_floor_lsn` is the newest history no longer
             // available there (including the segment's first retained LSN
-            // minus one).
+            // minus one); `wal_ceiling_lsn` is the newest group the segment
+            // actually holds. Both ends must span the gap: a WAL that lost its
+            // latest frames cannot bring the run up to the pack checkpoint.
             let wal_covers_gap = covered == pack_coverage
-                || (covered < pack_coverage && wal_floor_lsn.is_some_and(|floor| covered >= floor));
+                || (covered < pack_coverage
+                    && wal_floor_lsn.is_some_and(|floor| covered >= floor)
+                    && wal_ceiling_lsn.is_some_and(|ceiling| ceiling >= pack_coverage));
             if wal_covers_gap {
                 Ok(RunReadiness::Attach(Box::new(RunBinding::from_store(
                     config.collection_id,
