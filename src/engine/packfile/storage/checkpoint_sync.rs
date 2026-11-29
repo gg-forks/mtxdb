@@ -149,19 +149,26 @@ impl PackfileStorage {
     /// Snapshot this pool's logical versions through the checkpoint coverage
     /// boundary. Versions above that boundary remain in the retained WAL and
     /// must not be claimed by the checkpoint.
+    ///
+    /// `None` means this handle has no live journal and therefore no version
+    /// table to snapshot. A maintenance or repack open must then reuse the
+    /// table already on disk; writing an empty one at coverage zero would
+    /// erase the floor a later WAL-enabled open needs.
     pub(super) fn checkpoint_logical_versions(
         &self,
         covered_lsn: Option<u64>,
-    ) -> Vec<([u8; 16], u64)> {
-        if let (Some(journal), Some(pool), Some(covered_lsn)) = (
-            self.journal(),
+    ) -> Option<Vec<([u8; 16], u64)>> {
+        let journal = self.journal()?;
+        let (Some(pool), Some(covered_lsn)) = (
             pool_from_tag(self.journal_pool.load(Ordering::Acquire)),
             covered_lsn,
-        ) {
-            return journal.collection_versions_through(pool, covered_lsn);
-        }
-        let _ = covered_lsn;
-        Vec::new()
+        ) else {
+            // A journal with no pool tag (or no coverage yet) has no
+            // pool-scoped table, but it is still a live version source: keep
+            // the empty snapshot so coverage still advances with the journal.
+            return Some(Vec::new());
+        };
+        Some(journal.collection_versions_through(pool, covered_lsn))
     }
 
     /// Persist the full per-collection index state to `index.checkpoint`, so
@@ -337,6 +344,15 @@ impl PackfileStorage {
             .collect();
 
         let snapshots = self.checkpoint_snapshots();
+        // Without a live journal this handle cannot snapshot versions, so carry
+        // the durable table forward. Read it before rotating the delta epoch so
+        // a damaged file fails the capture without leaving an orphan epoch.
+        let offline_versions = if self.journal().is_none() {
+            crate::index::versions::read_versions_strict(&Self::index_versions_path(&self.base_dir))
+                .map_err(StorageError::Io)?
+        } else {
+            None
+        };
         let serialize_started = std::time::Instant::now();
 
         // Rotate the delta epoch while still locked. Every collection's
@@ -364,11 +380,20 @@ impl PackfileStorage {
         // pool's own committed watermark instead, so its coverage and the
         // reclaim floor both describe only frames this index holds.
         let wal_lsn = self.checkpoint_covered_lsn();
-        let logical_versions = self.checkpoint_logical_versions(wal_lsn);
+        let (covered_lsn, logical_versions) = match self.checkpoint_logical_versions(wal_lsn) {
+            Some(versions) => (wal_lsn, versions),
+            // No live journal: preserve the durable version table and the
+            // coverage it was written for. This handle cannot produce a newer
+            // one, and an empty table at zero would drop the floor.
+            None => match offline_versions {
+                Some(snapshot) => (Some(snapshot.covered_lsn), snapshot.versions),
+                None => (wal_lsn, Vec::new()),
+            },
+        };
         let source = CheckpointBodySource {
             fingerprint,
             base_delta_seq,
-            covered_lsn: wal_lsn,
+            covered_lsn,
             snapshots: &snapshots,
             pack_table: &pack_table,
             logical_versions: &logical_versions,
@@ -393,7 +418,7 @@ impl PackfileStorage {
         let tail = CheckpointTail {
             base_dir: self.base_dir.clone(),
             fingerprint,
-            covered_lsn: wal_lsn,
+            covered_lsn,
             logical_versions,
             prepared,
             journal: self.journal(),
@@ -1194,7 +1219,12 @@ impl PackfileStorage {
         // groups are gone. A reader applies the operations up to the claim and
         // holds exactly the index and versions it describes.
         if let Some(covered_lsn) = covered {
-            let entries = self.checkpoint_logical_versions(Some(covered_lsn));
+            // Without a journal there is no version table to record. A coverage
+            // batch only exists beside a live journal, so the empty fallback is
+            // unreachable in practice and keeps the batch format unchanged.
+            let entries = self
+                .checkpoint_logical_versions(Some(covered_lsn))
+                .unwrap_or_default();
             operations.push(DeltaOperation::Versions {
                 covered_lsn,
                 entries,

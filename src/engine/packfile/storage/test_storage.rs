@@ -4894,6 +4894,79 @@ fn seed_rebuild_fixture(
 }
 
 #[test]
+fn an_offline_checkpoint_preserves_the_persisted_version_floor() {
+    use crate::journal::{JournalCoordinator, Mutation};
+
+    let dir = test_dir("offline_checkpoint_versions");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let pack_dir = dir.join("packs");
+    let wal = dir.join("wal.bin");
+    let collection = [0xD4; 16];
+    let key = distinct_id(41);
+
+    let (written_lsn, before_versions, before_coverage) = {
+        let (journal, scan) = Journal::open_shared(&wal).unwrap();
+        let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+        let store =
+            PackfileStorage::open_with_max_shard_bytes(pack_dir.clone(), 16 * 1024).unwrap();
+        store
+            .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
+            .unwrap();
+        let mutation = Mutation::Put {
+            collection_id: collection,
+            node_id: key,
+            payload: b"value!!!".to_vec(),
+        };
+        let receipt = coordinator
+            .publish_group_tagged(
+                crate::layout::ShardType::State,
+                std::slice::from_ref(&mutation),
+            )
+            .unwrap();
+        store
+            .apply_transaction_mutation(&mutation, receipt.last_lsn)
+            .unwrap();
+        coordinator.transaction_materialized(receipt.first_lsn);
+        store.sync_all().unwrap();
+        let versions = crate::index::versions::read_versions(
+            &pack_dir.join(crate::index::versions::INDEX_VERSIONS_FILE),
+        )
+        .unwrap();
+        (
+            receipt.last_lsn,
+            versions,
+            PackfileStorage::read_journal_lsn(&pack_dir),
+        )
+    };
+    assert!(before_versions.covered_lsn >= written_lsn);
+
+    // The log is gone. A maintenance open has no journal to snapshot versions
+    // from, so it must keep the durable table rather than replace it.
+    fs::remove_file(&wal).unwrap();
+    let store = PackfileStorage::open(pack_dir.clone()).unwrap();
+    store.force_index_checkpoint().unwrap();
+    drop(store);
+
+    let after = crate::index::versions::read_versions(
+        &pack_dir.join(crate::index::versions::INDEX_VERSIONS_FILE),
+    )
+    .unwrap();
+    assert_eq!(
+        after.covered_lsn, before_versions.covered_lsn,
+        "offline checkpoint rewrote the versions coverage"
+    );
+    assert_eq!(
+        after.versions, before_versions.versions,
+        "offline checkpoint dropped the collection versions"
+    );
+    assert_eq!(
+        PackfileStorage::read_journal_lsn(&pack_dir),
+        before_coverage,
+        "offline checkpoint lowered journal coverage"
+    );
+}
+
+#[test]
 fn pack_frames_rebuild_inline_runs_after_remove_delete_recreate_and_repack() {
     use crate::index::sorted_run::RunOp;
     use crate::journal::JournalCoordinator;
