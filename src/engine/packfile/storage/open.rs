@@ -13,11 +13,11 @@ use crate::shard::ShardPool;
 use crate::storage::StorageError;
 
 use super::{
-    persisted_collection_order, read_persisted_shard_collections, CollectionScanOutput,
-    DeltaLogState, IndexTables, OpenPath, OpenTimings, OperationTimings, PackfileStorage,
-    ReadPlanPolicy, ReloadMode, ScanInsertConfig, StreamingOpenScan, SwizzleFn, SyncDiagnostics,
-    SyncTotals, DEFAULT_CACHE_CAPACITY, DEFAULT_DELTA_FSYNC_BUDGET_BYTES,
-    DEFAULT_PACK_FSYNC_BUDGET_BYTES, DEFAULT_REPACK_THRESHOLD_ENTRIES,
+    persisted_collection_order, CollectionScanOutput, DeltaLogState, IndexTables, OpenPath,
+    OpenTimings, OperationTimings, PackfileStorage, ReadPlanPolicy, ReloadMode, ScanInsertConfig,
+    StreamingOpenScan, SwizzleFn, SyncDiagnostics, SyncTotals, DEFAULT_CACHE_CAPACITY,
+    DEFAULT_DELTA_FSYNC_BUDGET_BYTES, DEFAULT_PACK_FSYNC_BUDGET_BYTES,
+    DEFAULT_REPACK_THRESHOLD_ENTRIES,
 };
 
 impl PackfileStorage {
@@ -409,7 +409,7 @@ impl PackfileStorage {
         base_dir: &Path,
         configured: &HashSet<[u8; 16]>,
         writable: bool,
-    ) -> Result<bool, std::io::Error> {
+    ) -> Result<(), std::io::Error> {
         let path = base_dir.join("index.omitted");
         let saved = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -432,13 +432,8 @@ impl PackfileStorage {
                 ),
             ));
         }
-        if saved_set == *configured {
-            return Ok(false);
-        }
-        if !writable {
-            // The caller cannot record the wider set, so it must not trust a
-            // checkpoint that predates it.
-            return Ok(true);
+        if !writable || saved_set == *configured {
+            return Ok(());
         }
         let mut ids: Vec<_> = configured.iter().copied().collect();
         ids.sort_unstable();
@@ -447,8 +442,7 @@ impl PackfileStorage {
         fs::write(&temp, ids.concat())?;
         fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
         fs::rename(&temp, &path)?;
-        crate::shard::sync_directory(base_dir)?;
-        Ok(true)
+        crate::shard::sync_directory(base_dir)
     }
 
     /// Open with collections whose packs are authoritative and whose in-memory
@@ -616,8 +610,7 @@ impl PackfileStorage {
             .map(|(id, shard)| (id, shard.pack_id, shard.path.clone(), shard.file_len()))
             .collect();
 
-        let omitted_setting_changed =
-            Self::require_omitted_setting(&base_dir, &omitted_index_collections, writable)?;
+        Self::require_omitted_setting(&base_dir, &omitted_index_collections, writable)?;
 
         // A checkpoint from the previous session's last sync lets us skip the
         // rescan and index rebuild entirely. It is only trusted when every
@@ -661,21 +654,11 @@ impl PackfileStorage {
         }
         timings.metadata_load = metadata_started.elapsed();
         // A checkpoint holds nothing for an index-less collection, and the
-        // shard directory sidecar is best-effort. A pack scan is guaranteed to
-        // find every pack such a collection still needs, but it is only needed
-        // when the sidecar cannot be trusted for this pack set or the omitted
-        // setting just changed. Missing one lets shard retirement delete live
-        // data.
-        let sidecar_current = !omitted_index_collections.is_empty()
-            && !omitted_setting_changed
-            && read_persisted_shard_collections(&base_dir).is_some_and(|directory| {
-                let packs: Vec<(PackId, u64)> = open_shards
-                    .iter()
-                    .map(|(_, pack_id, _, file_len)| (*pack_id, *file_len))
-                    .collect();
-                directory.fingerprint == crate::index::checkpoint::pack_fingerprint(&packs)
-            });
-        let checkpoint = if omitted_index_collections.is_empty() || sidecar_current {
+        // shard directory cannot prove it lists every pack such a collection
+        // needs: a matching fingerprint says only which packs exist, and the
+        // loader's later checks cover indexed collections. Missing one pack lets
+        // shard retirement delete live data, so only a pack scan will do.
+        let checkpoint = if omitted_index_collections.is_empty() {
             Self::checkpoint_scan_out(
                 &base_dir,
                 cache_capacity,

@@ -16988,3 +16988,54 @@ fn duplicate_index_omitted_entries_fail_closed() {
         "the damaged setting is named: {error}"
     );
 }
+
+/// A directory can match the pack fingerprint and still fail the checkpoint
+/// loader's later checks. The loader then lists packs from loaded indexes only,
+/// so an index-less collection must never depend on that path.
+#[test]
+fn a_matching_but_incomplete_shard_directory_cannot_lose_an_omitted_collection() {
+    let dir = test_dir("omitted_incomplete_shard_directory");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xDA; 16];
+    let other = [0x73; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    {
+        let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+        store
+            .put(&other, &distinct_id(1), &omitted_value(9))
+            .unwrap();
+        for n in 0..300 {
+            store
+                .put(&collection, &omitted_filler_key(n), &omitted_value(7))
+                .unwrap();
+        }
+        store.sync_all().unwrap();
+        store.persist_shard_collections().unwrap();
+    }
+    // Keep the header's fingerprint, drop every record, and re-checksum.
+    let path = dir.join("shard_collections.bin");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.truncate(SHARD_COLLECTIONS_HEADER_LEN);
+    bytes[SHARD_ROOMS_CRC_OFFSET..].fill(0);
+    let crc = crc32fast::hash(&bytes);
+    bytes[SHARD_ROOMS_CRC_OFFSET..].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+    assert!(read_persisted_shard_collections(&dir).is_some());
+
+    let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+    store
+        .put(&other, &distinct_id(2), &omitted_value(9))
+        .unwrap();
+    store
+        .repack_collection_reachable(&other, |_, _| Vec::new())
+        .unwrap();
+    let lost = (0..300)
+        .filter(|n| {
+            store
+                .get(&collection, &omitted_filler_key(*n))
+                .unwrap()
+                .is_none()
+        })
+        .count();
+    assert_eq!(lost, 0, "shard retirement deleted live records");
+}

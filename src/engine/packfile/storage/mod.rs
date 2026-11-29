@@ -1831,6 +1831,10 @@ impl Drop for Published {
 /// one-group-per-record path rather than failing.
 const PUT_MANY_JOURNAL_GROUP_LIMIT_BYTES: usize = 64 << 20;
 
+/// Full pack scans one index-less lookup tries before giving up on a shard set
+/// that keeps changing underneath it.
+const OMITTED_SCAN_ATTEMPTS: usize = 8;
+
 struct PutManyProgress {
     generation: u64,
     owned_index: Option<BucketIndex>,
@@ -6070,9 +6074,10 @@ impl PackfileStorage {
     /// Returns the shard handle that owns it, its offset, and whether it is a
     /// removal marker.
     ///
-    /// Open pack files before scanning them: a concurrent repack may retire a
-    /// shard between listing the pool and opening it, so retry once against the
-    /// new shard set. Handles already open stay readable after retirement.
+    /// A concurrent repack may retire a shard between listing the pool and
+    /// opening it. A scan that missed a file cannot say what the newest frame
+    /// is, so it starts over on the new shard set, and fails rather than answer
+    /// from a partial one. Handles already open stay readable after retirement.
     fn newest_omitted_frame(
         &self,
         collection_id: &[u8; 16],
@@ -6082,7 +6087,7 @@ impl PackfileStorage {
             return Ok(None);
         }
         let floor = self.collection_generation_floor(collection_id);
-        for attempt in 0..2 {
+        for _attempt in 0..OMITTED_SCAN_ATTEMPTS {
             let mut best: Option<(u32, u64, Arc<Shard>, bool)> = None;
             let mut saw_missing = false;
             for (_slot, shard) in self.shards.all_shards() {
@@ -6118,12 +6123,15 @@ impl PackfileStorage {
                     }
                 }
             }
-            if saw_missing && attempt == 0 {
+            if saw_missing {
                 continue;
             }
             return Ok(best.map(|(_, offset, shard, removed)| (shard, offset, removed)));
         }
-        Ok(None)
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "pack files kept disappearing during a lookup; retry the read",
+        )))
     }
 
     /// Point read for a collection with no in-memory index. The pack frame is
