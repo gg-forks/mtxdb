@@ -6592,7 +6592,7 @@ fn reopen_rebuilds_an_older_derived_run_from_newer_packs() {
         db.pool(ShardType::State).sync_all().unwrap();
     }
     let dir = run_dir_for(&root, collection);
-    let backup = dir.with_extension("older");
+    let backup = root.join("older-run-backup");
     copy_tree(&dir, &backup);
     {
         let db = Database::open_with_policies(root.clone(), policies).unwrap();

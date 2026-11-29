@@ -6561,15 +6561,20 @@ impl StorageEngine for PackfileStorage {
     }
 
     fn get(&self, collection_id: &[u8; 16], id: &NodeId) -> Result<Option<NodeData>, StorageError> {
-        if !self.overlay_reads_active() {
-            if let Some(binding) = self.run_binding(collection_id) {
-                return Ok(binding
-                    .get(id)?
-                    .and_then(|record| Self::run_node(record.op)));
-            }
-            if self.omits_collection_index(collection_id) {
-                return self.get_omitted(collection_id, id);
-            }
+        if self.overlay_reads_active() {
+            return self
+                .get_read_committed(collection_id, std::slice::from_ref(id))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| StorageError::Internal("single-key read returned no slot".into()));
+        }
+        if let Some(binding) = self.run_binding(collection_id) {
+            return Ok(binding
+                .get(id)?
+                .and_then(|record| Self::run_node(record.op)));
+        }
+        if self.omits_collection_index(collection_id) {
+            return self.get_omitted(collection_id, id);
         }
         self.get_internal(collection_id, id, self.point_for(collection_id))
     }
