@@ -165,7 +165,7 @@ pub struct ServerKey {
     /// The key vanished from the origin's responses without an `expired_ts`, so
     /// it counts as retired at `last_active_ms`.
     pub inferred_retired: bool,
-    /// When the key was retired: the first `expired_ts` observed for it, kept
+    /// When the key was retired: the greatest `expired_ts` observed for it, kept
     /// for good. `None` while no sane `expired_ts` has been seen.
     pub expired_ts: Option<u64>,
     /// The last millisecond a direct fetch may still override a provisional
@@ -180,7 +180,7 @@ impl ServerKey {
         self.key.is_empty()
     }
 
-    /// The effective retirement timestamp: the first `expired_ts`, else the
+    /// The effective retirement timestamp: the greatest observed `expired_ts`, else the
     /// last time an inferred-retired key was seen active, else `None` for a
     /// key still current.
     #[must_use]
@@ -873,8 +873,9 @@ fn overridable(stored: &ServerKey, now_ms: u64) -> bool {
 ///   body returns gets its bytes back.
 /// * Seeing a key active records the observation: it is corroborated, its
 ///   last-active time moves, and an inferred retirement is undone.
-/// * `expired_ts` is first-assignment-wins: the first one seen is kept, and a
-///   different later one is reported and ignored.
+/// * `expired_ts` keeps the greatest value observed for this body. A different
+///   later value is reported, but still contributes to retirement and eviction
+///   ranking.
 /// * A different body replaces the stored one only when a direct fetch meets
 ///   an [`overridable`] provisional binding; the new binding is permanent and
 ///   takes the new source. Any other different body is a collision.
@@ -926,7 +927,8 @@ fn bind(
             let mut issue = None;
             match (stored.expired_ts, observed.expired_ts) {
                 (None, Some(expired)) => key.expired_ts = Some(expired),
-                (Some(first), Some(later)) if first != later => {
+                (Some(previous), Some(observed)) if previous != observed => {
+                    key.expired_ts = Some(previous.max(observed));
                     issue = Some(KeyIssueKind::ExpiredTsConflict);
                 }
                 _ => {}

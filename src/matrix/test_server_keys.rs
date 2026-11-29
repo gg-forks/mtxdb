@@ -565,13 +565,13 @@ fn each_provisional_binding_keeps_its_own_window() {
 }
 
 #[test]
-fn the_first_expired_ts_wins_even_when_it_is_ahead() {
+fn the_greatest_expired_ts_wins_even_when_it_is_ahead() {
     let (db, root) = open("expired");
     let active = [observed("ed25519:a", b"AAAA", 9_000)];
     merge(&db, &update("o", KeySighting::Direct, "d", &active, 1_000)).unwrap();
 
     // A value ahead of `now_ms` is a clock-skew observation, not a malformed
-    // entry: store it as signed and let the ordinary first-value rule apply.
+    // entry: store it as signed and include it in the maximum observed bound.
     let future_ts = 1_000 + 24 * 60 * 60 * 1000;
     let future = [retired("ed25519:a", b"AAAA", 9_000, future_ts)];
     let merged =
@@ -586,12 +586,13 @@ fn the_first_expired_ts_wins_even_when_it_is_ahead() {
         Some(future_ts)
     );
 
-    // A different one, earlier or later, is reported and ignored.
+    // Earlier and later values are reported; the greatest value is retained.
     for other in [900, 800, future_ts + 1] {
         let later = [retired("ed25519:a", b"AAAA", 9_000, other)];
         let merged =
             update_server_keys(&db, &update("o", KeySighting::Direct, "d", &later, 1_000)).unwrap();
-        assert_eq!(merged.keys[0].expired_ts, Some(future_ts));
+        let expected = future_ts.max(other);
+        assert_eq!(merged.keys[0].expired_ts, Some(expected));
         assert_eq!(merged.issues[0].kind, KeyIssueKind::ExpiredTsConflict);
     }
 
@@ -614,10 +615,49 @@ fn the_first_expired_ts_wins_even_when_it_is_ahead() {
             .unwrap()
             .unwrap()
             .expired_ts,
-        Some(future_ts)
+        Some(future_ts + 1)
     );
     drop(db);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn retired_key_eviction_uses_greatest_expired_ts_in_any_observation_order() {
+    fn run(name: &str, expired_order: [u64; 2]) -> Vec<Vec<u8>> {
+        let (db, root) = open(name);
+        let limits = KeyLimits {
+            retired_retained: 1,
+            ..KeyLimits::default()
+        };
+        // A effective retirement is 200 in either order; B retires at 150.
+        for expired_ts in expired_order {
+            let a = [retired("ed25519:a", b"AAAA", 9_000, expired_ts)];
+            update_server_keys(
+                &db,
+                &with_limits(update("o", KeySighting::Direct, "d", &a, 1_000), limits),
+            )
+            .unwrap();
+        }
+        let b = [retired("ed25519:b", b"BBBB", 9_000, 150)];
+        update_server_keys(
+            &db,
+            &with_limits(update("o", KeySighting::Direct, "d", &b, 1_000), limits),
+        )
+        .unwrap();
+
+        let retained = read_server_keys(db.server_info(), b"o")
+            .unwrap()
+            .into_iter()
+            .filter(|key| !key.is_evicted())
+            .map(|key| key.key_id)
+            .collect();
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+        retained
+    }
+
+    assert_eq!(run("evict-t1-then-t2", [100, 200]), [b"ed25519:a".to_vec()]);
+    assert_eq!(run("evict-t2-then-t1", [200, 100]), [b"ed25519:a".to_vec()]);
 }
 
 #[test]
