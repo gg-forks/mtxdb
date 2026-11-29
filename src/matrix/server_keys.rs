@@ -537,6 +537,10 @@ pub fn read_notary_payload(
 }
 
 /// Read the bounded history of complete signed payloads for one origin.
+///
+/// # Errors
+/// Returns an error if the collection cannot be scanned or a stored payload is
+/// truncated.
 pub fn read_signed_payloads(
     store: &PackfileStorage,
     origin: &[u8],
@@ -927,6 +931,10 @@ pub fn update_server_keys(db: &Database, update: &KeyUpdate<'_>) -> Result<KeyMe
 }
 
 /// Merge key metadata and retain the complete source payload atomically.
+///
+/// # Errors
+/// Same as [`update_server_keys`]; the signed payload is stored only when the
+/// merge commits.
 pub fn update_server_keys_with_signed_payload(
     db: &Database,
     update: &KeyUpdate<'_>,
