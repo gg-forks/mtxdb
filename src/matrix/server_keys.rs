@@ -1187,9 +1187,8 @@ fn stage_signed_payload(
         .iter()
         .filter_map(|(_, _, record)| record.direct_seen_ms)
         .max();
-    let direct_seen_ms = (update.sighting == KeySighting::Direct).then(|| {
-        newest_direct_seen_ms.map_or(now_ms, |seen| now_ms.max(seen.saturating_add(1)))
-    });
+    let direct_seen_ms = (update.sighting == KeySighting::Direct)
+        .then(|| newest_direct_seen_ms.map_or(now_ms, |seen| now_ms.max(seen.saturating_add(1))));
     let incoming = SignedPayloadRecord {
         payload: payload.to_vec(),
         sighting: update.sighting,
