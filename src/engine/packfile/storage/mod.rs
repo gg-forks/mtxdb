@@ -2371,6 +2371,14 @@ pub struct PackfileStorage {
     /// with the long scan phase.
     #[cfg(test)]
     replay_snapshot_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only pause after an omitted frame is appended but before its shard
+    /// ownership is recorded, exercising the delta snapshot lock boundary.
+    #[cfg(test)]
+    omitted_append_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only notifications immediately before and after the delta writer
+    /// acquires its collection snapshot locks.
+    #[cfg(test)]
+    delta_snapshot_lock_hook: parking_lot::Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
     /// Session state for the incremental index delta log: the base checkpoint
     /// fingerprint + generations the log continues, and the frames accumulated
     /// since the last persist. See [`DeltaLogState`].
@@ -5689,6 +5697,10 @@ impl PackfileStorage {
         let (slot, offset, disk_bytes, published) =
             self.append_put_record(collection_id, id, data, metadata)?;
         if omitted {
+            #[cfg(test)]
+            if let Some(hook) = self.omitted_append_hook.lock().clone() {
+                hook();
+            }
             // Packs are the index's source of truth. Record the shard so
             // retention keeps it, and clear a delete marker once the new
             // generation's first frame is durable.

@@ -17135,6 +17135,89 @@ fn omitted_shard_inventory_survives_delta_replay_without_the_sidecar() {
     }
 }
 
+#[test]
+fn delta_snapshot_waits_for_omitted_append_ownership_recording() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let dir = test_dir("omitted_inventory_append_delta_race");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xD9; 16];
+    let sibling = [0x73; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let store = Arc::new(open_omitted(&dir, &omitted, Some(16 * 1024)));
+
+    // Establish a checkpoint that covers the omitted collection, then leave a
+    // sibling index mutation for the next sync's delta-only path.
+    store
+        .put(&sibling, &distinct_id(1), &omitted_value(1))
+        .unwrap();
+    store.sync_all().unwrap();
+    store
+        .put(&sibling, &distinct_id(2), &omitted_value(2))
+        .unwrap();
+
+    let appended = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    {
+        let appended = Arc::clone(&appended);
+        let resume = Arc::clone(&resume);
+        *store.omitted_append_hook.lock() = Some(Arc::new(move || {
+            appended.wait();
+            resume.wait();
+        }));
+    }
+    let writer_store = Arc::clone(&store);
+    let writer = std::thread::spawn(move || {
+        writer_store.put(&collection, &distinct_id(9), &omitted_value(9))
+    });
+    appended.wait(); // The pack frame exists; shard ownership is not recorded yet.
+
+    let (lock_tx, lock_rx) = channel();
+    *store.delta_snapshot_lock_hook.lock() = Some(Arc::new(move |acquired| {
+        lock_tx.send(acquired).unwrap();
+    }));
+    let sync_store = Arc::clone(&store);
+    let syncer = std::thread::spawn(move || sync_store.sync_all());
+    lock_rx.recv_timeout(Duration::from_secs(5)).unwrap(); // Snapshot began.
+    assert_eq!(
+        lock_rx.recv_timeout(Duration::from_millis(100)),
+        Err(RecvTimeoutError::Timeout),
+        "delta snapshot passed the omitted collection's in-flight append"
+    );
+
+    resume.wait();
+    writer.join().unwrap().unwrap();
+    assert!(lock_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    syncer.join().unwrap().unwrap();
+    *store.omitted_append_hook.lock() = None;
+    *store.delta_snapshot_lock_hook.lock() = None;
+
+    let checkpoint = PackfileStorage::index_checkpoint_path(&dir);
+    let base = store.delta_state.lock().base_fingerprint.unwrap();
+    let log = delta::read_delta_log(&PackfileStorage::delta_path(&dir, base)).unwrap();
+    assert!(log.operations.iter().any(|operation| matches!(
+        operation,
+        DeltaOperation::OmittedShardBytes { collection_id, .. } if *collection_id == collection
+    )));
+    assert!(checkpoint.exists());
+    drop(store);
+    fs::remove_file(dir.join("shard_collections.bin")).unwrap();
+
+    let reopened = open_omitted(&dir, &omitted, Some(16 * 1024));
+    assert_eq!(reopened.open_timings().unwrap().path, OpenPath::Checkpoint);
+    assert!(reopened
+        .get(&collection, &distinct_id(9))
+        .unwrap()
+        .is_some());
+    reopened
+        .repack_collection_reachable(&sibling, |_, _| Vec::new())
+        .unwrap();
+    assert!(reopened
+        .get(&collection, &distinct_id(9))
+        .unwrap()
+        .is_some());
+}
+
 fn newest_manifest_file(dir: &std::path::Path) -> PathBuf {
     std::fs::read_dir(dir)
         .unwrap()

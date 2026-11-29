@@ -1057,6 +1057,10 @@ impl PackfileStorage {
             recovery_pause_hook: parking_lot::Mutex::new(None),
             #[cfg(test)]
             replay_snapshot_hook: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            omitted_append_hook: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            delta_snapshot_lock_hook: parking_lot::Mutex::new(None),
             journal: parking_lot::Mutex::new(None),
             journal_pool: std::sync::atomic::AtomicU8::new(0),
             requires_journal,

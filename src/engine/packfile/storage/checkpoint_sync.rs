@@ -1326,6 +1326,12 @@ impl PackfileStorage {
             let state = self.delta_state.lock();
             ids.extend(state.pending.keys().copied());
         }
+        // Omitted collections have no resident index or pending delta key
+        // until their appended frame's shard ownership is recorded. Lock all
+        // configured omitted collections before flushing packs and sampling
+        // the delta fingerprint, so an in-flight append cannot enter the pack
+        // fingerprint ahead of its OmittedShardBytes operation.
+        ids.extend(self.omitted_index_collections.iter().copied());
         ids.extend(
             self.dirty_omitted_shards
                 .lock()
@@ -1335,7 +1341,15 @@ impl PackfileStorage {
         ids.sort_unstable();
         ids.dedup();
         let lock_arcs: Vec<_> = ids.iter().map(|id| self.put_mutex(id)).collect();
+        #[cfg(test)]
+        if let Some(hook) = self.delta_snapshot_lock_hook.lock().clone() {
+            hook(false);
+        }
         let guards: Vec<_> = lock_arcs.iter().map(|lock| lock.lock()).collect();
+        #[cfg(test)]
+        if let Some(hook) = self.delta_snapshot_lock_hook.lock().clone() {
+            hook(true);
+        }
 
         // A put may have completed after the caller's initial dirty flush but
         // before these locks were acquired. Flush again while the snapshot set
