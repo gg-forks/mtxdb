@@ -111,7 +111,9 @@ pub struct SignedPayloadRecord {
     /// Source of the latest direct sighting, or the original source when no
     /// direct sighting has occurred.
     pub sighting: KeySighting,
-    /// Timestamp of the most recent direct fetch of this exact payload.
+    /// Monotonic millisecond marker for the most recent direct fetch of this
+    /// exact payload; advances on same-millisecond observations to preserve
+    /// fetch order.
     pub direct_seen_ms: Option<u64>,
     /// Maximum response validity observed for this payload.
     pub valid_until_ts: u64,
@@ -1181,10 +1183,17 @@ fn stage_signed_payload(
         rows.push((timestamp, id, record));
     }
 
+    let newest_direct_seen_ms = rows
+        .iter()
+        .filter_map(|(_, _, record)| record.direct_seen_ms)
+        .max();
+    let direct_seen_ms = (update.sighting == KeySighting::Direct).then(|| {
+        newest_direct_seen_ms.map_or(now_ms, |seen| now_ms.max(seen.saturating_add(1)))
+    });
     let incoming = SignedPayloadRecord {
         payload: payload.to_vec(),
         sighting: update.sighting,
-        direct_seen_ms: (update.sighting == KeySighting::Direct).then_some(now_ms),
+        direct_seen_ms,
         valid_until_ts: update
             .observed
             .iter()
