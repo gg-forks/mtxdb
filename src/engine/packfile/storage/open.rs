@@ -13,10 +13,10 @@ use crate::shard::ShardPool;
 use crate::storage::StorageError;
 
 use super::{
-    persisted_collection_order, CollectionScanOutput, DeltaLogState, IndexTables, OpenPath,
-    OpenTimings, OperationTimings, PackfileStorage, ReadPlanPolicy, ReloadMode, ScanInsertConfig,
-    StreamingOpenScan, SwizzleFn, SyncDiagnostics, SyncTotals, DEFAULT_CACHE_CAPACITY,
-    DEFAULT_DELTA_FSYNC_BUDGET_BYTES, DEFAULT_PACK_FSYNC_BUDGET_BYTES,
+    pack_backing, persisted_collection_order, CollectionScanOutput, DeltaLogState, IndexTables,
+    OpenPath, OpenTimings, OperationTimings, PackfileStorage, ReadPlanPolicy, ReloadMode,
+    ScanInsertConfig, StreamingOpenScan, SwizzleFn, SyncDiagnostics, SyncTotals,
+    DEFAULT_CACHE_CAPACITY, DEFAULT_DELTA_FSYNC_BUDGET_BYTES, DEFAULT_PACK_FSYNC_BUDGET_BYTES,
     DEFAULT_REPACK_THRESHOLD_ENTRIES,
 };
 
@@ -400,16 +400,13 @@ impl PackfileStorage {
         )
     }
 
-    /// Record which collections this store leaves out of its index, and refuse
-    /// an open that does not name all of them. A checkpoint written without
-    /// such a collection would otherwise make it look absent.
-    ///
-    /// The record is durable before the handle can write.
-    fn require_omitted_setting(
+    /// Read and validate which collections a previous session left out of its
+    /// index. A checkpoint written without such a collection would otherwise
+    /// make it look absent. Returns the saved set without changing it.
+    fn validate_omitted_setting(
         base_dir: &Path,
         configured: &HashSet<[u8; 16]>,
-        writable: bool,
-    ) -> Result<(), std::io::Error> {
+    ) -> Result<HashSet<[u8; 16]>, std::io::Error> {
         let path = base_dir.join("index.omitted");
         let saved = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -432,9 +429,16 @@ impl PackfileStorage {
                 ),
             ));
         }
-        if !writable || saved_set == *configured {
-            return Ok(());
-        }
+        Ok(saved_set)
+    }
+
+    /// Record the configured index-omitted set durably before the handle can
+    /// write.
+    fn write_omitted_setting(
+        base_dir: &Path,
+        configured: &HashSet<[u8; 16]>,
+    ) -> Result<(), std::io::Error> {
+        let path = base_dir.join("index.omitted");
         let mut ids: Vec<_> = configured.iter().copied().collect();
         ids.sort_unstable();
         crate::shard::create_dir_all_durable(base_dir)?;
@@ -443,6 +447,63 @@ impl PackfileStorage {
         fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
         fs::rename(&temp, &path)?;
         crate::shard::sync_directory(base_dir)
+    }
+
+    /// Require durable proof that the packs can rebuild every index-omitted
+    /// collection, and create it only for a provably empty pool.
+    ///
+    /// `index.omitted` records configuration. This record records that a
+    /// checked copy of the collection is in the packs, so a damaged run
+    /// manifest cannot be read as permission to replace the only copy.
+    fn require_pack_backing(
+        base_dir: &Path,
+        configured: &HashSet<[u8; 16]>,
+        writable: bool,
+        pool_empty: bool,
+    ) -> Result<(), std::io::Error> {
+        let path = base_dir.join("pack.backing");
+        let Some(backing) = pack_backing::read(base_dir)? else {
+            if configured.is_empty() {
+                return Ok(());
+            }
+            if !writable {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} is missing while this read-only open leaves collections out of its index",
+                        path.display()
+                    ),
+                ));
+            }
+            if !pool_empty {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} is missing and this pool already holds data; only a checked migration may make a collection pack-backed",
+                        path.display()
+                    ),
+                ));
+            }
+            let mut backing = pack_backing::PackBacking::default();
+            for collection_id in configured {
+                // A provably empty pool has no records to lose, so the packs
+                // are complete through LSN 0.
+                backing.insert(*collection_id, 0);
+            }
+            return pack_backing::write(base_dir, &backing);
+        };
+        for collection_id in configured {
+            if backing.get(collection_id).is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} does not prove the packs back collection {collection_id:?}; refusing to treat its runs as derived",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Open with collections whose packs are authoritative and whose in-memory
@@ -610,7 +671,7 @@ impl PackfileStorage {
             .map(|(id, shard)| (id, shard.pack_id, shard.path.clone(), shard.file_len()))
             .collect();
 
-        Self::require_omitted_setting(&base_dir, &omitted_index_collections, writable)?;
+        let saved_omitted = Self::validate_omitted_setting(&base_dir, &omitted_index_collections)?;
 
         // A checkpoint from the previous session's last sync lets us skip the
         // rescan and index rebuild entirely. It is only trusted when every
@@ -630,6 +691,23 @@ impl PackfileStorage {
         // always yields a bound <= the coverage of the checkpoint/scan below.
         let durable_state = Self::durable_index_state(&base_dir);
         let read_covered = Self::journal_lsn_with(&base_dir, durable_state.covered_lsn);
+        let runs_empty = match fs::read_dir(base_dir.join("runs")) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error),
+        };
+        // Only a pool that has never held this collection may be granted a
+        // fresh proof. Everything else needs an explicit checked migration.
+        let pool_empty = open_shards.is_empty()
+            && deleted_collections.is_empty()
+            && collection_generation_fences.is_empty()
+            && read_covered == 0
+            && !Self::journal_required_path(&base_dir).exists()
+            && runs_empty;
+        Self::require_pack_backing(&base_dir, &omitted_index_collections, writable, pool_empty)?;
+        if writable && saved_omitted != omitted_index_collections {
+            Self::write_omitted_setting(&base_dir, &omitted_index_collections)?;
+        }
         // A writable open restores collection versions from the versions file
         // or a checkpoint's logical-version section. If neither exists while
         // the WAL still claims coverage, opening would report version 0 for

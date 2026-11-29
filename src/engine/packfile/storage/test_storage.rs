@@ -17235,3 +17235,196 @@ fn omitted_lookup_errors_after_every_pack_file_keeps_disappearing() {
         "the error names the unstable shard set: {error}"
     );
 }
+
+fn tree_bytes(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push((
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(&path).unwrap(),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if root.exists() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+fn authoritative_run_dir(pack_dir: &std::path::Path, collection: [u8; 16]) -> PathBuf {
+    pack_dir
+        .join("runs")
+        .join(format!("{:032x}", u128::from_be_bytes(collection)))
+}
+
+#[test]
+fn authoritative_runs_without_a_manifest_cannot_be_rebuilt_from_packs() {
+    use crate::index::run_store::RunStore;
+    use crate::index::sorted_run::{RunOp, RunRecord};
+
+    let dir = test_dir("authoritative_no_manifest");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let pack_dir = dir.join("packs");
+    let collection = [0xE8; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let store = open_omitted(&pack_dir, &omitted, None);
+
+    let run_dir = authoritative_run_dir(&pack_dir, collection);
+    {
+        let mut runs = RunStore::create(&run_dir, collection, 8).unwrap();
+        runs.apply_rebuild(
+            [0x31; 16],
+            RunRecord {
+                lsn: 1,
+                op: RunOp::Put(vec![7; 8]),
+            },
+        )
+        .unwrap();
+        runs.flush(1).unwrap();
+    }
+    for entry in fs::read_dir(&run_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("manifest-"))
+        {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    // A legacy authoritative pool has no proof outside its run files.
+    fs::remove_file(pack_dir.join("pack.backing")).unwrap();
+    let before = tree_bytes(&run_dir);
+
+    let error = store
+        .rebuild_run_store_from_packs(collection, 8, &run_dir)
+        .expect_err("the actual rebuild must not infer PackDerived from its own argument");
+    assert!(
+        error.to_string().contains("pack.backing"),
+        "the refusal names the missing proof: {error}"
+    );
+    assert_eq!(
+        tree_bytes(&run_dir),
+        before,
+        "the refused rebuild wrote nothing"
+    );
+
+    drop(store);
+    let error =
+        PackfileStorage::open_with_omitted_index_collections(pack_dir.clone(), None, omitted)
+            .err()
+            .expect("a non-empty pool without proof must not reopen as pack-backed");
+    assert!(
+        error.to_string().contains("pack.backing"),
+        "the open names the missing proof: {error}"
+    );
+    assert_eq!(
+        tree_bytes(&run_dir),
+        before,
+        "a failed open leaves the only copy untouched"
+    );
+}
+
+#[test]
+fn derived_rebuild_requires_pack_backing() {
+    let dir = test_dir("derived_rebuild_no_backing");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xE9; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let store = open_omitted(&dir, &omitted, None);
+    store
+        .put(&collection, &omitted_filler_key(1), &omitted_value(3))
+        .unwrap();
+    store.sync_all().unwrap();
+    fs::remove_file(dir.join("pack.backing")).unwrap();
+
+    let run_dir = dir.join("runs");
+    let error = store
+        .rebuild_run_store_from_packs(collection, 8, &run_dir)
+        .expect_err("the proof is what authorizes replacing runs");
+    assert!(
+        error.to_string().contains("pack.backing"),
+        "the refusal names the missing proof: {error}"
+    );
+    assert!(
+        !run_dir.exists(),
+        "the refused rebuild must not create the run directory"
+    );
+}
+
+#[test]
+fn pack_backing_newer_than_the_packs_fails_the_rebuild() {
+    let dir = test_dir("backing_ahead_of_packs");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xEA; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let store = open_omitted(&dir, &omitted, None);
+    store
+        .put(&collection, &omitted_filler_key(1), &omitted_value(3))
+        .unwrap();
+    store.sync_all().unwrap();
+    let mut backing = super::pack_backing::PackBacking::default();
+    backing.insert(collection, 10_000);
+    super::pack_backing::write(&dir, &backing).unwrap();
+
+    let run_dir = dir.join("runs");
+    let error = store
+        .rebuild_run_store_from_packs(collection, 8, &run_dir)
+        .expect_err("packs behind the proof must not be scanned");
+    assert!(
+        error.to_string().contains("only through LSN 10000"),
+        "the refusal names the proof boundary: {error}"
+    );
+    assert!(!run_dir.exists());
+}
+
+#[test]
+fn damaged_pack_backing_fails_the_open() {
+    let dir = test_dir("damaged_pack_backing");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xEB; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    {
+        let _store = open_omitted(&dir, &omitted, None);
+    }
+    fs::write(dir.join("pack.backing"), b"not a proof").unwrap();
+    let error = PackfileStorage::open_with_omitted_index_collections(dir.clone(), None, omitted)
+        .err()
+        .expect("a damaged proof must fail the open");
+    assert!(
+        error.to_string().contains("pack.backing") && error.to_string().contains("damaged"),
+        "the error names the damaged proof: {error}"
+    );
+}
+
+#[test]
+fn a_pool_that_already_holds_data_needs_a_migration_before_omission() {
+    let dir = test_dir("omitted_nonempty_no_proof");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xEC; 16];
+    {
+        let store = PackfileStorage::open(dir.clone()).unwrap();
+        store
+            .put(&collection, &distinct_id(1), &omitted_value(3))
+            .unwrap();
+        store.sync_all().unwrap();
+    }
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let error = PackfileStorage::open_with_omitted_index_collections(dir, None, omitted)
+        .err()
+        .expect("an existing pool must not gain a proof from configuration alone");
+    assert!(
+        error.to_string().contains("already holds data"),
+        "the error asks for a migration: {error}"
+    );
+}

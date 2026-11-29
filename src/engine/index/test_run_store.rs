@@ -1490,12 +1490,16 @@ fn open_removes_interrupted_rebuild_chunks_and_orphan_runs() {
 fn empty_stream_leaves_no_run_or_temp_file() {
     let temp = TempDir::new();
     let dir = temp.store();
+    let proof = PackDerivedProof {
+        collection_id: COLLECTION,
+        converted_through_lsn: 0,
+    };
     let store = RunStore::replace_with_stream(
         &dir,
         COLLECTION,
         8,
         9,
-        RunOrigin::PackDerived,
+        RunSource::pack_derived(proof),
         0,
         |_| Ok(()),
     )
@@ -1515,5 +1519,54 @@ fn empty_stream_leaves_no_run_or_temp_file() {
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("tmp"))),
         "an empty rebuild must not leave a temp file: {names:?}"
+    );
+}
+
+#[test]
+fn a_pack_derived_replacement_needs_proof_when_the_manifest_is_gone() {
+    let temp = TempDir::new();
+    let dir = temp.store();
+    let mut store = create(&temp);
+    put(&mut store, 1, 1, 10);
+    store.flush(1).expect("flush");
+    drop(store);
+    let before = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    for name in &before {
+        if name.to_string_lossy().starts_with("manifest-") {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+    let after_manifest_removal = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+
+    let error = RunStore::replace_with_stream(
+        &dir,
+        COLLECTION,
+        8,
+        1,
+        RunSource {
+            origin: RunOrigin::PackDerived,
+            proof: None,
+        },
+        1,
+        |_| Ok(()),
+    )
+    .expect_err("without external proof the only copy must not be replaced");
+    assert!(
+        matches!(error, RunStoreError::UnprovenOrigin(_)),
+        "the refusal names the missing proof: {error}"
+    );
+    let after = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        after, after_manifest_removal,
+        "the refused replace wrote nothing"
     );
 }

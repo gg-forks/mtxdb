@@ -76,6 +76,33 @@ pub enum RunOrigin {
     Authoritative,
 }
 
+/// Durable evidence, kept outside the run files, that a collection's packs are
+/// complete enough to replace its runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PackDerivedProof {
+    /// The collection the proof names.
+    pub(crate) collection_id: [u8; 16],
+    /// The pack LSN the checked copy reached when the proof was written.
+    pub(crate) converted_through_lsn: u64,
+}
+
+/// Where a replacement's data comes from, and the proof that permits it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RunSource {
+    origin: RunOrigin,
+    proof: Option<PackDerivedProof>,
+}
+
+impl RunSource {
+    /// A replacement backed by a durable proof outside the run files.
+    pub(crate) fn pack_derived(proof: PackDerivedProof) -> Self {
+        Self {
+            origin: RunOrigin::PackDerived,
+            proof: Some(proof),
+        }
+    }
+}
+
 impl RunOrigin {
     fn tag(self) -> u8 {
         match self {
@@ -129,6 +156,8 @@ pub enum RunStoreError {
         /// The origin the caller asked to replace.
         requested: RunOrigin,
     },
+    /// A pack-derived replacement has no usable proof outside the run files.
+    UnprovenOrigin(&'static str),
 }
 
 impl fmt::Display for RunStoreError {
@@ -151,6 +180,9 @@ impl fmt::Display for RunStoreError {
                 f,
                 "run store origin is {stored:?}, not {requested:?}; refusing to replace it"
             ),
+            Self::UnprovenOrigin(what) => {
+                write!(f, "run store cannot prove the packs may replace it: {what}")
+            }
         }
     }
 }
@@ -660,14 +692,14 @@ impl RunStore {
         collection_id: [u8; 16],
         value_len: u16,
         covered_lsn: u64,
-        origin: RunOrigin,
+        source: RunSource,
         expected_entries: u64,
         push: impl FnOnce(&mut SortedRunWriter) -> Result<(), RunStoreError>,
     ) -> Result<Self, RunStoreError> {
         fs::create_dir_all(dir)?;
         let names = file_names(dir)?;
         let mut publication =
-            Self::replacement_plan(dir, &names, collection_id, value_len, origin)?;
+            Self::replacement_plan(dir, &names, collection_id, value_len, covered_lsn, source)?;
         publication.run_number = publication.run_number.max(1);
         Self::publish_single_run(
             dir,
@@ -680,6 +712,28 @@ impl RunStore {
         )
     }
 
+    /// Validate the external proof for a replacement whose own manifest cannot
+    /// establish the origin.
+    fn require_proof(
+        collection_id: [u8; 16],
+        covered_lsn: u64,
+        proof: Option<PackDerivedProof>,
+        why: &'static str,
+    ) -> Result<(), RunStoreError> {
+        let proof = proof.ok_or(RunStoreError::UnprovenOrigin(why))?;
+        if proof.collection_id != collection_id {
+            return Err(RunStoreError::UnprovenOrigin(
+                "the proof names another collection",
+            ));
+        }
+        if proof.converted_through_lsn > covered_lsn {
+            return Err(RunStoreError::UnprovenOrigin(
+                "the proof is newer than the pack coverage",
+            ));
+        }
+        Ok(())
+    }
+
     /// Choose the run number and manifest generation that replace `dir`'s
     /// current state, after proving the replacement is allowed.
     fn replacement_plan(
@@ -687,12 +741,18 @@ impl RunStore {
         names: &[String],
         collection_id: [u8; 16],
         value_len: u16,
-        origin: RunOrigin,
+        covered_lsn: u64,
+        source: RunSource,
     ) -> Result<RunPublication, RunStoreError> {
+        let origin = source.origin;
+        let proof = source.proof;
         let highest_run = highest_run_number(names);
         let Some(generation) = newest_manifest(names) else {
             if origin == RunOrigin::Authoritative && highest_run > 0 {
                 return Err(RunStoreError::NoManifest);
+            }
+            if origin == RunOrigin::PackDerived {
+                Self::require_proof(collection_id, covered_lsn, proof, "the manifest is missing")?;
             }
             return Ok(RunPublication {
                 run_number: highest_run.saturating_add(1),
@@ -731,12 +791,16 @@ impl RunStore {
                 })
             }
             Err(RunStoreError::Corrupt(_)) if origin == RunOrigin::PackDerived => {
-                // The packs are the authoritative copy, so a corrupt manifest
-                // cannot make these runs the only one. Number the replacement
-                // above every file present and let the normal open remove the
-                // old set once the new manifest is durable. An I/O error still
-                // fails: it may be a transient read failure, not a replaceable
-                // manifest.
+                // The packs are the authoritative copy only when a proof
+                // outside these files says so. A corrupt manifest loses the
+                // in-file origin, so it cannot authorize its own replacement.
+                // An I/O error still fails: it may be a transient read failure.
+                Self::require_proof(
+                    collection_id,
+                    covered_lsn,
+                    proof,
+                    "the manifest is unreadable",
+                )?;
                 Ok(RunPublication {
                     run_number: highest_run.saturating_add(1),
                     generation: generation.saturating_add(1),

@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::RwLock;
 
 use super::{packfile, PackfileStorage};
-use crate::index::run_store::{CompactionOutcome, RunOrigin, RunStore, RunStoreError};
+use crate::index::run_store::{
+    CompactionOutcome, PackDerivedProof, RunSource, RunStore, RunStoreError,
+};
 use crate::index::sorted_run::{RunOp, RunRecord};
 use crate::journal::{JournalCoordinator, Mutation};
 use crate::layout::ShardType;
@@ -122,6 +124,18 @@ impl RunBinding {
                 "pool {} has unconfigured run collection {other}",
                 pool_dir.display()
             )));
+        }
+        // A collection with an external pack-backing proof must never become
+        // authoritative: the proof says packs hold its data, so creating
+        // authoritative runs here would contradict it.
+        if let Some(backing) = super::pack_backing::read(pool_dir).map_err(StorageError::Io)? {
+            if backing.get(&config.collection_id).is_some() {
+                return Err(refuse(format!(
+                    "pool {} proves collection {name} is pack-backed; it cannot also be an \
+                     authoritative run collection",
+                    pool_dir.display()
+                )));
+            }
         }
         let dir: PathBuf = pool_dir.join(RUNS_DIR).join(&name);
         let store = if names.is_empty() {
@@ -455,12 +469,35 @@ impl PackfileStorage {
                 ),
             )));
         }
+        // The proof lives outside the run files, so a damaged manifest cannot
+        // authorize replacing runs the packs do not hold. Read it before
+        // touching `dest`.
+        let proof = self
+            .pack_backing_entry(&collection_id)
+            .map_err(StorageError::Io)?
+            .ok_or_else(|| {
+                StorageError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "no pack.backing proof for collection {collection_id:?}; refusing to rebuild its runs from packs"
+                    ),
+                ))
+            })?;
         let value_len_usize = usize::from(value_len);
         // Use the pack position alone. `durable_coverage` is the smaller of
         // the packs and every attached run store, so a lagging run would make
         // valid pack frames look newer than the scan boundary and fail the
         // rebuild. Log reclamation still uses the combined minimum.
         let boundary = self.pack_durable_coverage();
+        if proof.converted_through_lsn > boundary {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "pack.backing proves collection {collection_id:?} only through LSN {}, but the packs cover {boundary}",
+                    proof.converted_through_lsn
+                ),
+            )));
+        }
         fs::create_dir_all(dest).map_err(StorageError::Io)?;
 
         if self.is_deleted_collection(&collection_id) {
@@ -469,7 +506,7 @@ impl PackfileStorage {
                 collection_id,
                 value_len,
                 boundary,
-                RunOrigin::PackDerived,
+                RunSource::pack_derived(proof),
                 0,
                 |_| Ok(()),
             )
@@ -487,6 +524,7 @@ impl PackfileStorage {
                 collection_id,
                 value_len,
                 boundary,
+                proof,
             );
         }
 
@@ -495,7 +533,7 @@ impl PackfileStorage {
             collection_id,
             value_len,
             boundary,
-            RunOrigin::PackDerived,
+            RunSource::pack_derived(proof),
             chunk_entries,
             |run| merge_rebuild_chunks(run, &chunk_paths, value_len_usize),
         )
@@ -580,6 +618,7 @@ fn finish_single_rebuild_chunk(
     collection_id: [u8; 16],
     value_len: u16,
     boundary: u64,
+    proof: PackDerivedProof,
 ) -> Result<RunStore, StorageError> {
     dedup_rebuild_chunk(entries);
     let expected = entries.len() as u64;
@@ -588,7 +627,7 @@ fn finish_single_rebuild_chunk(
         collection_id,
         value_len,
         boundary,
-        RunOrigin::PackDerived,
+        RunSource::pack_derived(proof),
         expected,
         |run| {
             for entry in entries.iter() {

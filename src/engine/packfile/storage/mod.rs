@@ -40,6 +40,7 @@ use read_journal::ReadJournal;
 pub use read_journal::ReadSnapshot;
 mod checkpoint_sync;
 mod open;
+mod pack_backing;
 mod recovery;
 mod removal;
 mod repack;
@@ -2789,6 +2790,17 @@ impl PackfileStorage {
                 config.collection_id
             )));
         }
+        // A collection this handle leaves out of its index is pack-backed by
+        // definition. Making it authoritative would put the two origins in the
+        // same directory, and a lost manifest could then be replaced from packs
+        // that never held its records.
+        if self.omits_collection_index(&config.collection_id) {
+            return Err(StorageError::Unsupported(format!(
+                "collection {:?} has a pack-backed proof; refusing to open it as an \
+                 authoritative run store",
+                config.collection_id
+            )));
+        }
         let binding = RunBinding::open(&self.base_dir, config, facts)?;
         let floor = binding.delete_floor_lsn();
         self.run_bindings
@@ -2932,6 +2944,22 @@ impl PackfileStorage {
 
     /// Whether this collection is configured as a derived run: its packs are
     /// authoritative and no in-memory `CollectionIndex` is built for it.
+    /// The durable proof that the packs may replace `collection_id`'s runs.
+    /// An unreadable record is an error, never a missing proof.
+    fn pack_backing_entry(
+        &self,
+        collection_id: &[u8; 16],
+    ) -> std::io::Result<Option<crate::index::run_store::PackDerivedProof>> {
+        Ok(pack_backing::read(&self.base_dir)?.and_then(|backing| {
+            backing
+                .get(collection_id)
+                .map(|entry| crate::index::run_store::PackDerivedProof {
+                    collection_id: entry.collection_id,
+                    converted_through_lsn: entry.converted_through_lsn,
+                })
+        }))
+    }
+
     fn omits_collection_index(&self, collection_id: &[u8; 16]) -> bool {
         self.omitted_index_collections.contains(collection_id)
     }
