@@ -1282,6 +1282,42 @@ fn open_read_committed_serves_the_overlay_in_one_call() {
 }
 
 #[test]
+fn a_read_only_store_cannot_force_a_checkpoint() {
+    let dir = test_dir("read_only_force_checkpoint");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let store = PackfileStorage::open(dir.clone()).unwrap();
+    store
+        .put(
+            &TEST_COLLECTION,
+            &distinct_id(0x21),
+            &NodeData::new(bytes::Bytes::from_static(b"x")),
+        )
+        .unwrap();
+    store.sync_all().unwrap();
+    drop(store);
+
+    let checkpoint_path = PackfileStorage::index_checkpoint_path(&dir);
+    let before = fs::read(&checkpoint_path).unwrap();
+    let reader = PackfileStorage::open_read_only(dir).unwrap();
+    for result in [
+        reader.force_index_checkpoint(),
+        reader.force_index_checkpoint_detached(),
+    ] {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, StorageError::Unsupported(_)),
+            "a read-only handle must refuse the write: {error:?}"
+        );
+    }
+    drop(reader);
+    assert_eq!(
+        fs::read(&checkpoint_path).unwrap(),
+        before,
+        "a refused force must not rewrite the checkpoint"
+    );
+}
+
+#[test]
 fn force_index_checkpoint_rewrites_with_and_without_pending_delta() {
     let dir = test_dir("force_index_checkpoint");
     let wal = dir.join("wal.bin");
@@ -4944,9 +4980,34 @@ fn an_offline_checkpoint_preserves_the_persisted_version_floor() {
     // from, so it must keep the durable table rather than replace it.
     fs::remove_file(&wal).unwrap();
     let store = PackfileStorage::open(pack_dir.clone()).unwrap();
-    store.force_index_checkpoint().unwrap();
-    drop(store);
 
+    // A damaged or missing versions file fails the checkpoint and stays as it
+    // is, instead of being replaced by an empty table.
+    let versions_path = pack_dir.join(crate::index::versions::INDEX_VERSIONS_FILE);
+    let saved = fs::read(&versions_path).unwrap();
+    fs::write(&versions_path, b"damaged").unwrap();
+    assert!(store.force_index_checkpoint().is_err());
+    assert_eq!(fs::read(&versions_path).unwrap(), b"damaged");
+    fs::remove_file(&versions_path).unwrap();
+    assert!(store.force_index_checkpoint().is_err());
+    assert!(!versions_path.exists());
+    fs::write(&versions_path, &saved).unwrap();
+
+    // A valid but empty sidecar must not hide versions still present in the
+    // checkpoint (for example after an interrupted two-file checkpoint tail).
+    crate::index::versions::write_versions(&versions_path, &[], before_versions.covered_lsn)
+        .unwrap();
+    assert!(store.force_index_checkpoint().is_err());
+    assert!(
+        crate::index::versions::read_versions(&versions_path)
+            .unwrap()
+            .versions
+            .is_empty(),
+        "the conflicting sidecar remains untouched"
+    );
+    fs::write(&versions_path, saved).unwrap();
+
+    store.force_index_checkpoint().unwrap();
     let after = crate::index::versions::read_versions(
         &pack_dir.join(crate::index::versions::INDEX_VERSIONS_FILE),
     )
@@ -4964,6 +5025,20 @@ fn an_offline_checkpoint_preserves_the_persisted_version_floor() {
         before_coverage,
         "offline checkpoint lowered journal coverage"
     );
+
+    // A crash after installing a newer checkpoint but before replacing its
+    // versions file can leave a valid, older versions file. Maintenance must
+    // select the checkpoint's newer snapshot instead of rolling it back.
+    crate::index::versions::write_versions(
+        &versions_path,
+        &[],
+        before_versions.covered_lsn.saturating_sub(1),
+    )
+    .unwrap();
+    store.force_index_checkpoint().unwrap();
+    drop(store);
+    let recovered = crate::index::versions::read_versions(&versions_path).unwrap();
+    assert_eq!(recovered, before_versions);
 }
 
 #[test]
@@ -4995,11 +5070,17 @@ fn pack_frames_rebuild_inline_runs_after_remove_delete_recreate_and_repack() {
     // generation sidecars must still drive the rebuild.
     fs::remove_file(&wal).unwrap();
     let store = PackfileStorage::open(pack_dir).unwrap();
-    // No journal is attached, so this direct put is the only write whose frame
-    // has no `last_write_lsn`: the rebuild must keep it at version 0.
+    // No journal is attached, so this is the only write whose frame has no
+    // `last_write_lsn`: the rebuild must keep it at version 0. Public writes are
+    // refused on a versioned store, so build the frame below that check.
     let legacy = distinct_id(36);
     store
-        .put(&collection, &legacy, &NodeData::from_slice(b"legacy!!"))
+        .put_internal(
+            &collection,
+            &legacy,
+            &NodeData::from_slice(b"legacy!!"),
+            None,
+        )
         .unwrap();
     store.sync_all().unwrap();
     assert_eq!(

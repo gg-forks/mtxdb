@@ -756,6 +756,18 @@ impl PackfileStorage {
         // before the index was loaded. Bound to the loaded index, never
         // re-read from disk by the overlay.
         let read_covered_lsn = AtomicU64::new(read_covered);
+        // A damaged file counts as saved history: it cannot be shown to be empty.
+        let has_saved_versions = match crate::index::versions::read_versions_strict(
+            &Self::index_versions_path(&base_dir),
+        ) {
+            Ok(Some(snapshot)) => {
+                snapshot.covered_lsn > 0
+                    || !snapshot.versions.is_empty()
+                    || Self::checkpoint_has_versions(&base_dir)
+            }
+            Ok(None) => read_covered > 0 || Self::checkpoint_has_versions(&base_dir),
+            Err(_) => true,
+        };
         // This cache tracks the raw file, not the broader recovered coverage
         // which may also come from the versions file.
         let persisted_journal_lsn = Self::read_journal_lsn_file(&base_dir);
@@ -803,6 +815,7 @@ impl PackfileStorage {
             replay_snapshot_hook: parking_lot::Mutex::new(None),
             journal: parking_lot::Mutex::new(None),
             journal_pool: std::sync::atomic::AtomicU8::new(0),
+            has_saved_versions,
             journal_recovery: parking_lot::Mutex::new(Vec::new()),
             run_bindings: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             replaying: AtomicBool::new(false),

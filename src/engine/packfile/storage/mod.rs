@@ -2331,6 +2331,8 @@ pub struct PackfileStorage {
     /// [`Self::enable_shared_journal`]; read on the publish and replay hot
     /// paths, so it is a plain atomic rather than behind the journal mutex.
     journal_pool: std::sync::atomic::AtomicU8,
+    /// Whether the store already held collection versions when it was opened.
+    has_saved_versions: bool,
     /// Committed groups recovered when the journal was opened, retained for
     /// [`Self::replay_journal`] to re-apply after a reopen.
     journal_recovery: parking_lot::Mutex<Vec<crate::journal::CommittedGroup>>,
@@ -2738,10 +2740,22 @@ impl PackfileStorage {
         }
     }
 
-    /// Refuse a direct write to a run-backed collection. Its writes must be
-    /// published as one journal group before they reach the store, which only
-    /// the transaction path can promise.
-    fn reject_direct_run_write(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+    /// Refuse a direct write that this handle cannot version or recover.
+    ///
+    /// A run-backed collection's writes must be published as one journal group
+    /// before they reach the store, which only the transaction path can promise.
+    ///
+    /// A store with saved collection versions takes them from journal LSNs.
+    /// Without a journal a write would leave the old version in place, so a
+    /// conditional commit holding it would overwrite the new data. Repacking
+    /// changes no logical content and does not pass through here.
+    fn reject_direct_write(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        if self.has_saved_versions && self.journal().is_none() {
+            return Err(StorageError::Unsupported(
+                "this store has saved collection versions; direct writes need its journal enabled"
+                    .to_owned(),
+            ));
+        }
         if self.run_binding(collection_id).is_some() {
             return Err(StorageError::Unsupported(
                 "a run-backed collection must be written through DatabaseTransaction".to_owned(),
@@ -5175,7 +5189,7 @@ impl PackfileStorage {
         expected_digest: &Digest32,
         role: Option<&[u8]>,
     ) -> Result<(), StorageError> {
-        self.reject_direct_run_write(collection_id)?;
+        self.reject_direct_write(collection_id)?;
         let digest = crate::storage::content_digest(algorithm, &data.bytes);
         if &digest != expected_digest {
             return Err(StorageError::Corrupt(format!(
@@ -5980,7 +5994,7 @@ impl StorageEngine for PackfileStorage {
         metadata: &CollectionMetadata,
         records: &[(NodeId, NodeData)],
     ) -> Result<(), StorageError> {
-        self.reject_direct_run_write(collection_id)?;
+        self.reject_direct_write(collection_id)?;
         validate_established_batch_inputs(records)?;
         if !metadata.verify_collection_id(collection_id) {
             return Err(StorageError::Internal(
@@ -6049,7 +6063,7 @@ impl StorageEngine for PackfileStorage {
         collection_id: &[u8; 16],
         records: &[(NodeId, NodeData)],
     ) -> Result<(), StorageError> {
-        self.reject_direct_run_write(collection_id)?;
+        self.reject_direct_write(collection_id)?;
         validate_established_batch_inputs(records)?;
         if records.is_empty() {
             return Ok(());
@@ -6331,7 +6345,7 @@ impl StorageEngine for PackfileStorage {
         id: &NodeId,
         data: &NodeData,
     ) -> Result<(), StorageError> {
-        self.reject_direct_run_write(collection_id)?;
+        self.reject_direct_write(collection_id)?;
         let _latency = if self.stats_enabled.load(Ordering::Relaxed) {
             OperationTimer::new(&self.operation_timings.put)
         } else {
@@ -6345,7 +6359,7 @@ impl StorageEngine for PackfileStorage {
         collection_id: &[u8; 16],
         entries: &[(NodeId, NodeData)],
     ) -> Result<usize, StorageError> {
-        self.reject_direct_run_write(collection_id)?;
+        self.reject_direct_write(collection_id)?;
         let _latency = if self.stats_enabled.load(Ordering::Relaxed) {
             OperationTimer::new(&self.operation_timings.put_many)
         } else {
@@ -6359,7 +6373,7 @@ impl StorageEngine for PackfileStorage {
     }
 
     fn delete_collection(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
-        self.reject_direct_run_write(collection_id)?;
+        self.reject_direct_write(collection_id)?;
         let _snapshot_gate = self.read_snapshot_gate.lock();
         // Acquire the collection's put mutex to serialize with any in-flight put,
         // preventing a concurrent put from resurrecting the collection after we
@@ -6939,6 +6953,11 @@ impl PackfileStorage {
     /// # Errors
     /// Propagates any shard-fsync or checkpoint-write failure.
     pub fn force_index_checkpoint(&self) -> Result<(), StorageError> {
+        if !self.shards.is_writable() {
+            return Err(StorageError::Unsupported(
+                "a read-only store cannot rewrite its index checkpoint".to_owned(),
+            ));
+        }
         self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
         self.shards.sync_dirty().map_err(StorageError::Io)?;
         let _persist_guard = self.index_persist_lock.lock();
@@ -6971,6 +6990,11 @@ impl PackfileStorage {
     /// # Errors
     /// Propagates any shard-fsync failure from the synchronous fallback.
     pub fn force_index_checkpoint_detached(&self) -> Result<(), StorageError> {
+        if !self.shards.is_writable() {
+            return Err(StorageError::Unsupported(
+                "a read-only store cannot rewrite its index checkpoint".to_owned(),
+            ));
+        }
         if !self.background_checkpoint.load(Ordering::Relaxed) {
             return self.force_index_checkpoint();
         }

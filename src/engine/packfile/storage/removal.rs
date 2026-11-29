@@ -121,7 +121,7 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         node_id: &NodeId,
     ) -> Result<bool, StorageError> {
-        self.reject_direct_run_write(collection_id)?;
+        self.reject_direct_write(collection_id)?;
         let _snapshot_gate = self.read_snapshot_gate.lock();
         let collection_arc = self.put_mutex(collection_id);
         let _collection_guard = collection_arc.lock();

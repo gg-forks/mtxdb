@@ -71,6 +71,11 @@ impl PackfileStorage {
         // override them: a reader's overlay starts at its pack checkpoint,
         // which can lag the runs, so older entries there already live in the
         // runs and may precede a newer run record for the same id.
+        //
+        // Only writable handles bind runs today, and they have no read journal.
+        // Before a read-only handle binds them: `scan_overlay` refreshes that
+        // journal and may reload newer runs after the snapshot below, losing
+        // changes. Refresh first and hold its guard across both steps.
         let (durable, covered_lsn) = binding.live_entries()?;
         let (puts, removes, deleted) = self.scan_overlay(collection_id, covered_lsn)?;
         let mut work: Vec<ScanWork> = if deleted {

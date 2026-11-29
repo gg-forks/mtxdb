@@ -171,6 +171,74 @@ impl PackfileStorage {
         Some(journal.collection_versions_through(pool, covered_lsn))
     }
 
+    /// The saved version table to carry forward when no journal is enabled, or
+    /// `None` with a live journal or on a store that has none.
+    fn offline_versions(
+        &self,
+    ) -> Result<Option<crate::index::versions::VersionsSnapshot>, StorageError> {
+        if self.journal().is_some() {
+            return Ok(None);
+        }
+        let saved = crate::index::versions::read_versions_strict(&Self::index_versions_path(
+            &self.base_dir,
+        ))
+        .map_err(StorageError::Io)?;
+        let checkpoint_path = Self::index_checkpoint_path(&self.base_dir);
+        // A checkpoint can be newer than the versions file if a previous tail
+        // installed its checkpoint and crashed before installing the matching
+        // versions file. Preserve whichever durable snapshot has higher
+        // coverage; otherwise an offline maintenance checkpoint could roll the
+        // version baseline back to the older file.
+        let checkpoint = crate::index::checkpoint::read_checkpoint(&checkpoint_path);
+        if saved.is_none()
+            && (self.has_saved_versions || checkpoint_path.exists() && checkpoint.is_none())
+        {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "index.checkpoint is unreadable and index.versions is missing",
+            )));
+        }
+        match (saved, checkpoint) {
+            (Some(versions), Some(checkpoint)) if checkpoint.covered_lsn > versions.covered_lsn => {
+                Ok(Some(crate::index::versions::VersionsSnapshot {
+                    covered_lsn: checkpoint.covered_lsn,
+                    versions: checkpoint.logical_versions,
+                }))
+            }
+            (Some(versions), Some(checkpoint))
+                if checkpoint.covered_lsn == versions.covered_lsn
+                    && checkpoint.logical_versions != versions.versions =>
+            {
+                Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "index.versions and index.checkpoint disagree at the same coverage",
+                )))
+            }
+            (Some(versions), _) => Ok(Some(versions)),
+            (None, Some(checkpoint))
+                if checkpoint.covered_lsn > 0 || !checkpoint.logical_versions.is_empty() =>
+            {
+                Ok(Some(crate::index::versions::VersionsSnapshot {
+                    covered_lsn: checkpoint.covered_lsn,
+                    versions: checkpoint.logical_versions,
+                }))
+            }
+            (None, _) => Ok(None),
+        }
+    }
+
+    /// Whether the checkpoint on disk records any collection version.
+    pub(super) fn checkpoint_has_versions(base_dir: &std::path::Path) -> bool {
+        let path = Self::index_checkpoint_path(base_dir);
+        match crate::index::checkpoint::read_checkpoint(&path) {
+            Some(checkpoint) => !checkpoint.logical_versions.is_empty(),
+            // A damaged checkpoint may have held the only recoverable copy of
+            // a version floor. Treat its contents as unknown rather than
+            // allowing a journal-less write to assume the pool is unversioned.
+            None => path.exists(),
+        }
+    }
+
     /// Persist the full per-collection index state to `index.checkpoint`, so
     /// the next open can load it instead of rescanning every packfile.
     ///
@@ -347,12 +415,7 @@ impl PackfileStorage {
         // Without a live journal this handle cannot snapshot versions, so carry
         // the durable table forward. Read it before rotating the delta epoch so
         // a damaged file fails the capture without leaving an orphan epoch.
-        let offline_versions = if self.journal().is_none() {
-            crate::index::versions::read_versions_strict(&Self::index_versions_path(&self.base_dir))
-                .map_err(StorageError::Io)?
-        } else {
-            None
-        };
+        let offline_versions = self.offline_versions()?;
         let serialize_started = std::time::Instant::now();
 
         // Rotate the delta epoch while still locked. Every collection's

@@ -6173,3 +6173,89 @@ fn a_retired_removal_marker_leaves_the_persisted_version_floor() {
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A write made without the journal could not move the record's version, so a
+/// conditional commit holding the old one would silently overwrite it.
+#[test]
+fn a_versioned_store_refuses_direct_writes_without_its_journal() {
+    for remove_log in [false, true] {
+        check_offline_open_keeps_versions(remove_log);
+    }
+}
+
+fn check_offline_open_keeps_versions(remove_log: bool) {
+    use crate::storage::{StorageEngine as _, StorageError};
+
+    let root = test_root(if remove_log {
+        "offline_write_refused_no_log"
+    } else {
+        "offline_write_refused"
+    });
+    let collection = [0xE7; 16];
+    let key = node(2);
+    let token = {
+        let db = Database::open(root.clone()).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, key, &data(b"first!!!"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+        let (_, versions) = db
+            .begin_transaction()
+            .get_with_record_versions(ShardType::State, &collection, &[key])
+            .unwrap();
+        versions[0]
+    };
+    {
+        let layout = crate::layout::DatabaseLayout::open_read_only(root.clone()).unwrap();
+        let store = crate::PackfileStorage::open(layout.pool_path(ShardType::State)).unwrap();
+        let refused = |result: Result<(), StorageError>| {
+            assert!(
+                matches!(result, Err(StorageError::Unsupported(_))),
+                "{result:?}"
+            );
+        };
+        refused(store.put(&collection, &key, &data(b"offline!")));
+        refused(
+            store
+                .put_many(&collection, &[(key, data(b"offline!"))])
+                .map(|_| ()),
+        );
+        refused(store.remove_record(&collection, &key).map(|_| ()));
+        refused(store.delete_collection(&collection));
+        // Maintenance that keeps the logical content is still allowed.
+        store.force_index_checkpoint().unwrap();
+    }
+    if remove_log {
+        let layout = crate::layout::DatabaseLayout::open_read_only(root.clone()).unwrap();
+        std::fs::remove_file(layout.shared_wal_path()).unwrap();
+    }
+    let db = Database::open(root.clone()).unwrap();
+    let (records, versions) = db
+        .begin_transaction()
+        .get_with_record_versions(ShardType::State, &collection, &[key])
+        .unwrap();
+    assert_eq!(records[0].as_ref().unwrap().bytes.as_ref(), b"first!!!");
+    assert_eq!(versions[0], token);
+    let stale = db.begin_transaction();
+    stale
+        .expect_record_version(ShardType::State, collection, key, 0)
+        .unwrap();
+    stale
+        .put(ShardType::State, collection, key, &data(b"stale!!!"))
+        .unwrap();
+    assert!(matches!(
+        stale.commit(),
+        Err(StorageError::StaleRead { .. })
+    ));
+    let current = db.begin_transaction();
+    current
+        .expect_record_version(ShardType::State, collection, key, token)
+        .unwrap();
+    current
+        .put(ShardType::State, collection, key, &data(b"fresh!!!"))
+        .unwrap();
+    current.commit().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
