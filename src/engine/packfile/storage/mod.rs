@@ -2002,6 +2002,13 @@ pub const DEFAULT_PACK_FSYNC_BUDGET_BYTES: u64 = 8 << 20;
 /// Zero disables it.
 pub const DEFAULT_DELTA_FSYNC_BUDGET_BYTES: u64 = 1 << 20;
 
+/// Test-only pause callback shared by the storage test hooks.
+#[cfg(test)]
+type TestPauseHook = Option<Arc<dyn Fn() + Send + Sync>>;
+/// Test-only lock-phase callback (false before, true after acquisition).
+#[cfg(test)]
+type TestLockHook = Option<Arc<dyn Fn(bool) + Send + Sync>>;
+
 /// A content-addressed packfile storage engine backed by a global shard pool.
 ///
 /// All collections share a small pool of shard files (~4, each ~2GB), keeping
@@ -2365,20 +2372,20 @@ pub struct PackfileStorage {
     /// Test-only: runs after the recovery scan and before its totals are
     /// swapped in, so a test can hold recovery inside that window.
     #[cfg(test)]
-    recovery_pause_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    recovery_pause_hook: parking_lot::Mutex<TestPauseHook>,
     /// Test-only pause after replay boundary/lease capture and before the
     /// pack walk, used to prove transaction activation is no longer serialized
     /// with the long scan phase.
     #[cfg(test)]
-    replay_snapshot_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    replay_snapshot_hook: parking_lot::Mutex<TestPauseHook>,
     /// Test-only pause after an omitted frame is appended but before its shard
     /// ownership is recorded, exercising the delta snapshot lock boundary.
     #[cfg(test)]
-    omitted_append_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    omitted_append_hook: parking_lot::Mutex<TestPauseHook>,
     /// Test-only notifications immediately before and after the delta writer
     /// acquires its collection snapshot locks.
     #[cfg(test)]
-    delta_snapshot_lock_hook: parking_lot::Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
+    delta_snapshot_lock_hook: parking_lot::Mutex<TestLockHook>,
     /// Session state for the incremental index delta log: the base checkpoint
     /// fingerprint + generations the log continues, and the frames accumulated
     /// since the last persist. See [`DeltaLogState`].
