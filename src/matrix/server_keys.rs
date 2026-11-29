@@ -62,10 +62,20 @@ type PayloadRankMap = BTreeMap<PayloadBodyIdentity, PayloadRank>;
 static UPDATE_LOCKS: LazyLock<[Mutex<()>; UPDATE_LOCK_STRIPES]> =
     LazyLock::new(|| std::array::from_fn(|_| Mutex::new(())));
 
-fn update_lock(collection: &[u8; 16]) -> &'static Mutex<()> {
-    let stripe = usize::from(collection[0] ^ collection[7] ^ collection[15]) % UPDATE_LOCK_STRIPES;
-    &UPDATE_LOCKS[stripe]
+fn lock_stripe(id: &[u8; 16]) -> usize {
+    usize::from(id[0] ^ id[7] ^ id[15]) % UPDATE_LOCK_STRIPES
 }
+
+fn update_lock(collection: &[u8; 16]) -> &'static Mutex<()> {
+    &UPDATE_LOCKS[lock_stripe(collection)]
+}
+
+#[path = "server_key_pins.rs"]
+mod pins;
+pub use pins::{
+    pin_event_keys, read_event_pins, read_pinned_event_ids, read_pinned_keys, release_event_keys,
+    PinnedKey,
+};
 
 /// How firmly a key is bound to its origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,8 +213,8 @@ pub struct KeyLimits {
     pub active_per_response: usize,
     /// Most retired keys one response may carry; more rejects the response.
     pub retired_per_response: usize,
-    /// Most retired keys, with key bytes, kept per origin. The rest are
-    /// evicted to their digest binding.
+    /// Most unpinned retired keys, with key bytes, kept per origin. The rest
+    /// are evicted to their digest binding. See [`pin_event_keys`].
     pub retired_retained: usize,
     /// Most digest bindings per origin and bucket; a new key id past it is
     /// refused, never made room for.
@@ -990,6 +1000,8 @@ pub const MAX_KEY_ID_BYTES: usize = 255;
 /// Retire every stored key a direct snapshot left out, then evict retired keys
 /// below the retention floor.
 ///
+/// A key whose bound body any event pins is neither counted nor evicted.
+///
 /// The order is corroborated before uncorroborated, then retirement timestamp
 /// descending, then `algorithm:key_id` ascending. Evicting clears the key bytes
 /// and keeps the digest binding. Returns the issues for the keys evicted now.
@@ -997,6 +1009,7 @@ fn retire_and_evict(
     current: &mut BTreeMap<[u8; 16], ServerKey>,
     seen: &BTreeSet<[u8; 16]>,
     update: &KeyUpdate<'_>,
+    pinned: &BTreeSet<(Vec<u8>, [u8; 32])>,
 ) -> Vec<KeyIssue> {
     if update.snapshot && update.sighting == KeySighting::Direct {
         for (id, key) in current.iter_mut() {
@@ -1007,7 +1020,11 @@ fn retire_and_evict(
     }
     let mut retained: Vec<&ServerKey> = current
         .values()
-        .filter(|key| key.retirement_ts().is_some() && !key.is_evicted())
+        .filter(|key| {
+            key.retirement_ts().is_some()
+                && !key.is_evicted()
+                && !pinned.contains(&(key.key_id.clone(), key.digest))
+        })
         .collect();
     retained.sort_by(|a, b| {
         b.corroborated
@@ -1528,7 +1545,12 @@ fn try_update(
             order.push(id);
         }
     }
-    issues.extend(retire_and_evict(&mut current, &seen, update));
+    // The caller holds the origin's update lock, as every pin change does.
+    let pinned = read_pinned_keys(db.server_info(), update.origin)?
+        .into_iter()
+        .map(|key| (key.key_id, key_digest(&key.body)))
+        .collect();
+    issues.extend(retire_and_evict(&mut current, &seen, update, &pinned));
     for (id, key) in &current {
         if stored.get(id) != Some(key) {
             put_server_key(&tx, update.origin, key)?;

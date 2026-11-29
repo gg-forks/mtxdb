@@ -804,6 +804,189 @@ fn retired_keys_are_evicted_in_the_msc_order_and_keep_their_digest() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn pin(key_id: &str, body: &[u8]) -> PinnedKey {
+    PinnedKey {
+        origin: b"o".to_vec(),
+        key_id: key_id.as_bytes().to_vec(),
+        body: body.to_vec(),
+    }
+}
+
+/// Merge `keys` with room for `retained` unpinned retired keys, returning the
+/// key ids evicted.
+fn evictions(db: &Database, keys: &[ObservedKey], retained: usize, now_ms: u64) -> Vec<Vec<u8>> {
+    let limits = KeyLimits {
+        retired_retained: retained,
+        ..KeyLimits::default()
+    };
+    let batch = update("o", KeySighting::Direct, "d", keys, now_ms);
+    let mut evicted: Vec<_> = update_server_keys(db, &with_limits(batch, limits))
+        .unwrap()
+        .issues
+        .into_iter()
+        .filter(|issue| {
+            matches!(
+                issue.kind,
+                KeyIssueKind::Evicted | KeyIssueKind::EvictedCorroborated
+            )
+        })
+        .map(|issue| issue.key_id)
+        .collect();
+    evicted.sort();
+    evicted
+}
+
+fn bound(db: &Database, key_id: &str) -> ServerKey {
+    read_server_key(db.server_info(), b"o", key_id.as_bytes())
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_pinned_key_is_neither_counted_nor_evicted() {
+    let (db, root) = open("pinned");
+    // All uncorroborated, and `p` ranks last, so only the pin can save it.
+    let p = [retired("ed25519:p", b"PPPP", 9_000, 10)];
+    assert!(evictions(&db, &p, 2, 20).is_empty());
+    pin_event_keys(&db, b"$one", &[pin("ed25519:p", b"PPPP")]).unwrap();
+    let more = [
+        retired("ed25519:a", b"AAAA", 9_000, 100),
+        retired("ed25519:b", b"BBBB", 9_000, 200),
+        retired("ed25519:c", b"CCCC", 9_000, 300),
+    ];
+    // Three unpinned keys over a limit of two: exactly one goes.
+    assert_eq!(evictions(&db, &more, 2, 400), [b"ed25519:a".to_vec()]);
+    assert!(!bound(&db, "ed25519:p").is_evicted());
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn pinned_keys_survive_newer_corroborated_keys() {
+    let (db, root) = open("pinned-pressure");
+    let p = [retired("ed25519:p", b"PPPP", 9_000, 10)];
+    assert!(evictions(&db, &p, 1, 20).is_empty());
+    pin_event_keys(&db, b"$one", &[pin("ed25519:p", b"PPPP")]).unwrap();
+    let active = [
+        observed("ed25519:a", b"AAAA", 9_000),
+        observed("ed25519:b", b"BBBB", 9_000),
+    ];
+    assert!(evictions(&db, &active, 1, 30).is_empty());
+    let old = [
+        retired("ed25519:a", b"AAAA", 9_000, 40),
+        retired("ed25519:b", b"BBBB", 9_000, 50),
+    ];
+    assert_eq!(evictions(&db, &old, 1, 60), [b"ed25519:a".to_vec()]);
+    assert!(!bound(&db, "ed25519:p").is_evicted());
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_body_stays_pinned_until_its_last_event_is_released() {
+    let (db, root) = open("pin-release");
+    let first = [retired("ed25519:p", b"PPPP", 9_000, 10)];
+    assert!(evictions(&db, &first, 1, 20).is_empty());
+    let keys = [pin("ed25519:p", b"PPPP")];
+    pin_event_keys(&db, b"$one", &keys).unwrap();
+    // A retry must not need a second release.
+    pin_event_keys(&db, b"$one", &keys).unwrap();
+    pin_event_keys(&db, b"$two", &keys).unwrap();
+    let a = [retired("ed25519:a", b"AAAA", 9_000, 100)];
+    assert!(evictions(&db, &a, 1, 110).is_empty());
+
+    release_event_keys(&db, b"$one").unwrap();
+    release_event_keys(&db, b"$one").unwrap();
+    assert!(read_event_pins(db.server_info(), b"$one")
+        .unwrap()
+        .is_empty());
+    assert_eq!(read_pinned_keys(db.server_info(), b"o").unwrap(), keys);
+    let b = [retired("ed25519:b", b"BBBB", 9_000, 200)];
+    assert_eq!(evictions(&db, &b, 1, 210), [b"ed25519:a".to_vec()]);
+
+    release_event_keys(&db, b"$two").unwrap();
+    assert!(read_pinned_keys(db.server_info(), b"o").unwrap().is_empty());
+    assert!(read_pinned_event_ids(db.server_info()).unwrap().is_empty());
+    let c = [retired("ed25519:c", b"CCCC", 9_000, 300)];
+    assert_eq!(
+        evictions(&db, &c, 1, 310),
+        [b"ed25519:b".to_vec(), b"ed25519:p".to_vec()]
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_body_other_than_the_bound_one_can_be_pinned() {
+    let (db, root) = open("pin-alternate");
+    let a = [retired("ed25519:a", b"AAAA", 9_000, 10)];
+    assert!(evictions(&db, &a, 1, 20).is_empty());
+    pin_event_keys(&db, b"$one", &[pin("ed25519:a", b"XXXX")]).unwrap();
+    assert_eq!(
+        read_pinned_keys(db.server_info(), b"o").unwrap(),
+        [pin("ed25519:a", b"XXXX")]
+    );
+    // The binding is untouched, and its unpinned body gets no exemption.
+    assert_eq!(bound(&db, "ed25519:a").key, b"AAAA");
+    let b = [retired("ed25519:b", b"BBBB", 9_000, 100)];
+    assert_eq!(evictions(&db, &b, 1, 110), [b"ed25519:a".to_vec()]);
+    assert_eq!(
+        read_pinned_keys(db.server_info(), b"o").unwrap(),
+        [pin("ed25519:a", b"XXXX")]
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn every_body_published_under_one_key_id_is_pinned_independently() {
+    let (db, root) = open("pin-reused-id");
+    let bodies: Vec<Vec<u8>> = (0..10u8).map(|n| vec![n + 1; 4]).collect();
+    for (n, body) in bodies.iter().enumerate() {
+        let event_id = format!("$event{n}");
+        pin_event_keys(&db, event_id.as_bytes(), &[pin("ed25519:a", body)]).unwrap();
+    }
+    let held = |db: &Database| -> Vec<Vec<u8>> {
+        read_pinned_keys(db.server_info(), b"o")
+            .unwrap()
+            .into_iter()
+            .map(|key| key.body)
+            .collect()
+    };
+    assert_eq!(held(&db), bodies);
+    release_event_keys(&db, b"$event3").unwrap();
+    let mut expected = bodies.clone();
+    expected.remove(3);
+    assert_eq!(held(&db), expected);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn pinning_an_evicted_body_restores_it_and_survives_reopening() {
+    let (db, root) = open("pin-restore");
+    let old = [
+        retired("ed25519:a", b"AAAA", 9_000, 10),
+        retired("ed25519:b", b"BBBB", 9_000, 20),
+    ];
+    assert_eq!(evictions(&db, &old, 1, 30), [b"ed25519:a".to_vec()]);
+    pin_event_keys(&db, b"$one", &[pin("ed25519:a", b"AAAA")]).unwrap();
+    assert_eq!(bound(&db, "ed25519:a").key, b"AAAA");
+    db.server_info().sync_all().unwrap();
+    drop(db);
+
+    let db = Database::open(root.clone()).unwrap();
+    assert_eq!(
+        read_pinned_event_ids(db.server_info()).unwrap(),
+        [b"$one".to_vec()]
+    );
+    let c = [retired("ed25519:c", b"CCCC", 9_000, 40)];
+    assert_eq!(evictions(&db, &c, 1, 50), [b"ed25519:b".to_vec()]);
+    assert_eq!(bound(&db, "ed25519:a").key, b"AAAA");
+    drop(db);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn evicting_a_corroborated_key_is_flagged() {
     let (db, root) = open("flood");
