@@ -1179,7 +1179,7 @@ fn stage_signed_payload(
     db: &Database,
     update: &KeyUpdate<'_>,
     payload: &[u8],
-) -> Result<bool, StorageError> {
+) -> Result<Option<KeyIssue>, StorageError> {
     let origin = update.origin;
     let now_ms = update.now_ms;
     let collection = derive_id(SIGNED_PAYLOADS_DOMAIN, origin);
@@ -1257,7 +1257,10 @@ fn stage_signed_payload(
     // key update, and leave the history untouched: rows that only this payload
     // would have superseded must stay.
     if keep.len() > limit {
-        return Ok(false);
+        return Ok(Some(KeyIssue {
+            key_id: Vec::new(),
+            kind: KeyIssueKind::PayloadDeclined,
+        }));
     }
 
     tx.expect_collection_version(SERVER_INFO_POOL, collection, version)?;
@@ -1278,7 +1281,7 @@ fn stage_signed_payload(
             tx.remove(SERVER_INFO_POOL, collection, id)?;
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// Read every retained payload for `collection`, rejecting a digest collision
@@ -1622,12 +1625,7 @@ fn try_update(
         put_notary_payload(&tx, update.origin, payload)?;
     }
     if let Some(payload) = signed_payload {
-        if !stage_signed_payload(&tx, db, update, payload)? {
-            issues.push(KeyIssue {
-                key_id: Vec::new(),
-                kind: KeyIssueKind::PayloadDeclined,
-            });
-        }
+        issues.extend(stage_signed_payload(&tx, db, update, payload)?);
     }
     tx.commit()?;
     Ok(KeyMerge {
