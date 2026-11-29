@@ -2102,16 +2102,21 @@ fn pretty_print_payload(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(output)
 }
 
-/// Decode the compact event-reference payload: version, event collection ID,
-/// little-endian event-ID length, then the canonical `$event_id` bytes. The
-/// room ID is not stored.
+/// Decode the compact event-reference payload: version, reserved byte, event
+/// collection ID, little-endian event-ID length, then canonical `$event_id`
+/// bytes. The room ID is not stored.
 fn decode_event_reference(bytes: &[u8]) -> Option<Vec<u8>> {
-    const PREFIX_LEN: usize = 1 + 16 + 2;
-    if bytes.len() < PREFIX_LEN || bytes[0] != 1 {
+    const COLLECTION_START: usize = 2;
+    const LENGTH_OFFSET: usize = COLLECTION_START + 16;
+    const PREFIX_LEN: usize = LENGTH_OFFSET + 2;
+    if bytes.len() < PREFIX_LEN || bytes[0] != 1 || bytes[1] != 0 {
         return None;
     }
-    let collection_id: [u8; 16] = bytes[1..17].try_into().ok()?;
-    let event_id_len = usize::from(u16::from_le_bytes([bytes[17], bytes[18]]));
+    let collection_id: [u8; 16] = bytes[COLLECTION_START..LENGTH_OFFSET].try_into().ok()?;
+    let event_id_len = usize::from(u16::from_le_bytes([
+        bytes[LENGTH_OFFSET],
+        bytes[LENGTH_OFFSET + 1],
+    ]));
     if event_id_len != bytes.len().checked_sub(PREFIX_LEN)? {
         return None;
     }
