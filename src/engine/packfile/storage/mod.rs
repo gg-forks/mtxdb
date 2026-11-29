@@ -7602,8 +7602,11 @@ impl PackfileStorage {
         // several such groups into one fsync. On a shared journal, tag the
         // frame with this store's pool so recovery can route it.
         let batch = [mutation()];
-        self.require_shared_journal().map_err(StorageError::Io)?;
-        let result = match pool_from_tag(self.journal_pool.load(Ordering::Acquire)) {
+        let pool = pool_from_tag(self.journal_pool.load(Ordering::Acquire));
+        if pool.is_some() {
+            self.require_shared_journal().map_err(StorageError::Io)?;
+        }
+        let result = match pool {
             Some(pool) => journal
                 .publish_group_tagged(pool, &batch)
                 .map(|receipt| receipt.last_lsn),
@@ -7641,8 +7644,11 @@ impl PackfileStorage {
             self.record_published_mutation(started);
             return Ok(None);
         };
-        self.require_shared_journal().map_err(StorageError::Io)?;
-        let result = match pool_from_tag(self.journal_pool.load(Ordering::Acquire)) {
+        let pool = pool_from_tag(self.journal_pool.load(Ordering::Acquire));
+        if pool.is_some() {
+            self.require_shared_journal().map_err(StorageError::Io)?;
+        }
+        let result = match pool {
             Some(pool) => journal.publish_group_tagged(pool, mutations),
             None => journal.publish_group(mutations),
         }

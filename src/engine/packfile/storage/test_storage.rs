@@ -1335,6 +1335,10 @@ fn force_index_checkpoint_rewrites_with_and_without_pending_delta() {
             &NodeData::new(bytes::Bytes::from_static(b"w")),
         )
         .unwrap();
+    assert!(
+        !dir.join("journal.required").exists(),
+        "a standalone journal must not mark the pool as requiring a shared WAL"
+    );
     store.sync_all().unwrap();
 
     // Empty delta log: no further mutations yet. A normal sync would be a
