@@ -6029,6 +6029,14 @@ fn format_delta_operation(operation: &mtxdb::index::delta::DeltaOperation) -> St
             "kind=versions covered_lsn={covered_lsn} collections={}",
             entries.len()
         ),
+        DeltaOperation::OmittedShardBytes {
+            collection_id,
+            pack_id,
+            disk_bytes,
+        } => format!(
+            "kind=omitted_shard_bytes collection=0x{} pack_id={pack_id} disk_bytes={disk_bytes}",
+            hex::encode(collection_id)
+        ),
         DeltaOperation::Redo(record) => {
             use mtxdb::index::redo::RedoOp;
             let detail = match record.op {

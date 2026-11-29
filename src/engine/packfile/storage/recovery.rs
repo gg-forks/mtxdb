@@ -163,6 +163,19 @@ impl PackfileStorage {
             timings.checkpoint_reject = Some(CheckpointReject::MissingOrMalformed);
             return None;
         };
+        let Some(mut omitted_inventory) = checkpoint.omitted_shards.clone() else {
+            timings.checkpoint_reject = Some(CheckpointReject::MissingOrMalformed);
+            return None;
+        };
+        if omitted_index_collections.iter().any(|collection_id| {
+            omitted_inventory
+                .covered_collections
+                .binary_search(collection_id)
+                .is_err()
+        }) {
+            timings.checkpoint_reject = Some(CheckpointReject::MissingOrMalformed);
+            return None;
+        }
         let covered_lsn = checkpoint.covered_lsn;
         let fingerprint_started = std::time::Instant::now();
         let packs: Vec<(PackId, u64)> = open_shards
@@ -424,6 +437,37 @@ impl PackfileStorage {
                 }
                 // A coverage claim changes no index state; it is read
                 // separately (see `durable_coverage_from_disk`).
+                DeltaOperation::OmittedShardBytes {
+                    collection_id,
+                    pack_id,
+                    disk_bytes,
+                } => {
+                    if omitted_inventory
+                        .covered_collections
+                        .binary_search(&collection_id)
+                        .is_err()
+                        || !pack_lookup.get(&pack_id).is_some_and(|(_, pack_len)| {
+                            !pack_id.is_zero() && disk_bytes <= *pack_len
+                        })
+                    {
+                        timings.checkpoint_reject = Some(CheckpointReject::DeltaOperationInvalid);
+                        return None;
+                    }
+                    match omitted_inventory
+                        .shard_bytes
+                        .binary_search_by_key(&(collection_id, pack_id), |(id, pack, _)| {
+                            (*id, *pack)
+                        }) {
+                        Ok(index) if disk_bytes == 0 => {
+                            omitted_inventory.shard_bytes.remove(index);
+                        }
+                        Ok(index) => omitted_inventory.shard_bytes[index].2 = disk_bytes,
+                        Err(index) if disk_bytes > 0 => omitted_inventory
+                            .shard_bytes
+                            .insert(index, (collection_id, pack_id, disk_bytes)),
+                        Err(_) => {}
+                    }
+                }
                 DeltaOperation::Coverage { .. } | DeltaOperation::Versions { .. } => {}
             }
         }
@@ -487,7 +531,6 @@ impl PackfileStorage {
             index_identity_reads,
             ..CollectionScanOutput::default()
         };
-        let mut omitted_counts: HashMap<[u8; 16], HashMap<u16, u64>> = HashMap::new();
         let mut collection_order = Vec::with_capacity(checkpoint.collections.len());
         let mut current_len: HashMap<[u8; 16], u32> =
             HashMap::with_capacity(checkpoint.collections.len());
@@ -555,11 +598,8 @@ impl PackfileStorage {
             };
             current_len.insert(loaded.collection_id, len);
             if omitted_index_collections.contains(&loaded.collection_id) {
-                // The packs remain authoritative. Decode the snapshot only to
-                // learn this generation's shard distribution, then drop it:
-                // no `CollectionGeneration` is published and no delta entry may
-                // name it again.
-                omitted_counts.insert(loaded.collection_id, index.slot_counts());
+                // Inventory records, rather than an index snapshot or optional
+                // sidecar, are authoritative for omitted collection ownership.
                 continue;
             }
             scan_out.collections.insert(
@@ -665,6 +705,51 @@ impl PackfileStorage {
             }
         }
 
+        // Replace any incidental sidecar/slot-walk ownership for omitted IDs
+        // with the CRC-verified checkpoint inventory. Never trust the optional
+        // sidecar to prove that an omitted collection's shard list is complete.
+        for collection_id in omitted_index_collections {
+            scan_out.collection_shards.remove(collection_id);
+            for collections in scan_out.shard_collections.values_mut() {
+                collections.remove(collection_id);
+            }
+            for collections in scan_out.collection_disk_bytes.values_mut() {
+                collections.remove(collection_id);
+            }
+        }
+        scan_out
+            .shard_collections
+            .retain(|_, collections| !collections.is_empty());
+        scan_out
+            .collection_disk_bytes
+            .retain(|_, collections| !collections.is_empty());
+        for (collection_id, pack_id, disk_bytes) in &omitted_inventory.shard_bytes {
+            if !omitted_index_collections.contains(collection_id) {
+                continue;
+            }
+            if !open_shards.iter().any(|(_, open_pack, _, file_len)| {
+                open_pack == pack_id && *disk_bytes <= *file_len && !pack_id.is_zero()
+            }) {
+                timings.checkpoint_reject = Some(CheckpointReject::DeltaFingerprintMismatch);
+                return None;
+            }
+            scan_out
+                .shard_collections
+                .entry(*pack_id)
+                .or_default()
+                .insert(*collection_id, *disk_bytes);
+            scan_out
+                .collection_shards
+                .entry(*collection_id)
+                .or_default()
+                .insert(*pack_id);
+            scan_out
+                .collection_disk_bytes
+                .entry(*pack_id)
+                .or_default()
+                .insert(*collection_id, *disk_bytes);
+        }
+
         // Bookkeeping (home-shard seeding + shard directory) from the sidecar
         // where that passed its gates, otherwise a slot walk of the — possibly
         // replayed — live indexes.
@@ -683,14 +768,19 @@ impl PackfileStorage {
         // Index-less collections have no `CollectionGeneration` to walk. Their
         // counts come from the checkpoint snapshot decoded above, or from the
         // sidecar when it passed its gates.
-        for (collection_id, counts) in &omitted_counts {
-            if deleted_collections.contains(collection_id) || v1_tombstones.contains(collection_id)
-            {
-                continue;
+        let pack_slots: HashMap<PackId, u16> = open_shards
+            .iter()
+            .map(|(slot, pack_id, _, _)| (*pack_id, *slot))
+            .collect();
+        for (collection_id, pack_id, _) in &omitted_inventory.shard_bytes {
+            if omitted_index_collections.contains(collection_id) {
+                if let Some(slot) = pack_slots.get(pack_id) {
+                    counts_lookup
+                        .entry(*collection_id)
+                        .or_default()
+                        .insert(*slot, 1);
+                }
             }
-            counts_lookup
-                .entry(*collection_id)
-                .or_insert_with(|| counts.clone());
         }
         for (collection_id, counts) in &counts_lookup {
             // Seed the home shard from the highest shard a slot references —

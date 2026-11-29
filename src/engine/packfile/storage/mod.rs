@@ -44,12 +44,7 @@ mod pack_backing;
 mod recovery;
 mod removal;
 mod repack;
-// Not attached to the pool yet; the allow goes when it is.
-#[allow(dead_code)]
 pub(crate) mod runs;
-use crate::index::run_store::RunOrigin;
-#[cfg(test)]
-use runs::PoolFacts;
 use runs::RunBinding;
 pub use runs::RunCollectionConfig;
 mod scan;
@@ -1990,6 +1985,7 @@ struct V1PendingBatch {
     generation_updates: Vec<([u8; 16], u64)>,
     order_updates: Vec<([u8; 16], u64)>,
     next_order_key: u64,
+    omitted_updates: Vec<([u8; 16], PackId)>,
 }
 
 /// Written-but-unsynced pack bytes at which a sync with a journal enabled also
@@ -2109,6 +2105,9 @@ pub struct PackfileStorage {
     ///
     /// Immutable after open, so an ordinary membership check needs no lock.
     omitted_index_collections: HashSet<[u8; 16]>,
+    /// Omitted collection/shard byte totals changed since the last durable
+    /// checkpoint or delta batch.
+    dirty_omitted_shards: parking_lot::Mutex<HashSet<([u8; 16], PackId)>>,
     /// Value width of each collection configured for derived runs. Recorded on
     /// the pool, not only the binding, so writes can be rejected before a
     /// binding exists or while it is degraded.
@@ -2776,46 +2775,6 @@ impl PackfileStorage {
             );
         }
         Ok(effective)
-    }
-
-    /// Open the configured run-backed collection for this pool, failing closed
-    /// over data that does not already have a manifest.
-    ///
-    /// Returns the store's delete floor so the caller can seed the journal's
-    /// absent-record version floor before any version is pruned.
-    #[cfg(test)]
-    pub(crate) fn attach_run_collection(
-        &self,
-        config: RunCollectionConfig,
-        facts: runs::PoolFacts,
-    ) -> Result<u64, StorageError> {
-        // A pool that already holds pack frames for this id cannot also be its
-        // run store: reads would come from runs and the frames would be dead.
-        // Fail closed even if `facts.has_pool_data` were ever miscomputed.
-        if self.collections_read().contains_key(&config.collection_id) {
-            return Err(StorageError::Unsupported(format!(
-                "collection {:?} already has pack frames; refusing to open it as \
-                 run-backed",
-                config.collection_id
-            )));
-        }
-        // A collection this handle leaves out of its index is pack-backed by
-        // definition. Making it authoritative would put the two origins in the
-        // same directory, and a lost manifest could then be replaced from packs
-        // that never held its records.
-        if self.omits_collection_index(&config.collection_id) {
-            return Err(StorageError::Unsupported(format!(
-                "collection {:?} has a pack-backed proof; refusing to open it as an \
-                 authoritative run store",
-                config.collection_id
-            )));
-        }
-        let binding = RunBinding::open(&self.base_dir, config, facts)?;
-        let floor = binding.delete_floor_lsn();
-        self.run_bindings
-            .write()
-            .insert(config.collection_id, Arc::new(binding));
-        Ok(floor)
     }
 
     /// Refuse an open that has run directories but no configured collection.
@@ -3847,6 +3806,12 @@ impl PackfileStorage {
             .entry(*collection_id)
             .or_default();
         *bytes = bytes.saturating_add(disk_bytes);
+        if self.omits_collection_index(collection_id) {
+            self.dirty_omitted_shards
+                .lock()
+                .insert((*collection_id, pack_id));
+            self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     fn record_put_many_shard_collections(
@@ -3878,6 +3843,16 @@ impl PackfileStorage {
                 .entry(*collection_id)
                 .or_default();
             *bytes = bytes.saturating_add(disk_bytes);
+        }
+        if self.omits_collection_index(collection_id) {
+            let mut dirty = self.dirty_omitted_shards.lock();
+            dirty.extend(
+                count_packs
+                    .iter()
+                    .chain(byte_packs.iter().map(|(pack_id, _)| pack_id))
+                    .map(|pack_id| (*collection_id, *pack_id)),
+            );
+            self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
         }
     }
 
@@ -6871,13 +6846,9 @@ impl PackfileStorage {
             if binding.is_degraded() {
                 continue;
             }
-            // A pack-derived manifest must never claim coverage the packs do
-            // not hold, so cap at pack coverage. An authoritative store has no
-            // pack copy and keeps the journal frontier.
-            let through = match binding.origin() {
-                RunOrigin::PackDerived => journal_through.min(pack_through),
-                RunOrigin::Authoritative => journal_through,
-            };
+            // Every run is derived from packs, so its manifest must never
+            // claim coverage the authoritative packs do not hold.
+            let through = journal_through.min(pack_through);
             if let Err(error) = binding.flush(through) {
                 binding.mark_degraded(&error);
             }
@@ -7717,17 +7688,6 @@ impl PackfileStorage {
                         | JournalMutation::DeleteCollection { collection_id } => *collection_id,
                     };
                     let binding = self.run_binding(&run_collection);
-                    if let Some(authoritative) = binding
-                        .as_ref()
-                        .filter(|binding| binding.origin() == RunOrigin::Authoritative)
-                    {
-                        // A legacy authoritative store has no pack copy, so the
-                        // run store alone consumes replay.
-                        authoritative.apply(group.last_lsn, &entry.mutation)?;
-                        self.note_materialized_lsn(entry.lsn);
-                        replayed = replayed.saturating_add(1);
-                        continue;
-                    }
                     if entry.lsn > covered {
                         self.apply_pack_mutation(&entry.mutation, group.last_lsn)?;
                     }
@@ -8059,16 +8019,6 @@ impl PackfileStorage {
             | JournalMutation::RemoveRecord { collection_id, .. }
             | JournalMutation::DeleteCollection { collection_id } => collection_id,
         };
-        if let Some(binding) = self.run_binding(collection_id) {
-            if binding.origin() == RunOrigin::Authoritative {
-                // Legacy authoritative stores have no pack copy. Keep the run
-                // path exclusive for them.
-                let collection_lock = self.put_mutex(collection_id);
-                let _collection_guard = collection_lock.lock();
-                binding.apply(write_lsn, mutation)?;
-                return Ok(());
-            }
-        }
         // Packs are authoritative. Hold the collection lock across the pack
         // write and the run update so two commits cannot apply in opposite
         // order in the two stores.
@@ -9661,6 +9611,7 @@ struct CheckpointBodySource<'a> {
     snapshots: &'a [([u8; 16], u64, Arc<CollectionGeneration>)],
     pack_table: &'a [(u16, PackId)],
     logical_versions: &'a [([u8; 16], u64)],
+    omitted_shards: &'a crate::index::checkpoint::OmittedShardInventory,
 }
 
 /// A tail running on its own thread, with the capture's phase timings.

@@ -61,7 +61,8 @@ impl DeltaFrame {
 }
 
 /// Checkpoint envelope.  The directory immediately follows this header,
-/// followed by the concatenated raw index slot arrays, then homes and tails.
+/// followed by the concatenated raw index slot arrays, logical versions, and
+/// the omitted-collection ownership inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointHeader {
     /// Format-identifying magic bytes.
@@ -78,14 +79,13 @@ pub struct CheckpointHeader {
     pub pack_fingerprint: u64,
     /// CRC-32/IEEE (`crc32fast`, the same crate/polynomial already used for
     /// pack-frame checksums) of every byte after this header — the
-    /// directory, raw slot, homes, and tails sections combined. Verified
+    /// directory, raw slot, logical-version, and omitted-inventory sections
+    /// combined. Verified
     /// once, in full, at read time.
     pub content_crc32: u32,
-    /// Total byte length of the homes section (all collections concatenated).
-    /// Zero when homes were not persisted.
+    /// In v3, byte length of the sorted omitted-collection ID section.
     pub homes_bytes: u64,
-    /// Total byte length of the tails section (all collections concatenated).
-    /// Zero when tails were not persisted.
+    /// In v3, byte length of the sorted omitted-shard inventory section.
     pub tails_bytes: u64,
     /// Journal LSN whose mutations this checkpoint's index snapshot already
     /// incorporates. Written atomically with the checkpoint, so a reader can

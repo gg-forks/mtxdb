@@ -96,6 +96,7 @@ fn replay_incremental_snapshot_model(
             }
             DeltaOperation::Coverage { .. }
             | DeltaOperation::Versions { .. }
+            | DeltaOperation::OmittedShardBytes { .. }
             | DeltaOperation::Redo(_) => {}
         }
     }

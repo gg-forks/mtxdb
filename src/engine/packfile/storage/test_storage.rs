@@ -14684,6 +14684,7 @@ fn checkpoint_tail_sweeps_rejected_epochs_but_keeps_the_live_epoch() {
                 collections: &[],
                 pack_table: &[],
                 logical_versions: &[],
+                omitted_shards: &crate::index::checkpoint::OmittedShardInventory::default(),
             },
             |_, _| Ok(()),
         )
@@ -15959,15 +15960,7 @@ fn a_lagging_run_store_clamps_published_coverage() {
     let (journal, scan) = crate::journal::Journal::open_shared(&wal).unwrap();
     let coordinator = Arc::new(crate::journal::JournalCoordinator::new(journal, &scan));
     let store = PackfileStorage::open(pool_dir.clone()).unwrap();
-    store
-        .attach_run_collection(
-            super::runs::RunCollectionConfig {
-                collection_id: [0x66; 16],
-                value_len: 8,
-            },
-            PoolFacts::default(),
-        )
-        .unwrap();
+    install_test_run_binding(&store, &pool_dir, [0x66; 16]);
     store
         .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
         .unwrap();
@@ -16041,6 +16034,61 @@ fn fill_run_binding(binding: &super::RunBinding, collection: [u8; 16], start: u8
     }
 }
 
+fn install_test_run_binding(
+    store: &PackfileStorage,
+    pool_dir: &std::path::Path,
+    collection: [u8; 16],
+) -> Arc<super::RunBinding> {
+    let config = super::runs::RunCollectionConfig {
+        collection_id: collection,
+        value_len: 8,
+    };
+    let dir = super::runs::run_collection_dir(pool_dir, collection);
+    let proof = crate::index::run_store::PackDerivedProof {
+        collection_id: collection,
+        converted_through_lsn: 0,
+    };
+    let run = crate::index::run_store::RunStore::replace_with_stream(
+        &dir,
+        collection,
+        config.value_len,
+        0,
+        crate::index::run_store::RunSource::pack_derived(proof),
+        0,
+        |_| Ok(()),
+    )
+    .unwrap();
+    let binding = Arc::new(super::RunBinding::from_store(collection, run));
+    store
+        .run_bindings
+        .write()
+        .insert(collection, Arc::clone(&binding));
+    binding
+}
+
+fn create_test_run_binding(pool_dir: &std::path::Path, collection: [u8; 16]) -> super::RunBinding {
+    let config = super::runs::RunCollectionConfig {
+        collection_id: collection,
+        value_len: 8,
+    };
+    let dir = super::runs::run_collection_dir(pool_dir, collection);
+    let proof = crate::index::run_store::PackDerivedProof {
+        collection_id: collection,
+        converted_through_lsn: 0,
+    };
+    let run = crate::index::run_store::RunStore::replace_with_stream(
+        &dir,
+        collection,
+        config.value_len,
+        0,
+        crate::index::run_store::RunSource::pack_derived(proof),
+        0,
+        |_| Ok(()),
+    )
+    .unwrap();
+    super::RunBinding::from_store(collection, run)
+}
+
 #[test]
 fn compact_runs_continues_after_one_binding_fails() {
     let dir = test_dir("compact_runs_error_isolation");
@@ -16049,26 +16097,10 @@ fn compact_runs_continues_after_one_binding_fails() {
     let failed_id = [0xa1; 16];
     let healthy_id = [0xb2; 16];
     let store = PackfileStorage::open(pool_dir.clone()).unwrap();
-    store
-        .attach_run_collection(
-            super::runs::RunCollectionConfig {
-                collection_id: failed_id,
-                value_len: 8,
-            },
-            PoolFacts::default(),
-        )
-        .unwrap();
+    install_test_run_binding(&store, &pool_dir, failed_id);
     fill_run_binding(&store.run_binding(&failed_id).unwrap(), failed_id, 0x11);
 
-    let healthy = super::runs::RunBinding::open(
-        &other_dir,
-        super::runs::RunCollectionConfig {
-            collection_id: healthy_id,
-            value_len: 8,
-        },
-        PoolFacts::default(),
-    )
-    .unwrap();
+    let healthy = create_test_run_binding(&other_dir, healthy_id);
     fill_run_binding(&healthy, healthy_id, 0x11);
     store
         .run_bindings
@@ -16133,16 +16165,7 @@ fn compact_runs_handles_an_untagged_pool() {
     let pool_dir = dir.join("pool");
     let collection = [0xc3; 16];
     let store = PackfileStorage::open(pool_dir.clone()).unwrap();
-    store
-        .attach_run_collection(
-            super::runs::RunCollectionConfig {
-                collection_id: collection,
-                value_len: 8,
-            },
-            PoolFacts::default(),
-        )
-        .unwrap();
-    let binding = store.run_binding(&collection).unwrap();
+    let binding = install_test_run_binding(&store, &pool_dir, collection);
     fill_run_binding(&binding, collection, 0x41);
     assert_eq!(binding.store().read().run_count(), 4);
 
@@ -16665,11 +16688,13 @@ fn an_omitted_collection_survives_retirement_without_the_shard_sidecar() {
                 .put(&collection, &omitted_filler_key(n), &omitted_value(7))
                 .unwrap();
         }
+        assert!(store.shards.all_shards().len() >= 2);
         store.sync_all().unwrap();
     }
     let _ = fs::remove_file(dir.join("shard_collections.bin"));
 
     let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+    assert_eq!(store.open_timings().unwrap().path, OpenPath::Checkpoint);
     assert!(store.collection_exists(&collection));
     store
         .put(&other, &distinct_id(2), &omitted_value(9))
@@ -17009,6 +17034,7 @@ fn a_matching_but_incomplete_shard_directory_cannot_lose_an_omitted_collection()
                 .put(&collection, &omitted_filler_key(n), &omitted_value(7))
                 .unwrap();
         }
+        assert!(store.shards.all_shards().len() >= 2);
         store.sync_all().unwrap();
         store.persist_shard_collections().unwrap();
     }
@@ -17023,6 +17049,7 @@ fn a_matching_but_incomplete_shard_directory_cannot_lose_an_omitted_collection()
     assert!(read_persisted_shard_collections(&dir).is_some());
 
     let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+    assert_eq!(store.open_timings().unwrap().path, OpenPath::Checkpoint);
     store
         .put(&other, &distinct_id(2), &omitted_value(9))
         .unwrap();
@@ -17038,6 +17065,74 @@ fn a_matching_but_incomplete_shard_directory_cannot_lose_an_omitted_collection()
         })
         .count();
     assert_eq!(lost, 0, "shard retirement deleted live records");
+}
+
+#[test]
+fn omitted_shard_inventory_survives_delta_replay_without_the_sidecar() {
+    let dir = test_dir("omitted_inventory_delta_replay");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xDB; 16];
+    let other = [0x74; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    {
+        let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+        store
+            .put(&other, &distinct_id(1), &omitted_value(9))
+            .unwrap();
+        for n in 0..300 {
+            store
+                .put(&collection, &omitted_filler_key(n), &omitted_value(7))
+                .unwrap();
+        }
+        assert!(store.shards.all_shards().len() >= 2);
+        store.sync_all().unwrap();
+        let checkpoint = PackfileStorage::index_checkpoint_path(&dir);
+        assert!(checkpoint.exists());
+
+        store
+            .put(&other, &distinct_id(2), &omitted_value(9))
+            .unwrap();
+        store
+            .put(&collection, &omitted_filler_key(300), &omitted_value(7))
+            .unwrap();
+        store.sync_all().unwrap();
+        assert!(store
+            .get(&collection, &omitted_filler_key(300))
+            .unwrap()
+            .is_some());
+        let timings = store.sync_timings().expect("second sync timings");
+        assert!(timings.delta_log > std::time::Duration::ZERO);
+        assert_eq!(timings.checkpoint, std::time::Duration::ZERO);
+        let base = store.delta_state.lock().base_fingerprint.unwrap();
+        let log = delta::read_delta_log(&PackfileStorage::delta_path(&dir, base)).unwrap();
+        assert!(log.operations.iter().any(|operation| matches!(
+            operation,
+            DeltaOperation::OmittedShardBytes { collection_id: id, .. } if *id == collection
+        )));
+    }
+    let _ = fs::remove_file(dir.join("shard_collections.bin"));
+
+    let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+    assert_eq!(store.open_timings().unwrap().path, OpenPath::Checkpoint);
+    assert!(
+        store
+            .get(&collection, &omitted_filler_key(300))
+            .unwrap()
+            .is_some(),
+        "delta replay did not retain the newest omitted record"
+    );
+    store
+        .repack_collection_reachable(&other, |_, _| Vec::new())
+        .unwrap();
+    for n in 0..=300 {
+        assert!(
+            store
+                .get(&collection, &omitted_filler_key(n))
+                .unwrap()
+                .is_some(),
+            "record {n} was lost after delta replay and shard retirement"
+        );
+    }
 }
 
 fn newest_manifest_file(dir: &std::path::Path) -> PathBuf {
@@ -17092,7 +17187,10 @@ fn rebuild_refuses_an_authoritative_run_store() {
     let collection = [0xD2; 16];
     let run_dir = dir.join("runs");
     {
-        crate::index::run_store::RunStore::create(&run_dir, collection, 8).unwrap();
+        crate::index::run_store::RunStore::create_legacy_authoritative_for_test(
+            &run_dir, collection, 8,
+        )
+        .unwrap();
     }
     let before = run_dir_files(&run_dir);
 
@@ -17175,15 +17273,7 @@ fn rebuild_uses_pack_coverage_not_a_lagging_run_limit() {
     let store =
         PackfileStorage::open_with_omitted_index_collections(dir.join("packs"), None, omitted)
             .unwrap();
-    store
-        .attach_run_collection(
-            super::runs::RunCollectionConfig {
-                collection_id: [0xD5; 16],
-                value_len: 8,
-            },
-            PoolFacts::default(),
-        )
-        .unwrap();
+    install_test_run_binding(&store, &dir.join("packs"), [0xD5; 16]);
     store.durable_coverage.store(10, Ordering::Release);
     assert_eq!(
         store.durable_coverage(),
@@ -17281,7 +17371,8 @@ fn authoritative_runs_without_a_manifest_cannot_be_rebuilt_from_packs() {
 
     let run_dir = authoritative_run_dir(&pack_dir, collection);
     {
-        let mut runs = RunStore::create(&run_dir, collection, 8).unwrap();
+        let mut runs =
+            RunStore::create_legacy_authoritative_for_test(&run_dir, collection, 8).unwrap();
         runs.apply_rebuild(
             [0x31; 16],
             RunRecord {

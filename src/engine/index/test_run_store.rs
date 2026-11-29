@@ -652,10 +652,10 @@ fn a_replacement_preserves_the_dropped_delete_floor() {
         COLLECTION,
         8,
         covered + 1,
-        RunSource {
-            origin: RunOrigin::Authoritative,
-            proof: None,
-        },
+        RunSource::pack_derived(PackDerivedProof {
+            collection_id: COLLECTION,
+            converted_through_lsn: 0,
+        }),
         0,
         |_| Ok(()),
     )
@@ -683,10 +683,10 @@ fn a_replacement_rejects_coverage_below_the_manifest() {
         COLLECTION,
         8,
         3,
-        RunSource {
-            origin: RunOrigin::Authoritative,
-            proof: None,
-        },
+        RunSource::pack_derived(PackDerivedProof {
+            collection_id: COLLECTION,
+            converted_through_lsn: 0,
+        }),
         1,
         |_| Ok(()),
     )

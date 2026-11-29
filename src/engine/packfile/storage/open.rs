@@ -789,28 +789,19 @@ impl PackfileStorage {
             ));
         }
         timings.metadata_load = metadata_started.elapsed();
-        // A checkpoint holds nothing for an index-less collection, and the
-        // shard directory cannot prove it lists every pack such a collection
-        // needs: a matching fingerprint says only which packs exist, and the
-        // loader's later checks cover indexed collections. Missing one pack lets
-        // shard retirement delete live data, so only a pack scan will do.
-        let checkpoint = if omitted_index_collections.is_empty() {
-            Self::checkpoint_scan_out(
-                &base_dir,
-                cache_capacity,
-                cache_budget.as_ref(),
-                &shards,
-                &open_shards,
-                &deleted_collections,
-                writable,
-                ReloadMode::Strict,
-                index_config,
-                &omitted_index_collections,
-                &mut timings,
-            )
-        } else {
-            None
-        };
+        let checkpoint = Self::checkpoint_scan_out(
+            &base_dir,
+            cache_capacity,
+            cache_budget.as_ref(),
+            &shards,
+            &open_shards,
+            &deleted_collections,
+            writable,
+            ReloadMode::Strict,
+            index_config,
+            &omitted_index_collections,
+            &mut timings,
+        );
         if let Some((scan_out, collection_order, delta_state, checkpoint_covered)) = checkpoint {
             timings.path = OpenPath::Checkpoint;
             let assemble_started = std::time::Instant::now();
@@ -1049,6 +1040,7 @@ impl PackfileStorage {
             read_plan: RwLock::new(ReadPlanPolicy::default()),
             index_collections: RwLock::new(std::collections::HashSet::new()),
             omitted_index_collections,
+            dirty_omitted_shards: parking_lot::Mutex::new(HashSet::new()),
             run_value_lens: parking_lot::RwLock::new(HashMap::new()),
             repack_count: AtomicU64::new(0),
             repack_kept_total: AtomicU64::new(0),

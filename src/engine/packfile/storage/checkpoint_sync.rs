@@ -142,13 +142,7 @@ impl PackfileStorage {
             // fails it). A pool synced alone while another stays silent, and
             // per-pool coordinators, are not exercised. `max` only keeps the
             // value from moving backwards.
-            let saved_coverage = if self.run_bindings.read().values().any(|binding| {
-                binding.origin() == crate::index::run_store::RunOrigin::Authoritative
-            }) {
-                self.durable_coverage()
-            } else {
-                self.pack_durable_coverage()
-            };
+            let saved_coverage = self.pack_durable_coverage();
             committed.max(saved_coverage)
         })
     }
@@ -337,6 +331,10 @@ impl PackfileStorage {
     /// point where the image bytes and the delta-epoch rotation are captured.
     /// After it returns the returned tail owns everything it needs, so it can
     /// run on any thread. `None` when nothing is dirty.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "capture, lock, and publish one coherent checkpoint image"
+    )]
     pub(super) fn capture_checkpoint(&self) -> Result<Option<CapturedCheckpoint>, StorageError> {
         let started = std::time::Instant::now();
         let mut breakdown = CheckpointBreakdown::default();
@@ -390,6 +388,7 @@ impl PackfileStorage {
         // atomically), so an owned `Arc` clone taken under the lock is as
         // good a snapshot as the live one for serialization purposes.
         let mut collection_ids: Vec<[u8; 16]> = self.collections_read().keys().copied().collect();
+        collection_ids.extend(self.omitted_index_collections.iter().copied());
         collection_ids.sort_unstable();
         // The guards borrow these `Arc`s, so the handles must outlive the
         // guards; this vector is also re-used for the end-of-function
@@ -415,7 +414,10 @@ impl PackfileStorage {
         // wasn't in the locked set and must be now — otherwise a put to one
         // serially dispatched by the engine could still squeeze under the
         // fingerprint while its publication was snapshotted.
-        let ids_now: Vec<[u8; 16]> = self.collections_read().keys().copied().collect();
+        let mut ids_now: Vec<[u8; 16]> = self.collections_read().keys().copied().collect();
+        ids_now.extend(self.omitted_index_collections.iter().copied());
+        ids_now.sort_unstable();
+        ids_now.dedup();
         for id in ids_now.iter().filter(|id| !collection_ids.contains(id)) {
             lock_arcs.push(self.put_mutex(id));
         }
@@ -456,6 +458,32 @@ impl PackfileStorage {
             .iter()
             .map(|(slot, shard)| (*slot, shard.pack_id))
             .collect();
+
+        let omitted_shards = {
+            let tables = self.index_tables.read();
+            let mut covered_collections: Vec<_> =
+                self.omitted_index_collections.iter().copied().collect();
+            covered_collections.sort_unstable();
+            let mut shard_bytes = Vec::new();
+            for (pack_id, collections) in &tables.collection_disk_bytes {
+                for (&collection_id, &disk_bytes) in collections {
+                    if self.omits_collection_index(&collection_id) && disk_bytes > 0 {
+                        shard_bytes.push((collection_id, *pack_id, disk_bytes));
+                    }
+                }
+            }
+            shard_bytes
+                .sort_unstable_by_key(|(collection_id, pack_id, _)| (*collection_id, *pack_id));
+            crate::index::checkpoint::OmittedShardInventory {
+                covered_collections,
+                shard_bytes,
+            }
+        };
+        // The complete inventory is now part of the checkpoint image. Clear
+        // the coarse dirty set while collection locks are still held; later
+        // writes reinsert their pairs for the new delta epoch. If installation
+        // fails, the failed tail forces a full checkpoint rewrite from tables.
+        self.dirty_omitted_shards.lock().clear();
 
         let snapshots = self.checkpoint_snapshots();
         // Without a live journal this handle cannot snapshot versions, so carry
@@ -506,6 +534,7 @@ impl PackfileStorage {
             snapshots: &snapshots,
             pack_table: &pack_table,
             logical_versions: &logical_versions,
+            omitted_shards: &omitted_shards,
         };
         let prepared = self.write_checkpoint_body(prepared, &source)?;
         breakdown.serialize = serialize_started.elapsed();
@@ -571,6 +600,7 @@ impl PackfileStorage {
                 collections: &metadata,
                 pack_table: source.pack_table,
                 logical_versions: source.logical_versions,
+                omitted_shards: source.omitted_shards,
             };
             prepared.write_body(&input, |index, writer| {
                 #[cfg(test)]
@@ -1033,6 +1063,10 @@ impl PackfileStorage {
         (index.serialized_len(), index.serialize())
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "build one size-checked delta batch from all index metadata"
+    )]
     pub(super) fn build_v1_pending_batch(
         &self,
         state: &DeltaLogState,
@@ -1056,6 +1090,7 @@ impl PackfileStorage {
         pending_ids.sort_unstable();
         let mut generation_updates = Vec::new();
         let mut order_updates = Vec::new();
+        let mut omitted_updates = Vec::new();
         let mut next_order_key = state.next_order_key;
         for collection_id in pending_ids {
             let pending = state
@@ -1132,6 +1167,29 @@ impl PackfileStorage {
                 }
             }
         }
+        let mut dirty_omitted: Vec<_> = self.dirty_omitted_shards.lock().iter().copied().collect();
+        dirty_omitted.sort_unstable();
+        if !dirty_omitted.is_empty() {
+            let tables = self.index_tables.read();
+            for (collection_id, pack_id) in dirty_omitted {
+                let disk_bytes = tables
+                    .collection_disk_bytes
+                    .get(&pack_id)
+                    .and_then(|collections| collections.get(&collection_id))
+                    .copied()
+                    .unwrap_or(0);
+                projected = projected.saturating_add(delta::v1_omitted_shard_bytes_frame_len());
+                if u64::try_from(projected).unwrap_or(u64::MAX) > budget {
+                    return Err(too_large(projected));
+                }
+                operations.push(DeltaOperation::OmittedShardBytes {
+                    collection_id,
+                    pack_id,
+                    disk_bytes,
+                });
+                omitted_updates.push((collection_id, pack_id));
+            }
+        }
         // Serialized in `delta_seq` order, whatever the collection order, so a
         // reader that validates strict monotonicity sees the append order.
         redo.sort_unstable_by_key(|record| record.delta_seq);
@@ -1141,6 +1199,7 @@ impl PackfileStorage {
             generation_updates,
             order_updates,
             next_order_key,
+            omitted_updates,
         })
     }
 
@@ -1247,6 +1306,10 @@ impl PackfileStorage {
     /// LSN is captured and every pack is fsynced, and only then is the batch,
     /// claim last, appended and fsynced. A crash before the batch is durable
     /// leaves no claim; a torn batch fails its CRC and claims nothing.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "append one locked delta transaction and advance its durable frontier"
+    )]
     pub(super) fn append_index_delta_v1(
         &self,
         with_coverage: bool,
@@ -1263,6 +1326,12 @@ impl PackfileStorage {
             let state = self.delta_state.lock();
             ids.extend(state.pending.keys().copied());
         }
+        ids.extend(
+            self.dirty_omitted_shards
+                .lock()
+                .iter()
+                .map(|(collection_id, _)| *collection_id),
+        );
         ids.sort_unstable();
         ids.dedup();
         let lock_arcs: Vec<_> = ids.iter().map(|id| self.put_mutex(id)).collect();
@@ -1299,7 +1368,10 @@ impl PackfileStorage {
                 "v1 delta append without a clean v1 checkpoint base",
             )));
         }
-        if snapshot_state.pending.is_empty() && covered.is_none() {
+        if snapshot_state.pending.is_empty()
+            && self.dirty_omitted_shards.lock().is_empty()
+            && covered.is_none()
+        {
             return Err(StorageError::Io(std::io::Error::other(
                 "v1 delta append with no pending operations",
             )));
@@ -1311,6 +1383,7 @@ impl PackfileStorage {
             generation_updates,
             order_updates,
             next_order_key,
+            omitted_updates,
         } = batch;
 
         let mut state = self.delta_state.lock();
@@ -1347,6 +1420,12 @@ impl PackfileStorage {
             tail_fingerprint,
             covered.is_some(),
         )?;
+        {
+            let mut dirty = self.dirty_omitted_shards.lock();
+            for update in omitted_updates {
+                dirty.remove(&update);
+            }
+        }
         for (collection_id, generation) in generation_updates {
             if generation == 0 {
                 state.base_generations.remove(&collection_id);

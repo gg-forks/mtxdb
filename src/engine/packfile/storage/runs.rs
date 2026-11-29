@@ -56,22 +56,6 @@ pub struct RunCollectionConfig {
     pub value_len: u16,
 }
 
-/// What the pool and the shared log know at open, before any run store is
-/// touched.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct PoolFacts {
-    /// The pool has packs, an index checkpoint or recorded journal coverage.
-    pub(crate) has_pool_data: bool,
-    /// The log has dropped this pool's history through this LSN.
-    pub(crate) reclaimed_through: u64,
-    /// A retained log group writes the configured collection.
-    pub(crate) log_names_collection: bool,
-    /// The pool's recorded pack coverage (`journal.lsn`).
-    pub(crate) journal_lsn: u64,
-    /// The shared log was missing and has just been created.
-    pub(crate) log_recreated: bool,
-}
-
 fn refuse(message: String) -> StorageError {
     StorageError::Io(io::Error::new(io::ErrorKind::InvalidData, message))
 }
@@ -209,77 +193,6 @@ pub(crate) struct RunBinding {
 }
 
 impl RunBinding {
-    /// Open the configured collection, creating it only for a pool that
-    /// provably never held it.
-    ///
-    /// # Errors
-    /// Refuses a missing manifest over existing data, a run directory the
-    /// configuration does not name, and a store the log can no longer bring up
-    /// to date. Damage and I/O errors are returned as they are.
-    pub(crate) fn open(
-        pool_dir: &Path,
-        config: RunCollectionConfig,
-        facts: PoolFacts,
-    ) -> Result<Self, StorageError> {
-        let name = directory_name(config.collection_id);
-        let names = run_directories(pool_dir).map_err(StorageError::Io)?;
-        if let Some(other) = names.iter().find(|other| **other != name) {
-            return Err(refuse(format!(
-                "pool {} has unconfigured run collection {other}",
-                pool_dir.display()
-            )));
-        }
-        // A collection with an external pack-backing proof must never become
-        // authoritative: the proof says packs hold its data, so creating
-        // authoritative runs here would contradict it.
-        if let Some(backing) = super::pack_backing::read(pool_dir).map_err(StorageError::Io)? {
-            if backing.get(&config.collection_id).is_some() {
-                return Err(refuse(format!(
-                    "pool {} proves collection {name} is pack-backed; it cannot also be an \
-                     authoritative run collection",
-                    pool_dir.display()
-                )));
-            }
-        }
-        let dir: PathBuf = pool_dir.join(RUNS_DIR).join(&name);
-        let store = if names.is_empty() {
-            if facts.has_pool_data || facts.reclaimed_through > 0 || facts.log_names_collection {
-                return Err(refuse(format!(
-                    "pool {} holds data but has no run manifest for collection {name}; \
-                     convert or reset the store",
-                    pool_dir.display()
-                )));
-            }
-            RunStore::create(&dir, config.collection_id, config.value_len).map_err(store_error)?
-        } else {
-            RunStore::open(&dir, config.collection_id, config.value_len).map_err(store_error)?
-        };
-        let covered = store.coverage_lsn();
-        if facts.reclaimed_through > covered {
-            return Err(refuse(format!(
-                "the shared log reclaimed history through LSN {} but run collection {name} \
-                 covers only {covered}",
-                facts.reclaimed_through
-            )));
-        }
-        // A new log says nothing about what the old one reclaimed. Packs ahead
-        // of the runs then mean run writes may be gone.
-        if facts.log_recreated && facts.journal_lsn > covered {
-            return Err(refuse(format!(
-                "the shared log is missing and the packs cover LSN {} but run collection \
-                 {name} covers only {covered}",
-                facts.journal_lsn
-            )));
-        }
-        Ok(Self {
-            collection_id: config.collection_id,
-            store: RwLock::new(store),
-            covered: AtomicU64::new(covered),
-            degraded: AtomicBool::new(false),
-            degraded_reason: parking_lot::Mutex::new(None),
-        })
-    }
-
     /// Wrap an already-opened (or freshly rebuilt) store.
     pub(crate) fn from_store(collection_id: [u8; 16], store: RunStore) -> Self {
         let covered = store.coverage_lsn();
@@ -290,11 +203,6 @@ impl RunBinding {
             degraded: AtomicBool::new(false),
             degraded_reason: parking_lot::Mutex::new(None),
         }
-    }
-
-    /// Whether the packs can rebuild this binding.
-    pub(crate) fn origin(&self) -> RunOrigin {
-        self.store.read().origin()
     }
 
     pub(crate) fn is_degraded(&self) -> bool {
@@ -343,6 +251,7 @@ impl RunBinding {
     }
 
     /// The store, for reads.
+    #[cfg(test)]
     pub(crate) fn store(&self) -> &RwLock<RunStore> {
         &self.store
     }
@@ -388,10 +297,6 @@ impl RunBinding {
     }
 
     /// What the pool may report to the log when its packs cover `pack_lsn`.
-    pub(crate) fn clamp(&self, pack_lsn: u64) -> u64 {
-        pack_lsn.min(self.covered_lsn())
-    }
-
     /// Apply `mutation` from the group whose **last** LSN is `group_lsn`, live
     /// or replayed. Returns `false`, doing nothing, for another collection.
     ///

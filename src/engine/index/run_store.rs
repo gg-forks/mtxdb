@@ -12,13 +12,11 @@
 //! reclaimed on this store's behalf. After a restart the caller replays the
 //! surviving log into [`RunStore::apply`].
 //!
-//! Runs are authoritative, so damage fails the open. In particular there is no
-//! fallback to an older manifest generation: a publication cannot leave a torn
-//! file under a final name, and the log may already have been reclaimed on the
-//! strength of the newest one.
+//! Runs are derived from authoritative pack frames. Damage can therefore be
+//! repaired from packs after validating the external pack-backing proof.
 //!
 //! This type assumes one writer for its directory; it takes no lock of its own.
-//! The engine does not use it yet.
+//! The engine uses it as a rebuildable index for configured collections.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -72,7 +70,8 @@ pub enum RunOrigin {
     /// The runs are a rebuildable index over pack frames. Removing them cannot
     /// lose data the packs do not also hold.
     PackDerived,
-    /// The runs are the only copy. Never rebuild or wipe them from packs.
+    /// Legacy manifest tag for stores that had no pack copy. New stores never
+    /// write this tag; opens and replacement attempts refuse it.
     Authoritative,
 }
 
@@ -633,16 +632,41 @@ pub struct RunStore {
 }
 
 impl RunStore {
-    /// Create an empty store, with its first manifest, in a missing or empty
-    /// directory.
+    /// Test helper for creating a fresh pack-derived run store.
+    /// Production creation must go through the checked pack-rebuild path.
     ///
     /// # Errors
-    /// Returns [`RunStoreError::NotEmpty`], [`RunStoreError::Corrupt`] for
-    /// parameters outside the run format's limits, or an I/O error.
+    /// Returns an error if the directory is not empty or the store parameters
+    /// are outside the supported format limits.
+    #[cfg(test)]
     pub fn create(
         dir: &Path,
         collection_id: [u8; 16],
         value_len: u16,
+    ) -> Result<Self, RunStoreError> {
+        Self::create_with_origin(dir, collection_id, value_len, RunOrigin::PackDerived)
+    }
+
+    /// Creates a legacy authoritative fixture so refusal paths remain tested.
+    ///
+    /// # Errors
+    /// Returns an error if the directory is not empty or the store parameters
+    /// are outside the supported format limits.
+    #[cfg(test)]
+    pub fn create_legacy_authoritative_for_test(
+        dir: &Path,
+        collection_id: [u8; 16],
+        value_len: u16,
+    ) -> Result<Self, RunStoreError> {
+        Self::create_with_origin(dir, collection_id, value_len, RunOrigin::Authoritative)
+    }
+
+    #[cfg(test)]
+    fn create_with_origin(
+        dir: &Path,
+        collection_id: [u8; 16],
+        value_len: u16,
+        origin: RunOrigin,
     ) -> Result<Self, RunStoreError> {
         if value_len == 0 || value_len > MAX_VALUE_LEN {
             return Err(RunStoreError::Corrupt("manifest parameters"));
@@ -654,7 +678,7 @@ impl RunStore {
         let manifest = Manifest {
             collection_id,
             value_len,
-            origin: RunOrigin::Authoritative,
+            origin,
             generation: 1,
             covered_lsn: 0,
             delete_floor_lsn: 0,
@@ -668,6 +692,8 @@ impl RunStore {
         Ok(Self::assemble(dir, manifest, Vec::new(), false))
     }
 
+    /// Returns [`RunStoreError::NotEmpty`], [`RunStoreError::Corrupt`] for
+    /// parameters outside the run format's limits, or an I/O error.
     /// Replace every run with one rebuilt run, publishing a new manifest
     /// atomically.
     ///
@@ -748,9 +774,6 @@ impl RunStore {
         let proof = source.proof;
         let highest_run = highest_run_number(names);
         let Some(generation) = newest_manifest(names) else {
-            if origin == RunOrigin::Authoritative && highest_run > 0 {
-                return Err(RunStoreError::NoManifest);
-            }
             if origin == RunOrigin::PackDerived {
                 Self::require_proof(collection_id, covered_lsn, proof, "the manifest is missing")?;
             }

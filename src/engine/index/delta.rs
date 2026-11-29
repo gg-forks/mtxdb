@@ -41,6 +41,7 @@ use std::{fmt, io};
 
 use super::format::{DeltaFrame, DELTA_FRAME_LEN};
 use super::redo::{RedoOp, RedoRecord, REDO_RECORD_LEN};
+use crate::packfile::PackId;
 
 /// File name of the incremental index delta log inside a store's base dir.
 pub const INDEX_DELTA_FILE: &str = "index.delta";
@@ -120,6 +121,7 @@ const V1_COLLECTION_TOMBSTONE: u8 = 0x03;
 const V1_COVERAGE: u8 = 0x04;
 const V1_REDO: u8 = 0x05;
 const V1_VERSIONS: u8 = 0x06;
+const V1_OMITTED_SHARD_BYTES: u8 = 0x07;
 const V1_FRAME_HEADER_LEN: usize = 1 + 4;
 const V1_FRAME_TRAILER_LEN: usize = 4;
 const V1_SNAPSHOT_FIXED_LEN: usize = 16 + 8 + 8 + 4;
@@ -129,6 +131,7 @@ const V1_COVERAGE_LEN: usize = 8;
 /// entry_count:u32 | entries`, each entry `collection_id:[u8;16] | version:u64`.
 const V1_VERSIONS_REVISION: u8 = 1;
 const V1_VERSIONS_FIXED_LEN: usize = 1 + 8 + 4;
+const V1_OMITTED_SHARD_BYTES_LEN: usize = 16 + 16 + 8;
 const V1_VERSION_ENTRY_LEN: usize = 16 + 8;
 /// Most entries one version table may carry. A table is a complete snapshot of a
 /// pool's collection versions, so this bounds a pool's collection count for
@@ -192,6 +195,16 @@ pub enum DeltaOperation {
         covered_lsn: u64,
         /// `(collection_id, logical_version)`, strictly ascending by id.
         entries: Vec<([u8; 16], u64)>,
+    },
+    /// Replace one omitted collection's byte total for a pack in the
+    /// checkpoint ownership inventory. Zero removes the pair.
+    OmittedShardBytes {
+        /// Omitted collection.
+        collection_id: [u8; 16],
+        /// Pack shard containing its physical frames.
+        pack_id: PackId,
+        /// Current physical bytes, or zero to remove the pair.
+        disk_bytes: u64,
     },
 }
 
@@ -266,6 +279,17 @@ pub fn encode_frame(operation: &DeltaOperation) -> io::Result<Vec<u8>> {
                 payload.extend_from_slice(&version.to_le_bytes());
             }
             (V1_VERSIONS, payload)
+        }
+        DeltaOperation::OmittedShardBytes {
+            collection_id,
+            pack_id,
+            disk_bytes,
+        } => {
+            let mut payload = Vec::with_capacity(V1_OMITTED_SHARD_BYTES_LEN);
+            payload.extend_from_slice(collection_id);
+            payload.extend_from_slice(&pack_id.0);
+            payload.extend_from_slice(&disk_bytes.to_le_bytes());
+            (V1_OMITTED_SHARD_BYTES, payload)
         }
     };
     let payload_len = u32::try_from(payload.len())
@@ -346,6 +370,16 @@ pub fn decode_frame(bytes: &[u8]) -> Option<(DeltaOperation, usize)> {
             DeltaOperation::Versions {
                 covered_lsn,
                 entries,
+            }
+        }
+        V1_OMITTED_SHARD_BYTES => {
+            if payload.len() != V1_OMITTED_SHARD_BYTES_LEN {
+                return None;
+            }
+            DeltaOperation::OmittedShardBytes {
+                collection_id: payload.get(..16)?.try_into().ok()?,
+                pack_id: PackId(payload.get(16..32)?.try_into().ok()?),
+                disk_bytes: u64::from_le_bytes(payload.get(32..40)?.try_into().ok()?),
             }
         }
         _ => return None,
@@ -1040,6 +1074,12 @@ pub const fn v1_coverage_frame_len() -> usize {
     V1_FRAME_HEADER_LEN + V1_COVERAGE_LEN + V1_FRAME_TRAILER_LEN
 }
 
+/// Encoded size of one omitted-shard byte-total frame.
+#[must_use]
+pub const fn v1_omitted_shard_bytes_frame_len() -> usize {
+    V1_FRAME_HEADER_LEN + V1_OMITTED_SHARD_BYTES_LEN + V1_FRAME_TRAILER_LEN
+}
+
 /// Length of one framed version table with `entry_count` entries.
 #[must_use]
 pub fn v1_versions_frame_len(entry_count: usize) -> Option<usize> {
@@ -1068,6 +1108,7 @@ pub fn v1_batch_len(operations: &[DeltaOperation]) -> Option<usize> {
             DeltaOperation::CollectionTombstone { .. } => v1_tombstone_frame_len(),
             DeltaOperation::Coverage { .. } => v1_coverage_frame_len(),
             DeltaOperation::Versions { entries, .. } => v1_versions_frame_len(entries.len())?,
+            DeltaOperation::OmittedShardBytes { .. } => v1_omitted_shard_bytes_frame_len(),
         };
         total = total.checked_add(frame_len)?;
     }
@@ -1294,6 +1335,8 @@ enum CompactKey {
     RedoSet([u8; 16], [u8; 16]),
     /// One physical slot overwrite, identified by its target bucket.
     Incremental([u8; 16], u32),
+    /// One omitted collection's ownership total for a stable pack id.
+    OmittedShardBytes([u8; 16], PackId),
 }
 
 /// Drop operations that a later operation in the same covered prefix supersedes.
@@ -1332,6 +1375,16 @@ pub fn compact_operations(operations: &[DeltaOperation]) -> Vec<DeltaOperation> 
             }
             DeltaOperation::Coverage { .. } => last_coverage = Some(index),
             DeltaOperation::Versions { .. } => last_versions = Some(index),
+            DeltaOperation::OmittedShardBytes {
+                collection_id,
+                pack_id,
+                ..
+            } => {
+                last_dedup.insert(
+                    CompactKey::OmittedShardBytes(*collection_id, *pack_id),
+                    index,
+                );
+            }
         }
     }
 
@@ -1347,6 +1400,13 @@ pub fn compact_operations(operations: &[DeltaOperation]) -> Vec<DeltaOperation> 
             DeltaOperation::Versions { .. } => {
                 (last_versions == Some(index)).then(|| operation.clone())
             }
+            DeltaOperation::OmittedShardBytes {
+                collection_id,
+                pack_id,
+                ..
+            } => (last_dedup.get(&CompactKey::OmittedShardBytes(*collection_id, *pack_id))
+                == Some(&index))
+            .then(|| operation.clone()),
             DeltaOperation::Redo(record) => {
                 if last_cut
                     .get(&record.collection_id)
