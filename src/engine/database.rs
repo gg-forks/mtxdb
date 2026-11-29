@@ -1377,6 +1377,11 @@ impl Database {
     /// Returns an error if staging is inactive, the coordinator is poisoned,
     /// or the journal group cannot be appended.
     pub fn publish_transaction(&self, stage: &TxnStage) -> io::Result<()> {
+        for (shard, touched) in ShardType::ALL.into_iter().zip(stage.touched_pools()) {
+            if touched {
+                self.pool(shard).require_shared_journal()?;
+            }
+        }
         stage.publish([Some(self.coordinator.as_ref()); ShardType::ALL.len()])
     }
 }

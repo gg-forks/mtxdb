@@ -177,8 +177,8 @@ impl PackfileStorage {
     /// A writable open promotes a trusted delta version table into
     /// `index.versions` before this handle can checkpoint (see
     /// `promote_delta_versions`), so the two files cover everything it may
-    /// claim. The checkpoint body is read only when its header shows more
-    /// coverage than the versions file.
+    /// claim. The checkpoint body is read when its header coverage is at least
+    /// the versions file's coverage, to compare the exact logical versions.
     fn offline_versions(
         &self,
     ) -> Result<Option<crate::index::versions::VersionsSnapshot>, StorageError> {
@@ -186,6 +186,17 @@ impl PackfileStorage {
             return Ok(None);
         }
         let versions_path = Self::index_versions_path(&self.base_dir);
+        // A marked pool belongs to a shared WAL, whose tail may hold commits
+        // newer than any pool-local file. Without a versions baseline there is
+        // nothing to carry forward, so refuse instead of writing an empty one
+        // at coverage zero. With a baseline, the checkpoint cannot advance past
+        // it and the WAL tail replays on the next journaled open.
+        if Self::journal_required_path(&self.base_dir).exists() && !versions_path.exists() {
+            return Err(StorageError::Unsupported(
+                "offline checkpoint requires the pool's shared journal before it has a version baseline"
+                    .to_owned(),
+            ));
+        }
         let saved = crate::index::versions::read_versions_strict(&versions_path)
             .map_err(StorageError::Io)?;
         let checkpoint_path = Self::index_checkpoint_path(&self.base_dir);
@@ -232,13 +243,23 @@ impl PackfileStorage {
                 versions: checkpoint.logical_versions,
             }));
         }
-        if summary.covered_lsn == saved.covered_lsn
-            && usize::try_from(summary.logical_version_count) != Ok(saved.versions.len())
-        {
-            return Err(StorageError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "index.versions and index.checkpoint disagree at the same coverage",
-            )));
+        if summary.covered_lsn == saved.covered_lsn {
+            // Equal counts do not prove that the two baselines contain the
+            // same collection/version pairs. Compare their logical version
+            // tables before trusting either one as the offline source.
+            let checkpoint = crate::index::checkpoint::read_checkpoint(&checkpoint_path)
+                .ok_or_else(|| {
+                    StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "index.checkpoint is unreadable at the same coverage as index.versions",
+                    ))
+                })?;
+            if checkpoint.logical_versions != saved.versions {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "index.versions and index.checkpoint disagree at the same coverage",
+                )));
+            }
         }
         Ok(Some(saved))
     }

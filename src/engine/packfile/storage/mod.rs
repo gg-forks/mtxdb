@@ -2331,8 +2331,15 @@ pub struct PackfileStorage {
     /// [`Self::enable_shared_journal`]; read on the publish and replay hot
     /// paths, so it is a plain atomic rather than behind the journal mutex.
     journal_pool: std::sync::atomic::AtomicU8,
-    /// Whether the store already held collection versions when it was opened.
+    /// Whether the store already had collection-version history when opened.
+    /// Kept separate from `requires_journal`: an empty pool may be attached to
+    /// a journal before it has any version table.
     has_saved_versions: bool,
+    /// Whether this store requires journaled writes, either because it has
+    /// durable version history or because it has been attached to a journal.
+    requires_journal: bool,
+    /// Set once this handle has made the `journal.required` marker durable.
+    journal_marker_durable: AtomicBool,
     /// Committed groups recovered when the journal was opened, retained for
     /// [`Self::replay_journal`] to re-apply after a reopen.
     journal_recovery: parking_lot::Mutex<Vec<crate::journal::CommittedGroup>>,
@@ -2574,6 +2581,14 @@ impl PackfileStorage {
         base_dir.join("journal.lsn")
     }
 
+    /// Path of the durable marker that this pool participates in a shared WAL.
+    /// The marker is written before the pool can accept its first transaction,
+    /// so an offline open can reject writes even before a checkpoint or version
+    /// table exists.
+    fn journal_required_path(base_dir: &std::path::Path) -> PathBuf {
+        base_dir.join("journal.required")
+    }
+
     /// Read the raw pool-local journal watermark, without combining it with
     /// checkpoint or versions-file coverage. The publisher cache must track
     /// the file itself so it can tell whether a lower effective value needs
@@ -2750,9 +2765,9 @@ impl PackfileStorage {
     /// conditional commit holding it would overwrite the new data. Repacking
     /// changes no logical content and does not pass through here.
     fn reject_direct_write(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
-        if self.has_saved_versions && self.journal().is_none() {
+        if self.requires_journal && self.journal().is_none() {
             return Err(StorageError::Unsupported(
-                "this store has saved collection versions; direct writes need its journal enabled"
+                "this store is configured for journaled writes; enable its journal before writing"
                     .to_owned(),
             ));
         }
@@ -7232,6 +7247,37 @@ impl PackfileStorage {
         Ok(())
     }
 
+    /// Persist that this pool's writes go through a journal, before the first
+    /// group touching it is published. Called only for touched pools so opening
+    /// a database does not eagerly create unused pool directories.
+    ///
+    /// Syncs once per handle. An existing marker is synced again, because an
+    /// earlier attempt may have created it and then failed to make it durable.
+    pub(crate) fn require_shared_journal(&self) -> std::io::Result<()> {
+        if self.journal_marker_durable.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        crate::shard::create_dir_all_durable(&self.base_dir)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(Self::journal_required_path(&self.base_dir))?
+            .sync_all()?;
+        crate::shard::sync_directory(&self.base_dir)?;
+        // The pool directory's own entry: a failed earlier attempt may have
+        // left it created but not yet durable.
+        if let Some(parent) = self
+            .base_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            crate::shard::sync_directory(parent)?;
+        }
+        self.journal_marker_durable.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Re-apply the recovered journal's post-checkpoint mutations after a
     /// reopen, then dirty the index so the next sync checkpoints them.
     ///
@@ -7556,6 +7602,7 @@ impl PackfileStorage {
         // several such groups into one fsync. On a shared journal, tag the
         // frame with this store's pool so recovery can route it.
         let batch = [mutation()];
+        self.require_shared_journal().map_err(StorageError::Io)?;
         let result = match pool_from_tag(self.journal_pool.load(Ordering::Acquire)) {
             Some(pool) => journal
                 .publish_group_tagged(pool, &batch)
@@ -7594,6 +7641,7 @@ impl PackfileStorage {
             self.record_published_mutation(started);
             return Ok(None);
         };
+        self.require_shared_journal().map_err(StorageError::Io)?;
         let result = match pool_from_tag(self.journal_pool.load(Ordering::Acquire)) {
             Some(pool) => journal.publish_group_tagged(pool, mutations),
             None => journal.publish_group(mutations),

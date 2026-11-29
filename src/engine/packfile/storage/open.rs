@@ -759,13 +759,16 @@ impl PackfileStorage {
         // A damaged file counts as saved history: it cannot be shown to be
         // empty. Coverage without version entries is not versioned history, so
         // only the entry count or a damaged header blocks a direct write.
-        let has_saved_versions = match crate::index::versions::read_versions_strict(
+        let has_versions_sidecar = match crate::index::versions::read_versions_strict(
             &Self::index_versions_path(&base_dir),
         ) {
             Ok(Some(snapshot)) => !snapshot.versions.is_empty(),
-            Ok(None) => Self::checkpoint_has_versions(&base_dir),
             Err(_) => true,
+            Ok(None) => false,
         };
+        let has_saved_versions = has_versions_sidecar || Self::checkpoint_has_versions(&base_dir);
+        let requires_journal =
+            Self::journal_required_path(&base_dir).exists() || has_saved_versions;
         // This cache tracks the raw file, not the broader recovered coverage
         // which may also come from the versions file.
         let persisted_journal_lsn = Self::read_journal_lsn_file(&base_dir);
@@ -813,6 +816,8 @@ impl PackfileStorage {
             replay_snapshot_hook: parking_lot::Mutex::new(None),
             journal: parking_lot::Mutex::new(None),
             journal_pool: std::sync::atomic::AtomicU8::new(0),
+            requires_journal,
+            journal_marker_durable: AtomicBool::new(false),
             has_saved_versions,
             journal_recovery: parking_lot::Mutex::new(Vec::new()),
             run_bindings: Arc::new(parking_lot::RwLock::new(HashMap::new())),

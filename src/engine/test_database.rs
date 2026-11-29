@@ -6259,3 +6259,125 @@ fn check_offline_open_keeps_versions(remove_log: bool) {
     drop(db);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A pool attached to the shared WAL must keep requiring it even before its
+/// first checkpoint or version sidecar is written. Otherwise an offline pool
+/// open can accept a write that later WAL replay silently overwrites.
+#[test]
+fn an_unsynced_shared_wal_commit_blocks_offline_pool_writes() {
+    use crate::storage::{StorageEngine as _, StorageError};
+
+    let root = test_root("offline_write_with_wal_only_history");
+    let collection = [0xE9; 16];
+    let key = node(2);
+    let (pool_dir, wal_path, token) = {
+        let db = Database::open(root.clone()).unwrap_or_else(|error| {
+            panic!(
+                "initial database open at {} failed: {error:?}",
+                root.display()
+            )
+        });
+        let pool_dir = db.layout().pool_path(ShardType::State);
+        let wal_path = db.layout().shared_wal_path();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, key, &data(b"first!!!"))
+            .unwrap();
+        txn.commit().unwrap();
+        let (_, versions) = db
+            .begin_transaction()
+            .get_with_record_versions(ShardType::State, &collection, &[key])
+            .unwrap();
+        assert!(wal_path.exists());
+        assert!(!pool_dir.join("index.versions").exists());
+        assert!(!pool_dir.join("index.checkpoint").exists());
+        (pool_dir, wal_path, versions[0])
+    };
+
+    let offline = crate::PackfileStorage::open(pool_dir.clone()).unwrap();
+    assert!(pool_dir.join("journal.required").exists());
+    assert!(matches!(
+        offline.put(&collection, &key, &data(b"offline!")),
+        Err(StorageError::Unsupported(_))
+    ));
+    // This pool has no saved version baseline yet, so an offline checkpoint
+    // must not replace the missing baseline while committed history exists
+    // only in the shared WAL.
+    let forced = offline.force_index_checkpoint();
+    assert!(
+        matches!(forced, Err(StorageError::Unsupported(_))),
+        "an offline checkpoint must be refused: {forced:?}"
+    );
+    drop(offline);
+
+    let db = Database::open(root.clone()).unwrap_or_else(|error| {
+        panic!(
+            "database reopen at {} failed (WAL exists: {}, pool files: {:?}): {error:?}",
+            root.display(),
+            wal_path.exists(),
+            std::fs::read_dir(&pool_dir).map(|entries| entries
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect::<Vec<_>>())
+        )
+    });
+    let (records, versions) = db
+        .begin_transaction()
+        .get_with_record_versions(ShardType::State, &collection, &[key])
+        .unwrap();
+    assert_eq!(records[0].as_ref().unwrap().bytes.as_ref(), b"first!!!");
+    assert_eq!(
+        versions[0], token,
+        "the reopen restores the committed token"
+    );
+    let stale = db.begin_transaction();
+    stale
+        .expect_record_version(ShardType::State, collection, key, 0)
+        .unwrap();
+    stale
+        .put(ShardType::State, collection, key, &data(b"stale!!!"))
+        .unwrap();
+    assert!(matches!(
+        stale.commit(),
+        Err(StorageError::StaleRead { .. })
+    ));
+    drop(db);
+    assert!(wal_path.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A direct pool write publishes to the shared WAL without a
+/// `DatabaseTransaction`, so it must mark the pool the same way.
+#[test]
+fn an_unsynced_autocommit_write_blocks_offline_pool_writes() {
+    use crate::storage::{StorageEngine as _, StorageError};
+
+    let root = test_root("offline_write_after_autocommit");
+    let collection = [0xEA; 16];
+    let key = node(2);
+    let (pool_dir, token) = {
+        let db = Database::open(root.clone()).unwrap();
+        let pool = db.pool(ShardType::State);
+        pool.put(&collection, &key, &data(b"first!!!")).unwrap();
+        let (_, versions) = pool.get_with_record_versions(&collection, &[key]).unwrap();
+        (db.layout().pool_path(ShardType::State), versions[0])
+    };
+    assert!(pool_dir.join("journal.required").exists());
+
+    let offline = crate::PackfileStorage::open(pool_dir).unwrap();
+    let refused = offline.put(&collection, &key, &data(b"offline!"));
+    assert!(
+        matches!(refused, Err(StorageError::Unsupported(_))),
+        "{refused:?}"
+    );
+    drop(offline);
+
+    let db = Database::open(root.clone()).unwrap();
+    let (records, versions) = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap();
+    assert_eq!(records[0].as_ref().unwrap().bytes.as_ref(), b"first!!!");
+    assert_eq!(versions[0], token);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
