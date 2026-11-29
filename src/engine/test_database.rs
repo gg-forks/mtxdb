@@ -3253,7 +3253,9 @@ fn existing_wal_behind_pack_coverage_fails_before_reusing_lsns() {
         Err(error) => error,
     };
     assert!(
-        error.to_string().contains("shared WAL ends at LSN"),
+        error
+            .to_string()
+            .contains("existing journal ends before the requested LSN seed"),
         "unexpected open error: {error}"
     );
     let _ = std::fs::remove_dir_all(&root);

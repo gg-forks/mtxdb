@@ -286,6 +286,24 @@ impl Journal {
             read_durable_len_from_header(&bytes, file_len)
         })?;
         scan.created = created;
+        let next_lsn = scan
+            .groups
+            .last()
+            .map_or(base_lsn, |group| group.last_lsn.saturating_add(1));
+        // An existing segment keeps its own numbering, but it must never move
+        // the LSN space backwards behind the durable coverage its caller
+        // opened with: a recycled or truncated WAL would otherwise allocate
+        // positions the packs already cover. Refuse the non-contiguous jump
+        // instead of silently advancing `next_lsn` past the segment's own end.
+        if !created && next_lsn < seed_lsn {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "existing journal ends before the requested LSN seed: \
+                     next LSN {next_lsn}, seed {seed_lsn}"
+                ),
+            ));
+        }
         if scan.truncated_tail {
             file.set_len(scan.valid_len)?;
         }
@@ -303,18 +321,6 @@ impl Journal {
             .groups
             .last()
             .map_or(base_sequence, |group| group.sequence.saturating_add(1));
-        // An existing segment keeps its own numbering, but it must never move
-        // the LSN space backwards behind the durable coverage its caller
-        // opened with: a recycled or truncated WAL would otherwise allocate
-        // positions the packs already cover. The database open path rejects a
-        // lagging WAL outright; this is the defense-in-depth floor for other
-        // callers.
-        let next_lsn = scan
-            .groups
-            .last()
-            .map_or(base_lsn, |group| group.last_lsn.saturating_add(1))
-            .max(seed_lsn);
-
         let mark_generation = newest_mark(&bytes).map_or(0, |slot| slot.generation);
         let mut journal = Self {
             path,

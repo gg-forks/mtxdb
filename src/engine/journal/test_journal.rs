@@ -128,6 +128,31 @@ fn shared_segment_round_trips_pool_tags() {
 }
 
 #[test]
+fn shared_segment_refuses_a_seed_ahead_of_its_existing_lsn_range() {
+    let path = temp_path("shared_seed_ahead");
+    let _ = fs::remove_file(&path);
+
+    let (mut journal, scan) = Journal::open_shared_with_base(&path, 5).unwrap();
+    assert!(scan.created);
+    journal
+        .append_group_tagged_with_sequence(
+            &[(crate::layout::ShardType::State, put(1, 1, b"first"))],
+            None,
+        )
+        .unwrap();
+    drop(journal);
+    let before = fs::read(&path).unwrap();
+
+    let error = Journal::open_shared_with_base(&path, 10)
+        .err()
+        .expect("an existing journal must not jump over missing LSNs");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn single_pool_helper_writes_a_tagged_frame() {
     let path = temp_path("shared_untagged");
     let _ = fs::remove_file(&path);
