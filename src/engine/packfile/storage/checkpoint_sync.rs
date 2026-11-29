@@ -142,7 +142,14 @@ impl PackfileStorage {
             // fails it). A pool synced alone while another stays silent, and
             // per-pool coordinators, are not exercised. `max` only keeps the
             // value from moving backwards.
-            committed.max(self.durable_coverage())
+            let saved_coverage = if self.run_bindings.read().values().any(|binding| {
+                binding.origin() == crate::index::run_store::RunOrigin::Authoritative
+            }) {
+                self.durable_coverage()
+            } else {
+                self.pack_durable_coverage()
+            };
+            committed.max(saved_coverage)
         })
     }
 

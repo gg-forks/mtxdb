@@ -5136,10 +5136,9 @@ fn a_run_only_collection_reclaims_its_log_history_after_sync() {
             "a run-only sync must reclaim the log it flushed"
         );
 
-        // A later run-only batch dirties neither the pack index nor the delta
-        // log; it must still persist coverage, but through the delta path.
+        // A later derived-run batch must advance both the pack and run
+        // coverage and keep reclaim moving.
         db.pool(ShardType::State).wait_for_checkpoint();
-        let stats_before = db.pool(ShardType::State).stats();
         let later = db.begin_transaction();
         later
             .put(ShardType::State, collection, key_b, &data(b"BBBBBBBB"))
@@ -5156,15 +5155,6 @@ fn a_run_only_collection_reclaims_its_log_history_after_sync() {
             db.coordinator().reclaimed_history_through(ShardType::State),
             later_lsn,
             "a second run-only sync must keep reclaim moving"
-        );
-        let stats_after = db.pool(ShardType::State).stats();
-        assert_eq!(
-            stats_after.checkpoint_writes, stats_before.checkpoint_writes,
-            "a run-only advance must not rewrite the full checkpoint"
-        );
-        assert!(
-            stats_after.delta_appends > stats_before.delta_appends,
-            "a run-only advance must persist coverage through a delta"
         );
     }
     {
@@ -5719,157 +5709,6 @@ fn run_compaction_raises_the_live_version_floor() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// Fsync the WAL and flush run files without advancing pack coverage.
-fn flush_run_wal_without_pack_checkpoint(db: &Database) {
-    db.coordinator().sync().unwrap();
-    db.pool(ShardType::State)
-        .flush_run_bindings_for_test()
-        .unwrap();
-}
-
-fn expect_stale_run_write(
-    db: &Database,
-    collection: [u8; 16],
-    key: crate::storage::NodeId,
-    token: u64,
-) {
-    let txn = db.begin_transaction();
-    txn.expect_record_version(ShardType::State, collection, key, token)
-        .unwrap();
-    txn.put(ShardType::State, collection, key, &data(b"stale!!!"))
-        .unwrap();
-    assert!(matches!(
-        txn.commit(),
-        Err(crate::storage::StorageError::StaleRead { .. })
-    ));
-}
-
-fn assert_delete_is_retained_in_wal(db: &Database, collection: [u8; 16], key: NodeId) {
-    let wal = Journal::scan_read_only(db.layout().shared_wal_path()).unwrap();
-    assert!(
-        wal.groups.iter().any(|group| {
-            group.entries.iter().any(|entry| {
-                matches!(
-                    &entry.mutation,
-                    crate::journal::Mutation::RemoveRecord {
-                        collection_id: id,
-                        node_id,
-                    } if *id == collection && *node_id == key
-                )
-            })
-        }),
-        "the delete mutation must still be present in the retained WAL"
-    );
-}
-
-/// A compaction can drop a delete above durable pack coverage when the runs
-/// are flushed ahead of the packs. Reopening must replay the retained WAL,
-/// lift the read boundary to the manifest floor, and keep versioned reads
-/// usable.
-#[test]
-fn a_writer_reopen_replays_up_to_a_compacted_delete_floor() {
-    let root = test_root("run_compaction_reopen");
-    let collection = [0x4c; 16];
-    let key = node(1);
-    let other = node(2);
-    let policies = run_collection_policies(collection);
-    let db = Database::open_with_policies(root.clone(), policies).unwrap();
-    let first = db.begin_transaction();
-    first
-        .put(ShardType::State, collection, key, &data(b"first!!!"))
-        .unwrap();
-    first.commit().unwrap();
-    db.pool(ShardType::State).sync_all().unwrap();
-    let pack_lsn = db.pool(ShardType::State).durable_coverage();
-    // Flush runs, never checkpoint packs: pack durability stays at pack_lsn.
-    let txn = db.begin_transaction();
-    txn.put(ShardType::State, collection, key, &data(b"second!!"))
-        .unwrap();
-    txn.commit().unwrap();
-    flush_run_wal_without_pack_checkpoint(&db);
-
-    let txn = db.begin_transaction();
-    txn.put(ShardType::State, collection, other, &data(b"other!!!"))
-        .unwrap();
-    txn.commit().unwrap();
-    flush_run_wal_without_pack_checkpoint(&db);
-
-    let (_, before_delete) = db
-        .pool(ShardType::State)
-        .get_with_record_versions(&collection, &[key])
-        .unwrap();
-    let txn = db.begin_transaction();
-    txn.remove(ShardType::State, collection, key).unwrap();
-    txn.commit().unwrap();
-    flush_run_wal_without_pack_checkpoint(&db);
-    let delete_lsn = db.coordinator().committed_lsn();
-
-    let pool = db.pool(ShardType::State);
-    let runs_before = pool.run_count_for_test();
-    assert_eq!(
-        runs_before, 4,
-        "four separately flushed commits make four runs"
-    );
-    assert!(
-        pool.run_delete_floor_for_test().unwrap_or(0) < delete_lsn,
-        "the delete is still in the runs before compaction"
-    );
-    assert!(
-        db.coordinator().reclaimed_history_through(ShardType::State) < delete_lsn,
-        "the delete's group must still be in the WAL"
-    );
-    assert_delete_is_retained_in_wal(&db, collection, key);
-    assert!(
-        pack_lsn < delete_lsn && pool.durable_coverage() < delete_lsn,
-        "the packs must stay below the dropped delete"
-    );
-    assert_eq!(
-        pool.durable_coverage(),
-        pack_lsn,
-        "flushing only runs must not advance pack coverage"
-    );
-    assert!(
-        pool.run_coverage_limit().unwrap() >= delete_lsn,
-        "the runs must cover the delete"
-    );
-    pool.compact_runs().unwrap();
-    assert_eq!(
-        pool.run_count_for_test(),
-        1,
-        "compaction merged all four runs"
-    );
-    assert!(
-        pool.run_delete_floor_for_test().unwrap() >= delete_lsn,
-        "the manifest records the dropped delete"
-    );
-    drop(db);
-
-    let db =
-        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap();
-    let (records, versions) = db
-        .pool(ShardType::State)
-        .get_with_record_versions(&collection, &[key])
-        .unwrap();
-    assert!(records[0].is_none(), "the delete survives reopen");
-    assert!(
-        versions[0] >= delete_lsn,
-        "replay lifted the boundary to the floor"
-    );
-    for stale in [before_delete[0], 0] {
-        expect_stale_run_write(&db, collection, key, stale);
-    }
-    let retry = db.begin_transaction();
-    retry
-        .expect_record_version(ShardType::State, collection, key, versions[0])
-        .unwrap();
-    retry
-        .put(ShardType::State, collection, key, &data(b"retry!!!"))
-        .unwrap();
-    retry.commit().unwrap();
-    drop(db);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// A scan as an id to value map. Scans promise no order, and no id twice.
 fn scanned(db: &Database, collection: [u8; 16]) -> std::collections::BTreeMap<NodeId, Vec<u8>> {
     let mut live = std::collections::BTreeMap::new();
@@ -6379,5 +6218,481 @@ fn an_unsynced_autocommit_write_blocks_offline_pool_writes() {
     assert_eq!(records[0].as_ref().unwrap().bytes.as_ref(), b"first!!!");
     assert_eq!(versions[0], token);
     drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn derived_run_collection_dual_writes_without_a_collection_index() {
+    use crate::storage::StorageError;
+
+    let root = test_root("derived_run_dual_write_lifecycle");
+    let collection = [0xD1; 16];
+    let k1 = node(1);
+    let k2 = node(2);
+    let k3 = node(3);
+    let policies = run_collection_policies(collection);
+    let old_token;
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let pool = db.pool(ShardType::State);
+        assert!(!pool.has_collection_index_for_test(&collection));
+        assert!(!pool.has_collection_index_for_test(&collection));
+
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, k1, &data(b"first001"))
+            .unwrap();
+        txn.commit().unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, k1, &data(b"update01"))
+            .unwrap();
+        txn.put(ShardType::State, collection, k2, &data(b"second02"))
+            .unwrap();
+        txn.commit().unwrap();
+        let (_, versions) = pool.get_with_record_versions(&collection, &[k1]).unwrap();
+        old_token = versions[0];
+
+        let txn = db.begin_transaction();
+        txn.remove(ShardType::State, collection, k1).unwrap();
+        txn.commit().unwrap();
+        let stale = db.begin_transaction();
+        stale
+            .put(ShardType::State, collection, k1, &data(b"stale001"))
+            .unwrap();
+        stale
+            .expect_record_version(ShardType::State, collection, k1, old_token)
+            .unwrap();
+        assert!(matches!(
+            stale.commit(),
+            Err(StorageError::StaleRead { .. })
+        ));
+
+        let txn = db.begin_transaction();
+        txn.delete_collection(ShardType::State, collection).unwrap();
+        txn.commit().unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, k2, &data(b"newgen02"))
+            .unwrap();
+        txn.put(ShardType::State, collection, k3, &data(b"newgen03"))
+            .unwrap();
+        txn.commit().unwrap();
+        pool.set_live_roots(&collection, vec![k2, k3]);
+        pool.sync_all().unwrap();
+        pool.repack_collection_reachable(&collection, |_id, _value| Vec::new())
+            .unwrap();
+        pool.repack_collection_reachable(&collection, |_id, _value| Vec::new())
+            .unwrap();
+        pool.sync_all().unwrap();
+        assert!(!pool.has_collection_index_for_test(&collection));
+        assert!(!pool.has_collection_index_for_test(&collection));
+        assert!(pool.get(&collection, &k1).unwrap().is_none());
+        assert_eq!(
+            pool.get(&collection, &k2).unwrap().unwrap().bytes.as_ref(),
+            b"newgen02"
+        );
+        assert_eq!(
+            pool.get(&collection, &k3).unwrap().unwrap().bytes.as_ref(),
+            b"newgen03"
+        );
+    }
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let pool = db.pool(ShardType::State);
+        assert!(!pool.has_collection_index_for_test(&collection));
+        assert!(!pool.has_collection_index_for_test(&collection));
+        assert!(pool.get(&collection, &k1).unwrap().is_none());
+        assert_eq!(
+            pool.get(&collection, &k2).unwrap().unwrap().bytes.as_ref(),
+            b"newgen02"
+        );
+        let stale = db.begin_transaction();
+        stale
+            .put(ShardType::State, collection, k1, &data(b"stale001"))
+            .unwrap();
+        stale
+            .expect_record_version(ShardType::State, collection, k1, old_token)
+            .unwrap();
+        assert!(matches!(
+            stale.commit(),
+            Err(StorageError::StaleRead { .. })
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn derived_run_value_width_is_rejected_before_wal_publication() {
+    let root = test_root("derived_run_width_before_wal");
+    let collection = [0xD2; 16];
+    let policies = run_collection_policies(collection);
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        for value in [b"1234567".as_slice(), b"123456789".as_slice()] {
+            let txn = db.begin_transaction();
+            let error = txn
+                .put(
+                    ShardType::State,
+                    collection,
+                    node(1),
+                    &NodeData::new(bytes::Bytes::copy_from_slice(value)),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            txn.commit().unwrap();
+        }
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, node(1), &data(b"valid008"))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    assert_eq!(
+        db.pool(ShardType::State)
+            .get(&collection, &node(1))
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"valid008"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn degraded_derived_run_blocks_reads_but_packs_accept_writes_and_rebuild() {
+    use crate::storage::StorageError;
+
+    let root = test_root("derived_run_degraded_rebuild");
+    let collection = [0xD3; 16];
+    let policies = run_collection_policies(collection);
+    let key = node(3);
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let pool = db.pool(ShardType::State);
+        let binding = pool.run_binding(&collection).unwrap();
+        binding.mark_degraded(&StorageError::Internal("injected failure".into()));
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, key, &data(b"packonly"))
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(pool.get(&collection, &key).is_err());
+        assert!(pool.get_many(&collection, &[key]).is_err());
+        assert!(pool.scan_collection(&collection).is_err());
+        assert!(pool.get_with_record_versions(&collection, &[key]).is_err());
+        let txn = db.begin_transaction();
+        assert!(txn
+            .expect_record_version(ShardType::State, collection, key, 0)
+            .is_err());
+        pool.sync_all().unwrap();
+    }
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    assert_eq!(
+        db.pool(ShardType::State)
+            .get(&collection, &key)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"packonly"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn derived_run_rebuilds_missing_damaged_and_lagging_manifests() {
+    use crate::storage::StorageError;
+
+    for recovery in ["missing", "damaged", "lagging"] {
+        let root = test_root(&format!("derived_run_rebuild_{recovery}"));
+        let collection = [0xD4; 16];
+        let policies = run_collection_policies(collection);
+        let k1 = node(4);
+        let k2 = node(5);
+        let (pool_dir, run_dir, old_token) = {
+            let db = Database::open_with_policies(root.clone(), policies).unwrap();
+            let pool = db.pool(ShardType::State);
+            let txn = db.begin_transaction();
+            txn.put(ShardType::State, collection, k1, &data(b"first004"))
+                .unwrap();
+            txn.commit().unwrap();
+            pool.sync_all().unwrap();
+            let (_, versions) = pool.get_with_record_versions(&collection, &[k1]).unwrap();
+            let pool_dir = db.layout().pool_path(ShardType::State);
+            let run_dir = pool_dir
+                .join("runs")
+                .join(format!("{:032x}", u128::from_be_bytes(collection)));
+            (pool_dir, run_dir, versions[0])
+        };
+        let old_dir = root.join("old-run-store");
+        if recovery == "lagging" {
+            std::fs::rename(&run_dir, &old_dir).unwrap();
+        }
+        {
+            let db = Database::open_with_policies(root.clone(), policies).unwrap();
+            let txn = db.begin_transaction();
+            txn.remove(ShardType::State, collection, k1).unwrap();
+            txn.put(ShardType::State, collection, k2, &data(b"second05"))
+                .unwrap();
+            txn.commit().unwrap();
+            db.pool(ShardType::State).sync_all().unwrap();
+        }
+        match recovery {
+            "missing" => std::fs::remove_dir_all(&run_dir).unwrap(),
+            "damaged" => {
+                let manifest = std::fs::read_dir(&run_dir)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .map(|entry| entry.path())
+                    .find(|path| {
+                        path.file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("manifest-"))
+                    })
+                    .unwrap();
+                std::fs::write(manifest, b"damaged manifest").unwrap();
+            }
+            "lagging" => {
+                std::fs::remove_dir_all(&run_dir).unwrap();
+                std::fs::rename(old_dir, &run_dir).unwrap();
+                let old_run =
+                    crate::index::run_store::RunStore::open(&run_dir, collection, 8).unwrap();
+                assert!(
+                    PackfileStorage::read_journal_lsn(&pool_dir) > old_run.coverage_lsn(),
+                    "the restored manifest must lag beyond the reclaimed WAL floor"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let pool = db.pool(ShardType::State);
+        assert!(!pool.has_collection_index_for_test(&collection));
+        assert!(pool.get(&collection, &k1).unwrap().is_none());
+        assert_eq!(
+            pool.get(&collection, &k2).unwrap().unwrap().bytes.as_ref(),
+            b"second05"
+        );
+        let stale = db.begin_transaction();
+        stale
+            .put(ShardType::State, collection, k1, &data(b"stale004"))
+            .unwrap();
+        stale
+            .expect_record_version(ShardType::State, collection, k1, old_token)
+            .unwrap();
+        assert!(matches!(
+            stale.commit(),
+            Err(StorageError::StaleRead { .. })
+        ));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&pool_dir);
+    }
+}
+
+fn run_dir_for(db_root: &std::path::Path, collection: [u8; 16]) -> std::path::PathBuf {
+    crate::packfile::storage::runs::run_collection_dir(
+        &crate::layout::DatabaseLayout::open(db_root.to_path_buf())
+            .unwrap()
+            .pool_path(ShardType::State),
+        collection,
+    )
+}
+
+fn newest_run_manifest(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("manifest-"))
+        })
+        .max()
+        .expect("a run manifest")
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+#[test]
+fn reopen_rebuilds_a_derived_run_after_missing_or_corrupt_state() {
+    let collection = [0xD4; 16];
+    let key1 = node(1);
+    let key2 = node(2);
+    let policies = run_collection_policies(collection);
+
+    for case in ["missing", "corrupt"] {
+        let root = test_root(&format!("derived_rebuild_{case}"));
+        {
+            let db = Database::open_with_policies(root.clone(), policies).unwrap();
+            let txn = db.begin_transaction();
+            txn.put(ShardType::State, collection, key1, &data(b"first001"))
+                .unwrap();
+            txn.put(ShardType::State, collection, key2, &data(b"second02"))
+                .unwrap();
+            txn.commit().unwrap();
+            let txn = db.begin_transaction();
+            txn.remove(ShardType::State, collection, key1).unwrap();
+            txn.commit().unwrap();
+            db.pool(ShardType::State).sync_all().unwrap();
+        }
+        let dir = run_dir_for(&root, collection);
+        match case {
+            "missing" => std::fs::remove_dir_all(&dir).unwrap(),
+            "corrupt" => {
+                let manifest = newest_run_manifest(&dir);
+                let mut bytes = std::fs::read(&manifest).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xFF;
+                std::fs::write(&manifest, bytes).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        assert!(db
+            .pool(ShardType::State)
+            .get(&collection, &key1)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.pool(ShardType::State)
+                .get(&collection, &key2)
+                .unwrap()
+                .unwrap()
+                .bytes
+                .as_ref(),
+            b"second02"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn reopen_rebuilds_an_older_derived_run_from_newer_packs() {
+    let root = test_root("derived_rebuild_lagging");
+    let collection = [0xD5; 16];
+    let key1 = node(1);
+    let key2 = node(2);
+    let key3 = node(3);
+    let policies = run_collection_policies(collection);
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, key1, &data(b"first001"))
+            .unwrap();
+        txn.put(ShardType::State, collection, key2, &data(b"second02"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+    }
+    let dir = run_dir_for(&root, collection);
+    let backup = dir.with_extension("older");
+    copy_tree(&dir, &backup);
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, key3, &data(b"third003"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+    }
+    // Restore the older, readable manifest: it lags the packs by one record.
+    std::fs::remove_dir_all(&dir).unwrap();
+    copy_tree(&backup, &dir);
+    std::fs::remove_dir_all(&backup).unwrap();
+
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let pool = db.pool(ShardType::State);
+    assert_eq!(
+        pool.get(&collection, &key1)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"first001"
+    );
+    assert_eq!(
+        pool.get(&collection, &key2)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"second02"
+    );
+    assert_eq!(
+        pool.get(&collection, &key3)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"third003"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn reopen_refuses_to_replace_authoritative_runs_without_pack_backing() {
+    use crate::index::run_store::RunStore;
+    use crate::index::sorted_run::{RunOp, RunRecord};
+
+    let root = test_root("authoritative_no_pack_backing");
+    let collection = [0xD6; 16];
+    {
+        let db = Database::open(root.clone()).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, [0xD7; 16], node(9), &data(b"packdata"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+    }
+    let dir = run_dir_for(&root, collection);
+    {
+        let mut run = RunStore::create(&dir, collection, 8).unwrap();
+        run.apply_rebuild(
+            node(1),
+            RunRecord {
+                lsn: 1,
+                op: RunOp::Put(b"onlycopy".to_vec()),
+            },
+        )
+        .unwrap();
+        run.flush(1).unwrap();
+    }
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("manifest-"))
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let before: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let error = Database::open_with_policies(root.clone(), run_collection_policies(collection))
+        .err()
+        .expect("a non-empty pool without pack.backing must fail closed");
+    assert!(
+        error.to_string().contains("pack.backing"),
+        "the refusal names the missing proof: {error}"
+    );
+    let after: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        after, before,
+        "a failed open leaves the only copy untouched"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -11,13 +11,13 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
 use super::{packfile, PackfileStorage};
 use crate::index::run_store::{
-    CompactionOutcome, PackDerivedProof, RunSource, RunStore, RunStoreError,
+    CompactionOutcome, PackDerivedProof, RunOrigin, RunSource, RunStore, RunStoreError,
 };
 use crate::index::sorted_run::{RunOp, RunRecord};
 use crate::journal::{JournalCoordinator, Mutation};
@@ -69,6 +69,71 @@ fn directory_name(collection_id: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(collection_id))
 }
 
+/// The directory a configured run collection lives in.
+pub(crate) fn run_collection_dir(pool_dir: &Path, collection_id: [u8; 16]) -> PathBuf {
+    pool_dir.join(RUNS_DIR).join(directory_name(collection_id))
+}
+
+/// What a pre-replay inspection found.
+pub(crate) enum RunReadiness {
+    /// The run manifest is readable, pack-derived, and exactly as new as the
+    /// packs. Attach it before replay so both stores see every group once.
+    Attach(RunBinding),
+    /// Rebuild after replay. `Some` holds a readable lagging store for an
+    /// in-place replacement; `None` means the manifest is missing or corrupt.
+    Rebuild(Option<RunStore>),
+}
+
+/// Inspect `runs/<collection>/` before journal replay.
+pub(crate) fn inspect_run_store(
+    pool_dir: &Path,
+    config: RunCollectionConfig,
+    pack_coverage: u64,
+) -> Result<RunReadiness, StorageError> {
+    let dir = run_collection_dir(pool_dir, config.collection_id);
+    let expected = directory_name(config.collection_id);
+    if let Some(other) = run_directories(pool_dir)
+        .map_err(StorageError::Io)?
+        .into_iter()
+        .find(|name| name != &expected)
+    {
+        return Err(refuse(format!(
+            "pool {} has unconfigured run collection {other}",
+            pool_dir.display()
+        )));
+    }
+    match RunStore::open(&dir, config.collection_id, config.value_len) {
+        Ok(store) => {
+            if store.origin() != RunOrigin::PackDerived {
+                return Err(refuse(format!(
+                    "run collection {dir:?} is authoritative but the pool has a pack.backing proof; refusing to mix origins",
+                    dir = dir.display()
+                )));
+            }
+            let covered = store.coverage_lsn();
+            if covered == pack_coverage {
+                Ok(RunReadiness::Attach(RunBinding::from_store(
+                    config.collection_id,
+                    store,
+                )))
+            } else {
+                // Either the run lags the packs, or it was flushed ahead of the
+                // last pack checkpoint because the WAL still holds the gap. The
+                // post-replay pack sync resolves which; finish_run_rebuild fails
+                // if the packs end up behind the run.
+                Ok(RunReadiness::Rebuild(Some(store)))
+            }
+        }
+        Err(RunStoreError::NoManifest | RunStoreError::Corrupt(_)) => {
+            Ok(RunReadiness::Rebuild(None))
+        }
+        Err(RunStoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(RunReadiness::Rebuild(None))
+        }
+        Err(error) => Err(store_error(error)),
+    }
+}
+
 /// Names under the pool's `runs/` directory; empty if there is none.
 fn run_directories(pool_dir: &Path) -> io::Result<Vec<String>> {
     match fs::read_dir(pool_dir.join(RUNS_DIR)) {
@@ -102,6 +167,11 @@ pub(crate) struct RunBinding {
     /// The store's published coverage, readable from the checkpoint tail
     /// without taking the store lock. Raised only after a flush succeeds.
     covered: AtomicU64,
+    /// Set when a run write or flush failed after the packs accepted the
+    /// mutation. Reads and version checks then fail instead of serving stale
+    /// run state; the next open rebuilds from packs.
+    degraded: AtomicBool,
+    degraded_reason: parking_lot::Mutex<Option<String>>,
 }
 
 impl RunBinding {
@@ -171,7 +241,66 @@ impl RunBinding {
             collection_id: config.collection_id,
             store: RwLock::new(store),
             covered: AtomicU64::new(covered),
+            degraded: AtomicBool::new(false),
+            degraded_reason: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Wrap an already-opened (or freshly rebuilt) store.
+    pub(crate) fn from_store(collection_id: [u8; 16], store: RunStore) -> Self {
+        let covered = store.coverage_lsn();
+        Self {
+            collection_id,
+            store: RwLock::new(store),
+            covered: AtomicU64::new(covered),
+            degraded: AtomicBool::new(false),
+            degraded_reason: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Whether the packs can rebuild this binding.
+    pub(crate) fn origin(&self) -> RunOrigin {
+        self.store.read().origin()
+    }
+
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.degraded.load(Ordering::Acquire)
+    }
+
+    /// Record the first post-pack failure and stop serving this binding.
+    pub(crate) fn mark_degraded(&self, error: &StorageError) {
+        self.degraded.store(true, Ordering::Release);
+        let mut reason = self.degraded_reason.lock();
+        if reason.is_none() {
+            *reason = Some(error.to_string());
+        }
+    }
+
+    /// Fail a read or version check when the runs may no longer match packs.
+    pub(crate) fn check_healthy(&self) -> Result<(), StorageError> {
+        if !self.is_degraded() {
+            return Ok(());
+        }
+        let reason = self
+            .degraded_reason
+            .lock()
+            .clone()
+            .unwrap_or_else(|| "unknown run failure".to_owned());
+        Err(StorageError::Io(io::Error::other(format!(
+            "run collection is degraded after a pack write succeeded: {reason}"
+        ))))
+    }
+
+    /// The record's LSN from the runs, tombstones included. An absent record
+    /// is `None`.
+    pub(crate) fn record_version(&self, id: &[u8; 16]) -> Result<Option<u64>, StorageError> {
+        self.check_healthy()?;
+        Ok(self
+            .store
+            .read()
+            .get(id)
+            .map_err(store_error)?
+            .map(|record| record.lsn))
     }
 
     /// The collection this binding stores.
@@ -186,6 +315,7 @@ impl RunBinding {
 
     /// One record from the runs, mapped to a storage error.
     pub(crate) fn get(&self, id: &[u8; 16]) -> Result<Option<RunRecord>, StorageError> {
+        self.check_healthy()?;
         self.store.read().get(id).map_err(store_error)
     }
 
@@ -194,12 +324,14 @@ impl RunBinding {
         &self,
         ids: &[[u8; 16]],
     ) -> Result<Vec<Option<RunRecord>>, StorageError> {
+        self.check_healthy()?;
         self.store.read().get_many(ids).map_err(store_error)
     }
 
     /// Every live record, flushed or not, from one view of the store. They are
     /// collected here so no scan holds the store lock while it is consumed.
     pub(crate) fn live_entries(&self) -> Result<(Vec<LiveRecord>, u64), StorageError> {
+        self.check_healthy()?;
         let store = self.store.read();
         let covered = store.coverage_lsn();
         let entries = store
@@ -284,6 +416,7 @@ impl RunBinding {
     /// # Errors
     /// Returns a run or I/O error; the store is then unusable until reopened.
     pub(crate) fn flush(&self, through: u64) -> Result<(), StorageError> {
+        self.check_healthy()?;
         let mut store = self.store.write();
         let through = through.max(store.coverage_lsn());
         store.flush(through).map_err(store_error)?;
@@ -430,6 +563,45 @@ fn write_rebuild_chunk(
     Ok(path)
 }
 
+/// The spilled scan and the one run that replaces it.
+struct RebuildPlan {
+    boundary: u64,
+    proof: PackDerivedProof,
+    deleted: bool,
+    chunk_paths: Vec<PathBuf>,
+    chunk_entries: u64,
+    entries: Vec<RebuildEntry>,
+    value_len: usize,
+}
+
+impl RebuildPlan {
+    fn expected(&self) -> u64 {
+        if self.deleted {
+            0
+        } else if self.chunk_paths.is_empty() {
+            self.entries.len() as u64
+        } else {
+            self.chunk_entries
+        }
+    }
+
+    fn write_to(
+        &self,
+        run: &mut crate::index::sorted_run::SortedRunWriter,
+    ) -> Result<(), RunStoreError> {
+        if self.deleted {
+            return Ok(());
+        }
+        if self.chunk_paths.is_empty() {
+            for entry in &self.entries {
+                push_rebuild_entry(run, entry)?;
+            }
+            return Ok(());
+        }
+        merge_rebuild_chunks(run, &self.chunk_paths, self.value_len)
+    }
+}
+
 impl PackfileStorage {
     /// Rebuild a run store from the collection's authoritative pack frames
     /// under a hard memory ceiling.
@@ -458,6 +630,50 @@ impl PackfileStorage {
         dest: &Path,
         chunk_budget_bytes: usize,
     ) -> Result<RunStore, StorageError> {
+        let plan = self.plan_rebuild(collection_id, value_len, dest, chunk_budget_bytes)?;
+        let result = RunStore::replace_with_stream(
+            dest,
+            collection_id,
+            value_len,
+            plan.boundary,
+            RunSource::pack_derived(plan.proof),
+            plan.expected(),
+            |run| plan.write_to(run),
+        )
+        .map_err(store_error);
+        remove_rebuild_chunks(&plan.chunk_paths);
+        result
+    }
+
+    /// Replace an open, readable store's runs with a rebuild from packs.
+    pub(crate) fn rebuild_run_store_in_place(
+        &self,
+        run: &mut RunStore,
+        collection_id: [u8; 16],
+        value_len: u16,
+        dest: &Path,
+    ) -> Result<(), StorageError> {
+        let plan = self.plan_rebuild(collection_id, value_len, dest, REBUILD_CHUNK_BYTES)?;
+        let result = run
+            .replace_from_stream(
+                plan.boundary,
+                RunOrigin::PackDerived,
+                plan.expected(),
+                |writer| plan.write_to(writer),
+            )
+            .map_err(store_error);
+        remove_rebuild_chunks(&plan.chunk_paths);
+        result
+    }
+
+    /// Scan packs into a spill and describe the single run that replaces them.
+    fn plan_rebuild(
+        &self,
+        collection_id: [u8; 16],
+        value_len: u16,
+        dest: &Path,
+        chunk_budget_bytes: usize,
+    ) -> Result<RebuildPlan, StorageError> {
         // The packs are the authority this rebuild reads, and only a
         // collection this handle opened without an index may be rebuilt from
         // them. `index.omitted` is the durable record that says so.
@@ -466,6 +682,16 @@ impl PackfileStorage {
                 io::ErrorKind::InvalidInput,
                 format!(
                     "collection {collection_id:?} is not opened as index-less; refusing to replace its runs from packs"
+                ),
+            )));
+        }
+        if !Self::persisted_omits_collection(&self.base_dir, &collection_id)
+            .map_err(StorageError::Io)?
+        {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "index.omitted does not persist collection {collection_id:?}; refusing to rebuild its runs from packs"
                 ),
             )));
         }
@@ -501,45 +727,32 @@ impl PackfileStorage {
         fs::create_dir_all(dest).map_err(StorageError::Io)?;
 
         if self.is_deleted_collection(&collection_id) {
-            return RunStore::replace_with_stream(
-                dest,
-                collection_id,
-                value_len,
+            return Ok(RebuildPlan {
                 boundary,
-                RunSource::pack_derived(proof),
-                0,
-                |_| Ok(()),
-            )
-            .map_err(store_error);
+                proof,
+                deleted: true,
+                chunk_paths: Vec::new(),
+                chunk_entries: 0,
+                entries: Vec::new(),
+                value_len: value_len_usize,
+            });
         }
 
         let mut spill = RebuildSpill::new(dest, value_len_usize, chunk_budget_bytes);
         self.spill_rebuild_frames(&collection_id, value_len_usize, boundary, &mut spill)?;
-
         let (chunk_paths, chunk_entries, mut entries) = spill.finish()?;
         if chunk_paths.is_empty() {
-            return finish_single_rebuild_chunk(
-                &mut entries,
-                dest,
-                collection_id,
-                value_len,
-                boundary,
-                proof,
-            );
+            dedup_rebuild_chunk(&mut entries);
         }
-
-        let result = RunStore::replace_with_stream(
-            dest,
-            collection_id,
-            value_len,
+        Ok(RebuildPlan {
             boundary,
-            RunSource::pack_derived(proof),
+            proof,
+            deleted: false,
+            chunk_paths,
             chunk_entries,
-            |run| merge_rebuild_chunks(run, &chunk_paths, value_len_usize),
-        )
-        .map_err(store_error);
-        remove_rebuild_chunks(&chunk_paths);
-        result
+            entries,
+            value_len: value_len_usize,
+        })
     }
 
     /// Scan every live pack frame for `collection_id` into `spill`, in physical
@@ -610,33 +823,6 @@ impl PackfileStorage {
         }
         Ok(())
     }
-}
-
-fn finish_single_rebuild_chunk(
-    entries: &mut Vec<RebuildEntry>,
-    dest: &Path,
-    collection_id: [u8; 16],
-    value_len: u16,
-    boundary: u64,
-    proof: PackDerivedProof,
-) -> Result<RunStore, StorageError> {
-    dedup_rebuild_chunk(entries);
-    let expected = entries.len() as u64;
-    RunStore::replace_with_stream(
-        dest,
-        collection_id,
-        value_len,
-        boundary,
-        RunSource::pack_derived(proof),
-        expected,
-        |run| {
-            for entry in entries.iter() {
-                push_rebuild_entry(run, entry)?;
-            }
-            Ok(())
-        },
-    )
-    .map_err(store_error)
 }
 
 /// Sorted, deduplicated chunks and the in-memory tail of one rebuild.

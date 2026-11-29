@@ -432,6 +432,29 @@ impl PackfileStorage {
         Ok(saved_set)
     }
 
+    /// Check the durable omission record before a caller replaces a run from
+    /// packs. An in-memory open option alone is not provenance.
+    pub(crate) fn persisted_omits_collection(
+        base_dir: &Path,
+        collection_id: &[u8; 16],
+    ) -> Result<bool, std::io::Error> {
+        let path = base_dir.join("index.omitted");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let (ids, remainder) = bytes.as_chunks::<16>();
+        let unique: HashSet<[u8; 16]> = ids.iter().copied().collect();
+        if !remainder.is_empty() || unique.len() != ids.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is damaged", path.display()),
+            ));
+        }
+        Ok(unique.contains(collection_id))
+    }
+
     /// Record the configured index-omitted set durably before the handle can
     /// write.
     fn write_omitted_setting(
@@ -460,6 +483,7 @@ impl PackfileStorage {
         configured: &HashSet<[u8; 16]>,
         writable: bool,
         pool_empty: bool,
+        pack_coverage: u64,
     ) -> Result<(), std::io::Error> {
         let path = base_dir.join("pack.backing");
         let Some(backing) = pack_backing::read(base_dir)? else {
@@ -493,12 +517,22 @@ impl PackfileStorage {
             return pack_backing::write(base_dir, &backing);
         };
         for collection_id in configured {
-            if backing.get(collection_id).is_none() {
+            let Some(proof) = backing.get(collection_id) else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
                         "{} does not prove the packs back collection {collection_id:?}; refusing to treat its runs as derived",
                         path.display()
+                    ),
+                ));
+            };
+            if proof.converted_through_lsn > pack_coverage {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "{} proves collection {collection_id:?} through {}, but packs cover only {pack_coverage}",
+                        path.display(),
+                        proof.converted_through_lsn
                     ),
                 ));
             }
@@ -565,6 +599,7 @@ impl PackfileStorage {
         max_shard_bytes: Option<u64>,
         compress: bool,
         checksum_policy: packfile::ChecksumPolicy,
+        omitted_index_collections: HashSet<[u8; 16]>,
     ) -> Result<Self, std::io::Error> {
         Self::open_with_options_locked(
             base_dir,
@@ -576,7 +611,7 @@ impl PackfileStorage {
             compress,
             checksum_policy,
             false,
-            HashSet::new(),
+            omitted_index_collections,
         )
     }
 
@@ -696,6 +731,16 @@ impl PackfileStorage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => return Err(error),
         };
+        let has_delta_history = match fs::read_dir(&base_dir) {
+            Ok(entries) => entries.filter_map(Result::ok).any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name == "index.delta" || name.starts_with("index.delta."))
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
         // Only a pool that has never held this collection may be granted a
         // fresh proof. Everything else needs an explicit checked migration.
         let pool_empty = open_shards.is_empty()
@@ -703,8 +748,21 @@ impl PackfileStorage {
             && collection_generation_fences.is_empty()
             && read_covered == 0
             && !Self::journal_required_path(&base_dir).exists()
+            && !base_dir.join("journal.lsn").exists()
+            && !Self::index_versions_path(&base_dir).exists()
+            && !Self::index_checkpoint_path(&base_dir).exists()
+            && !base_dir.join("index.omitted").exists()
+            && !base_dir.join("deleted.collections").exists()
+            && !base_dir.join("collection.generations").exists()
+            && !has_delta_history
             && runs_empty;
-        Self::require_pack_backing(&base_dir, &omitted_index_collections, writable, pool_empty)?;
+        Self::require_pack_backing(
+            &base_dir,
+            &omitted_index_collections,
+            writable,
+            pool_empty,
+            read_covered,
+        )?;
         if writable && saved_omitted != omitted_index_collections {
             Self::write_omitted_setting(&base_dir, &omitted_index_collections)?;
         }
@@ -991,6 +1049,7 @@ impl PackfileStorage {
             read_plan: RwLock::new(ReadPlanPolicy::default()),
             index_collections: RwLock::new(std::collections::HashSet::new()),
             omitted_index_collections,
+            run_value_lens: parking_lot::RwLock::new(HashMap::new()),
             repack_count: AtomicU64::new(0),
             repack_kept_total: AtomicU64::new(0),
             repack_dropped_total: AtomicU64::new(0),

@@ -1176,6 +1176,9 @@ impl PackfileStorage {
         ids: &[NodeId],
         with_boundary: bool,
     ) -> Result<(Vec<Option<NodeData>>, u64), StorageError> {
+        if let Some(binding) = self.run_binding(collection_id) {
+            binding.check_healthy()?;
+        }
         // Refresh outside the read lock: this may reload the checkpoint-bound
         // index if the writer reclaimed past this reader's coverage. The
         // returned guard keeps the applied overlay locked for the lookup below,
@@ -1441,6 +1444,9 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         ids: &[NodeId],
     ) -> Result<(Vec<Option<NodeData>>, Vec<u64>), StorageError> {
+        if let Some(binding) = self.run_binding(collection_id) {
+            binding.check_healthy()?;
+        }
         {
             const ATTEMPTS: usize = 64;
             let Some(pool) =

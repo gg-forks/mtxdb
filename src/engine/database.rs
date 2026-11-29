@@ -26,7 +26,7 @@ use crate::journal::{
     TxnStageState,
 };
 use crate::layout::{DatabaseLayout, ShardType};
-use crate::packfile::storage::{OpenPath, PackfileStorage};
+use crate::packfile::storage::{runs, OpenPath, PackfileStorage};
 use crate::storage::{NodeId, StorageEngine, StorageError};
 
 /// Write and verification policy for a single storage pool.
@@ -284,6 +284,17 @@ impl DatabaseTransaction<'_> {
         data: &crate::storage::NodeData,
     ) -> io::Result<()> {
         let _lifecycle = self.lifecycle.lock();
+        if let Some(expected) = self.database.pool(pool).run_value_len(&collection_id) {
+            if data.bytes.len() != usize::from(expected) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "run collection {collection_id:?} requires {expected}-byte values, got {}",
+                        data.bytes.len()
+                    ),
+                ));
+            }
+        }
         self.stage
             .stage_put(pool, collection_id, node_id, data.bytes.to_vec())
     }
@@ -562,6 +573,10 @@ impl DatabaseTransaction<'_> {
         expected: u64,
     ) -> io::Result<()> {
         let _lifecycle = self.lifecycle.lock();
+        self.database
+            .pool(pool)
+            .check_collection_healthy(&collection_id)
+            .map_err(storage_error_to_io)?;
         self.stage.stage_expectation(pool, collection_id, expected)
     }
 
@@ -584,6 +599,10 @@ impl DatabaseTransaction<'_> {
         expected: u64,
     ) -> io::Result<()> {
         let _lifecycle = self.lifecycle.lock();
+        self.database
+            .pool(pool)
+            .check_collection_healthy(&collection_id)
+            .map_err(storage_error_to_io)?;
         self.stage
             .stage_record_expectation(pool, collection_id, node_id, expected)
     }
@@ -798,18 +817,7 @@ impl DatabaseTransaction<'_> {
         let _lifecycle = self.lifecycle.lock();
         if self.stage.state() == TxnStageState::Active {
             if self.stage.is_empty() {
-                let expectations = self.stage.expectations();
-                let record_expectations = self.stage.record_expectations();
-                if !expectations.is_empty() || !record_expectations.is_empty() {
-                    self.database
-                        .coordinator
-                        .check_expectations(&expectations, &record_expectations)
-                        .map_err(stale_read_from_publish)?;
-                }
-                self.stage
-                    .mark_empty_published()
-                    .map_err(StorageError::Io)?;
-                return Ok(());
+                return self.publish_empty_stage();
             }
             let started = Instant::now();
             let mut overlay = Some(
@@ -817,6 +825,10 @@ impl DatabaseTransaction<'_> {
                     .activate_transaction_overlay(self.stage.touched_pools())?,
             );
             self.database.commit_phases.overlay.add(started.elapsed());
+            self.check_expectation_bindings(
+                &self.stage.expectations(),
+                &self.stage.record_expectations(),
+            )?;
             let started = Instant::now();
             let published = self.database.publish_transaction(&self.stage);
             self.database.commit_phases.publish.add(started.elapsed());
@@ -900,6 +912,38 @@ impl DatabaseTransaction<'_> {
             })?;
             self.stage.mark_published().map_err(StorageError::Io)?;
             self.database.finish_recovery_stage(&self.stage)?;
+        }
+        Ok(())
+    }
+
+    /// Publish a stage that carries only preconditions.
+    fn publish_empty_stage(&self) -> Result<(), StorageError> {
+        let expectations = self.stage.expectations();
+        let record_expectations = self.stage.record_expectations();
+        self.check_expectation_bindings(&expectations, &record_expectations)?;
+        if !expectations.is_empty() || !record_expectations.is_empty() {
+            self.database
+                .coordinator
+                .check_expectations(&expectations, &record_expectations)
+                .map_err(stale_read_from_publish)?;
+        }
+        self.stage.mark_empty_published().map_err(StorageError::Io)
+    }
+
+    fn check_expectation_bindings(
+        &self,
+        expectations: &[crate::journal::CollectionExpectation],
+        record_expectations: &[crate::journal::RecordExpectation],
+    ) -> Result<(), StorageError> {
+        for expectation in expectations {
+            self.database
+                .pool(expectation.pool)
+                .check_collection_healthy(&expectation.collection_id)?;
+        }
+        for expectation in record_expectations {
+            self.database
+                .pool(expectation.pool)
+                .check_collection_healthy(&expectation.collection_id)?;
         }
         Ok(())
     }
@@ -1009,17 +1053,6 @@ impl Database {
         let lock = SharedWalLock::acquire(layout.root())?;
         let seed_lsn = shared_wal_seed_lsn(&layout);
         let (journal, scan) = Journal::open_shared_with_base(&wal_path, seed_lsn)?;
-        let log_recreated = scan.created;
-        let log_collections: std::collections::HashSet<[u8; 16]> = scan
-            .groups
-            .iter()
-            .flat_map(|group| group.entries.iter())
-            .map(|entry| match &entry.mutation {
-                crate::journal::Mutation::Put { collection_id, .. }
-                | crate::journal::Mutation::RemoveRecord { collection_id, .. }
-                | crate::journal::Mutation::DeleteCollection { collection_id } => *collection_id,
-            })
-            .collect();
         let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
         if let Some(bytes) = config.reclaim_trigger_bytes {
             coordinator.configure_reclaim_trigger_len(bytes)?;
@@ -1033,6 +1066,10 @@ impl Database {
         for shard in ShardType::ALL {
             let dir = layout.pool_path(shard);
             let policy = policies.for_shard(shard);
+            let mut omitted = std::collections::HashSet::new();
+            if let Some(config) = policy.run_collection {
+                omitted.insert(config.collection_id);
+            }
             let store = PackfileStorage::open_shared_member(
                 dir,
                 config.cache_capacity,
@@ -1040,17 +1077,10 @@ impl Database {
                 policy.max_shard_bytes,
                 policy.compress,
                 policy.checksum_policy,
+                omitted,
             )?
             .with_append_policy(policy.append_policy);
-            attach_run_collections(
-                &store,
-                &coordinator,
-                shard,
-                policy,
-                &layout,
-                &log_collections,
-                log_recreated,
-            )?;
+            let pending_run = prepare_run_collection(&store, &coordinator, shard, policy, &layout)?;
             store.set_stats_enabled(config.stats_enabled);
             store.set_point_random_mmap(config.point_random_mmap);
             store.set_point_random_mmap_index(config.ordered_index_point_random_mmap);
@@ -1061,24 +1091,7 @@ impl Database {
             // generation, which in turn makes the next sync write a
             // whole-index snapshot: per-sync cost proportional to the store.
             store.set_refresh_on_miss(false);
-            store.enable_shared_journal(Arc::clone(&coordinator), shard)?;
-            store.replay_journal()?;
-            // A rescan leaves no checkpoint describing the pack set, so every
-            // later open would pay the same rescan until something happened to
-            // sync. Persist one now, through the normal sync path so the packs
-            // are durable first. Best effort: the packs stay authoritative.
-            // Empty pools are skipped; they are created on first write.
-            if store
-                .open_timings()
-                .is_some_and(|t| t.path == OpenPath::FullScan)
-                && !store.collection_summaries().is_empty()
-            {
-                if let Err(error) = store.sync_all() {
-                    eprintln!(
-                        "warning: checkpointing {shard:?} after a full-scan open failed: {error}"
-                    );
-                }
-            }
+            finish_open_pool(&store, &coordinator, shard, &layout, pending_run)?;
             pools.push(Arc::new(store));
         }
         let pools: [Arc<PackfileStorage>; POOL_COUNT] = pools.try_into().map_err(|_| {
@@ -1377,6 +1390,39 @@ impl Database {
     /// Returns an error if staging is inactive, the coordinator is poisoned,
     /// or the journal group cannot be appended.
     pub fn publish_transaction(&self, stage: &TxnStage) -> io::Result<()> {
+        for expectation in stage.expectations() {
+            self.pool(expectation.pool)
+                .check_collection_healthy(&expectation.collection_id)
+                .map_err(storage_error_to_io)?;
+        }
+        for expectation in stage.record_expectations() {
+            self.pool(expectation.pool)
+                .check_collection_healthy(&expectation.collection_id)
+                .map_err(storage_error_to_io)?;
+        }
+        let batches = stage.snapshot_mutations();
+        for shard in ShardType::ALL {
+            for mutation in &batches[shard.index()] {
+                if let crate::journal::Mutation::Put {
+                    collection_id,
+                    payload,
+                    ..
+                } = mutation
+                {
+                    if let Some(expected) = self.pool(shard).run_value_len(collection_id) {
+                        if payload.len() != usize::from(expected) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "run collection {collection_id:?} requires {expected}-byte values, got {}",
+                                    payload.len()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         for (shard, touched) in ShardType::ALL.into_iter().zip(stage.touched_pools()) {
             if touched {
                 self.pool(shard).require_shared_journal()?;
@@ -1386,34 +1432,110 @@ impl Database {
     }
 }
 
-/// Open and attach a policy's run-backed collection, failing closed when an
-/// existing pool holds run or pack data that no configuration names. The
-/// store's delete floor is seeded into the journal before any version is
-/// pruned or read.
-fn attach_run_collections(
+/// Replay recovered groups into the opened pool, then rebuild a derived run
+/// collection from the packs if the pre-replay inspection required it.
+fn finish_open_pool(
+    store: &PackfileStorage,
+    coordinator: &Arc<JournalCoordinator>,
+    shard: ShardType,
+    layout: &DatabaseLayout,
+    pending_run: Option<(
+        crate::packfile::storage::RunCollectionConfig,
+        Option<crate::index::run_store::RunStore>,
+    )>,
+) -> Result<(), StorageError> {
+    store.enable_shared_journal(Arc::clone(coordinator), shard)?;
+    store.replay_journal()?;
+    if let Some((run_config, run_store)) = pending_run {
+        finish_run_rebuild(store, coordinator, shard, layout, run_config, run_store)?;
+    }
+    // A rescan leaves no checkpoint describing the pack set, so every later
+    // open would pay the same rescan until something happened to sync. Persist
+    // one now, through the normal sync path so the packs are durable first.
+    // Best effort: the packs stay authoritative. Empty pools are skipped; they
+    // are created on first write.
+    if store
+        .open_timings()
+        .is_some_and(|t| t.path == OpenPath::FullScan)
+        && !store.collection_summaries().is_empty()
+    {
+        if let Err(error) = store.sync_all() {
+            eprintln!("warning: checkpointing {shard:?} after a full-scan open failed: {error}");
+        }
+    }
+    Ok(())
+}
+
+/// Configure the pool's run collection and decide whether it can attach before
+/// replay or must be rebuilt after the packs include every recovered group.
+fn prepare_run_collection(
     store: &PackfileStorage,
     coordinator: &JournalCoordinator,
     shard: ShardType,
     policy: &PoolPolicy,
     layout: &DatabaseLayout,
-    log_collections: &std::collections::HashSet<[u8; 16]>,
-    log_recreated: bool,
-) -> Result<(), StorageError> {
+) -> Result<
+    Option<(
+        crate::packfile::storage::RunCollectionConfig,
+        Option<crate::index::run_store::RunStore>,
+    )>,
+    StorageError,
+> {
     let Some(run_config) = policy.run_collection else {
-        return store.refuse_unconfigured_runs();
+        store.refuse_unconfigured_runs()?;
+        return Ok(None);
     };
-    let reclaimed = coordinator.reclaimed_history_through(shard);
-    let facts = crate::packfile::storage::runs::PoolFacts {
-        has_pool_data: !store.collection_summaries().is_empty()
-            || store.durable_coverage() > 0
-            || reclaimed > 0,
-        reclaimed_through: reclaimed,
-        log_names_collection: log_collections.contains(&run_config.collection_id),
-        journal_lsn: PackfileStorage::read_journal_lsn(&layout.pool_path(shard)),
-        log_recreated,
+    store.configure_run_collection(run_config);
+    store.validate_pack_backing_coverage(&run_config.collection_id)?;
+    let pool_dir = layout.pool_path(shard);
+    match runs::inspect_run_store(&pool_dir, run_config, store.pack_durable_coverage())? {
+        runs::RunReadiness::Attach(binding) => {
+            let floor = store.attach_run_binding(binding);
+            coordinator.raise_version_floor(shard, run_config.collection_id, floor);
+            Ok(None)
+        }
+        runs::RunReadiness::Rebuild(run_store) => Ok(Some((run_config, run_store))),
+    }
+}
+
+/// Materialize a run collection from the packs after replay and pack sync.
+fn finish_run_rebuild(
+    store: &PackfileStorage,
+    coordinator: &JournalCoordinator,
+    shard: ShardType,
+    layout: &DatabaseLayout,
+    config: crate::packfile::storage::RunCollectionConfig,
+    run_store: Option<crate::index::run_store::RunStore>,
+) -> Result<(), StorageError> {
+    // Packs must be durable through everything replay applied before a run
+    // manifest may claim that coverage.
+    store.sync_all()?;
+    let pool_dir = layout.pool_path(shard);
+    let dir = runs::run_collection_dir(&pool_dir, config.collection_id);
+    let binding = if let Some(mut run) = run_store {
+        let covered = run.coverage_lsn();
+        let pack_covered = store.pack_durable_coverage();
+        if covered > pack_covered {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "run collection {:?} covers LSN {covered} but the packs cover only {pack_covered}; refusing a pack rollback",
+                    config.collection_id
+                ),
+            )));
+        }
+        store.rebuild_run_store_in_place(&mut run, config.collection_id, config.value_len, &dir)?;
+        runs::RunBinding::from_store(config.collection_id, run)
+    } else {
+        // `replace_with_stream` builds a higher-numbered run and publishes a
+        // new manifest before old files become garbage. Keep the damaged or
+        // missing-manifest directory intact until that replacement succeeds.
+        let run =
+            store.rebuild_run_store_from_packs(config.collection_id, config.value_len, &dir)?;
+        runs::RunBinding::from_store(config.collection_id, run)
     };
-    let floor = store.attach_run_collection(run_config, facts)?;
-    coordinator.raise_version_floor(shard, run_config.collection_id, floor);
+    let floor = store.attach_run_binding(binding);
+    coordinator.raise_version_floor(shard, config.collection_id, floor);
     Ok(())
 }
 
@@ -1457,6 +1579,13 @@ fn stale_read_from_publish(error: std::io::Error) -> StorageError {
         };
     }
     StorageError::Io(error)
+}
+
+fn storage_error_to_io(error: StorageError) -> io::Error {
+    match error {
+        StorageError::Io(error) => error,
+        error => io::Error::other(error.to_string()),
+    }
 }
 
 #[cfg(test)]

@@ -47,8 +47,11 @@ mod repack;
 // Not attached to the pool yet; the allow goes when it is.
 #[allow(dead_code)]
 pub(crate) mod runs;
+use crate::index::run_store::RunOrigin;
+#[cfg(test)]
+use runs::PoolFacts;
+use runs::RunBinding;
 pub use runs::RunCollectionConfig;
-use runs::{PoolFacts, RunBinding};
 mod scan;
 pub use removal::{RemovalCounts, RemovalStats};
 
@@ -2106,6 +2109,10 @@ pub struct PackfileStorage {
     ///
     /// Immutable after open, so an ordinary membership check needs no lock.
     omitted_index_collections: HashSet<[u8; 16]>,
+    /// Value width of each collection configured for derived runs. Recorded on
+    /// the pool, not only the binding, so writes can be rejected before a
+    /// binding exists or while it is degraded.
+    run_value_lens: parking_lot::RwLock<HashMap<[u8; 16], u16>>,
     /// Total number of `repack_collection_reachable` calls across all collections.
     repack_count: AtomicU64,
     /// Total records kept (rewritten into the new generation) across all repacks.
@@ -2740,6 +2747,7 @@ impl PackfileStorage {
         self.run_bindings
             .read()
             .values()
+            .filter(|binding| !binding.is_degraded())
             .map(|binding| binding.covered_lsn())
             .min()
     }
@@ -2775,10 +2783,12 @@ impl PackfileStorage {
     ///
     /// Returns the store's delete floor so the caller can seed the journal's
     /// absent-record version floor before any version is pruned.
+    #[cfg(test)]
+    #[cfg(test)]
     pub(crate) fn attach_run_collection(
         &self,
         config: RunCollectionConfig,
-        facts: PoolFacts,
+        facts: runs::PoolFacts,
     ) -> Result<u64, StorageError> {
         // A pool that already holds pack frames for this id cannot also be its
         // run store: reads would come from runs and the frames would be dead.
@@ -2814,8 +2824,47 @@ impl PackfileStorage {
         runs::refuse_unconfigured(&self.base_dir)
     }
 
-    fn run_binding(&self, collection_id: &[u8; 16]) -> Option<Arc<RunBinding>> {
+    pub(crate) fn run_binding(&self, collection_id: &[u8; 16]) -> Option<Arc<RunBinding>> {
         self.run_bindings.read().get(collection_id).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_collection_index_for_test(&self, collection_id: &[u8; 16]) -> bool {
+        self.collections_read().contains_key(collection_id)
+    }
+
+    /// Record the configured width before any write can reach this collection.
+    pub(crate) fn configure_run_collection(&self, config: RunCollectionConfig) {
+        self.run_value_lens
+            .write()
+            .insert(config.collection_id, config.value_len);
+    }
+
+    /// The configured value width for a derived-run collection, if any.
+    pub(crate) fn run_value_len(&self, collection_id: &[u8; 16]) -> Option<u16> {
+        self.run_value_lens.read().get(collection_id).copied()
+    }
+
+    /// Install an already-opened derived-run binding. Returns its delete floor
+    /// for the journal's version floor.
+    pub(crate) fn attach_run_binding(&self, binding: RunBinding) -> u64 {
+        let floor = binding.delete_floor_lsn();
+        self.run_bindings
+            .write()
+            .insert(binding.collection_id(), Arc::new(binding));
+        floor
+    }
+
+    /// Fail a read, version check, or conditional write over a run collection
+    /// that could not keep up with its packs.
+    pub(crate) fn check_collection_healthy(
+        &self,
+        collection_id: &[u8; 16],
+    ) -> Result<(), StorageError> {
+        if let Some(binding) = self.run_binding(collection_id) {
+            binding.check_healthy()?;
+        }
+        Ok(())
     }
 
     /// A run record as a storage node. A delete is absence, never a pack
@@ -2843,7 +2892,8 @@ impl PackfileStorage {
                     .to_owned(),
             ));
         }
-        if self.run_binding(collection_id).is_some() {
+        if self.run_value_len(collection_id).is_some() || self.run_binding(collection_id).is_some()
+        {
             return Err(StorageError::Unsupported(
                 "a run-backed collection must be written through DatabaseTransaction".to_owned(),
             ));
@@ -2946,7 +2996,7 @@ impl PackfileStorage {
     /// authoritative and no in-memory `CollectionIndex` is built for it.
     /// The durable proof that the packs may replace `collection_id`'s runs.
     /// An unreadable record is an error, never a missing proof.
-    fn pack_backing_entry(
+    pub(crate) fn pack_backing_entry(
         &self,
         collection_id: &[u8; 16],
     ) -> std::io::Result<Option<crate::index::run_store::PackDerivedProof>> {
@@ -2958,6 +3008,32 @@ impl PackfileStorage {
                     converted_through_lsn: entry.converted_through_lsn,
                 })
         }))
+    }
+
+    pub(crate) fn validate_pack_backing_coverage(
+        &self,
+        collection_id: &[u8; 16],
+    ) -> Result<(), StorageError> {
+        let proof = self
+            .pack_backing_entry(collection_id)
+            .map_err(StorageError::Io)?
+            .ok_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("missing pack.backing proof for {collection_id:?}"),
+                ))
+            })?;
+        let coverage = self.pack_durable_coverage();
+        if proof.converted_through_lsn > coverage {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "pack.backing proves {collection_id:?} through {}, but packs cover only {coverage}",
+                    proof.converted_through_lsn
+                ),
+            )));
+        }
+        Ok(())
     }
 
     fn omits_collection_index(&self, collection_id: &[u8; 16]) -> bool {
@@ -4752,6 +4828,9 @@ impl PackfileStorage {
         collection_id: &[u8; 16],
         id: &NodeId,
     ) -> Result<Option<u64>, StorageError> {
+        if let Some(binding) = self.run_binding(collection_id) {
+            return binding.record_version(id);
+        }
         let gen_guard = self.generation(collection_id);
         if gen_guard.is_none() && self.omits_collection_index(collection_id) {
             let Some((shard, offset, _)) = self.newest_omitted_frame(collection_id, id)? else {
@@ -6699,37 +6778,17 @@ impl StorageEngine for PackfileStorage {
         // remove it from the generation map.
         let collection_arc = self.put_mutex(collection_id);
         let _collection_guard = collection_arc.lock();
-
-        self.collections_write().remove(collection_id);
-        self.live_roots.write().remove(collection_id);
-        // A deletion changes the collection directory the same way a refill
-        // does, so any pending delta frames are no longer replayable against
-        // the checkpoint they were recorded against.
-        self.delta_invalidations.fetch_add(1, Ordering::Relaxed);
-        self.mark_v1_collection_deleted(collection_id);
-        self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
-        // Keep lock entries for the storage lifetime. Removing an entry while
-        // a caller still owns its Arc permits a later put to obtain a second
-        // mutex and bypass this deletion's serialization.
-        self.remove_collection_shard_counts(collection_id);
-        self.persist_deleted_collection(collection_id)?;
-        let published = self.publish_mutation(|| JournalMutation::DeleteCollection {
-            collection_id: *collection_id,
-        })?;
-        self.note_published_materialized(published);
-        Ok(())
+        self.delete_collection_locked(collection_id)
     }
 
     fn sync(&self) -> Result<(), StorageError> {
         let started = std::time::Instant::now();
         let mut timings = SyncTimings::default();
         let pending_generation = self.mark_sync_pending_age(&mut timings);
-        let mut result = self.sync_durability(true, &mut timings);
-        if result.is_ok() {
-            result = self.flush_run_bindings();
-        }
+        let result = self.sync_durability(true, &mut timings);
         if result.is_ok() {
             self.persist_index_checkpoint_or_delta(&mut timings);
+            self.flush_run_bindings();
             // A run flush may have advanced the effective coverage after the
             // checkpoint tail sampled its run limit. Pack-only pools already
             // reported through the tail, so leave them untouched.
@@ -6766,63 +6825,50 @@ impl StorageEngine for PackfileStorage {
 }
 
 impl PackfileStorage {
-    /// Flush run bindings without checkpointing packs, so a test can hold pack
-    /// coverage below run coverage.
-    #[cfg(test)]
-    pub(crate) fn flush_run_bindings_for_test(&self) -> Result<(), StorageError> {
-        self.flush_run_bindings()
-    }
-
-    /// Live runs across this pool's run manifests.
-    #[cfg(test)]
-    pub(crate) fn run_count_for_test(&self) -> usize {
-        self.run_bindings
-            .read()
-            .values()
-            .map(|binding| binding.store().read().run_count())
-            .sum()
-    }
-
-    /// The largest delete floor across this pool's run manifests.
-    #[cfg(test)]
-    pub(crate) fn run_delete_floor_for_test(&self) -> Option<u64> {
-        self.run_bindings
-            .read()
-            .values()
-            .map(|binding| binding.delete_floor_lsn())
-            .max()
-    }
-
     /// Flush every run binding through the durable journal frontier.
     ///
     /// Only groups that are durable in the log and already applied to a
     /// binding are included. This does not checkpoint packs or publish
     /// combined pool coverage; callers do those steps afterward. Compaction is
     /// deliberately not part of the durability barrier.
-    fn flush_run_bindings(&self) -> Result<(), StorageError> {
+    fn flush_run_bindings(&self) {
         // Snapshot before touching a binding so no disk I/O holds the map lock.
         let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
         if bindings.is_empty() {
-            return Ok(());
+            return;
         }
         let Some(journal) = self.journal() else {
-            return Ok(());
+            return;
         };
-        let through = if let Some(pool) = pool_from_tag(self.journal_pool.load(Ordering::Acquire)) {
-            // `committed_lsn_for_pool` already stops below the first published
-            // group whose writes are not materialized.
-            journal.committed_lsn_for_pool(pool)
-        } else {
-            // Untagged logs have no per-pool watermark, so bound the global
-            // frontier by the first waiting group. Read the committed value
-            // first: a group published in between must not slip past the floor.
-            let committed = journal.committed_lsn();
-            committed.min(journal.unmaterialized_floor())
-        };
+        let journal_through =
+            if let Some(pool) = pool_from_tag(self.journal_pool.load(Ordering::Acquire)) {
+                // `committed_lsn_for_pool` already stops below the first
+                // published group whose writes are not materialized.
+                journal.committed_lsn_for_pool(pool)
+            } else {
+                // Untagged logs have no per-pool watermark, so bound the global
+                // frontier by the first waiting group. Read the committed value
+                // first: a group published in between must not slip past the
+                // floor.
+                let committed = journal.committed_lsn();
+                committed.min(journal.unmaterialized_floor())
+            };
+        let pack_through = self.pack_durable_coverage();
         for binding in &bindings {
-            binding.flush(through)?;
+            if binding.is_degraded() {
+                continue;
+            }
+            // A pack-derived manifest must never claim coverage the packs do
+            // not hold, so cap at pack coverage. An authoritative store has no
+            // pack copy and keeps the journal frontier.
+            let through = match binding.origin() {
+                RunOrigin::PackDerived => journal_through.min(pack_through),
+                RunOrigin::Authoritative => journal_through,
+            };
+            if let Err(error) = binding.flush(through) {
+                binding.mark_degraded(&error);
+            }
         }
-        Ok(())
     }
 
     /// Forget run-backed record versions covered by `through`.
@@ -7211,7 +7257,11 @@ impl PackfileStorage {
         let bindings: Vec<Arc<RunBinding>> = self.run_bindings.read().values().cloned().collect();
         let mut first_error = None;
         for binding in bindings {
+            if binding.is_degraded() {
+                continue;
+            }
             if let Err(error) = binding.compact_if_needed(safe_floor, coordinator) {
+                binding.mark_degraded(&error);
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -7234,12 +7284,10 @@ impl PackfileStorage {
         let started = std::time::Instant::now();
         let mut timings = SyncTimings::default();
         let pending_generation = self.mark_sync_pending_age(&mut timings);
-        let mut result = self.sync_durability(false, &mut timings);
-        if result.is_ok() {
-            result = self.flush_run_bindings();
-        }
+        let result = self.sync_durability(false, &mut timings);
         if result.is_ok() {
             self.persist_index_checkpoint_or_delta(&mut timings);
+            self.flush_run_bindings();
             // A run flush may have advanced the effective coverage after the
             // checkpoint tail sampled its run limit. Pack-only pools already
             // reported through the tail, so leave them untouched.
@@ -7652,55 +7700,29 @@ impl PackfileStorage {
                         | JournalMutation::RemoveRecord { collection_id, .. }
                         | JournalMutation::DeleteCollection { collection_id } => *collection_id,
                     };
-                    if let Some(binding) = self.run_binding(&run_collection) {
-                        // Runs are authoritative and ignore anything at or
-                        // below their coverage, so this is safe even when the
-                        // pack checkpoint already covers the entry.
-                        binding.apply(group.last_lsn, &entry.mutation)?;
+                    let binding = self.run_binding(&run_collection);
+                    if let Some(authoritative) = binding
+                        .as_ref()
+                        .filter(|binding| binding.origin() == RunOrigin::Authoritative)
+                    {
+                        // A legacy authoritative store has no pack copy, so the
+                        // run store alone consumes replay.
+                        authoritative.apply(group.last_lsn, &entry.mutation)?;
                         self.note_materialized_lsn(entry.lsn);
                         replayed = replayed.saturating_add(1);
                         continue;
                     }
-                    if entry.lsn <= covered {
-                        continue;
+                    if entry.lsn > covered {
+                        self.apply_pack_mutation(&entry.mutation, group.last_lsn)?;
                     }
-                    match &entry.mutation {
-                        JournalMutation::Put {
-                            collection_id,
-                            node_id,
-                            payload,
-                        } => {
-                            // Stamp the recovered group's LSN so a replayed
-                            // frame carries the same record token it would have
-                            // had at its original materialization.
-                            let metadata = FrameMetadata {
-                                last_write_lsn: Some(group.last_lsn),
-                                ..FrameMetadata::default()
-                            };
-                            let data = NodeData::new(bytes::Bytes::from(payload.clone()));
-                            self.put_internal(collection_id, node_id, &data, Some(metadata))?;
-                        }
-                        JournalMutation::RemoveRecord {
-                            collection_id,
-                            node_id,
-                        } => {
-                            let metadata = FrameMetadata {
-                                last_write_lsn: Some(group.last_lsn),
-                                removed: true,
-                                ..FrameMetadata::default()
-                            };
-                            self.put_internal(
-                                collection_id,
-                                node_id,
-                                &NodeData::new(bytes::Bytes::new()),
-                                Some(metadata),
-                            )?;
-                        }
-                        JournalMutation::DeleteCollection { collection_id } => {
-                            self.delete_collection(collection_id)?;
+                    if let Some(binding) = binding {
+                        if !binding.is_degraded() {
+                            if let Err(error) = binding.apply(group.last_lsn, &entry.mutation) {
+                                binding.mark_degraded(&error);
+                            }
                         }
                     }
-                    // The index now reflects this group, so let versioned reads
+                    // The stores now reflect this group, so let versioned reads
                     // certify it.
                     self.note_materialized_lsn(entry.lsn);
                     replayed = replayed.saturating_add(1);
@@ -8022,60 +8044,128 @@ impl PackfileStorage {
             | JournalMutation::DeleteCollection { collection_id } => collection_id,
         };
         if let Some(binding) = self.run_binding(collection_id) {
-            // Runs are authoritative for this collection. The store ignores
-            // anything at or below its coverage, so a replay is idempotent.
-            // A scan holds the put mutex while it reads the runs and then the
-            // overlay, so a group cannot finish applying between the two.
-            let collection_lock = self.put_mutex(collection_id);
-            let _collection_guard = collection_lock.lock();
-            binding.apply(write_lsn, mutation)?;
-            return Ok(());
+            if binding.origin() == RunOrigin::Authoritative {
+                // Legacy authoritative stores have no pack copy. Keep the run
+                // path exclusive for them.
+                let collection_lock = self.put_mutex(collection_id);
+                let _collection_guard = collection_lock.lock();
+                binding.apply(write_lsn, mutation)?;
+                return Ok(());
+            }
         }
+        // Packs are authoritative. Hold the collection lock across the pack
+        // write and the run update so two commits cannot apply in opposite
+        // order in the two stores.
+        let _snapshot_gate = self.read_snapshot_gate.lock();
+        let collection_arc = self.put_mutex(collection_id);
+        let _collection_guard = collection_arc.lock();
         JOURNAL_SUPPRESSED.with(|suppressed| {
             let previous = suppressed.replace(true);
-            let result = match mutation {
-                JournalMutation::Put {
-                    collection_id,
-                    node_id,
-                    payload,
-                } => {
-                    // Stamp the group's LSN so a cold read can seed this
-                    // record's optimistic token from its frame after the WAL
-                    // group is reclaimed.
-                    let metadata = FrameMetadata {
-                        last_write_lsn: Some(write_lsn),
-                        ..FrameMetadata::default()
-                    };
-                    self.put_internal(
-                        collection_id,
-                        node_id,
-                        &NodeData::new(bytes::Bytes::from(payload.clone())),
-                        Some(metadata),
-                    )
+            let result = self.apply_pack_mutation_locked(mutation, write_lsn);
+            suppressed.set(previous);
+            result
+        })?;
+        if let Some(binding) = self.run_binding(collection_id) {
+            if !binding.is_degraded() {
+                if let Err(error) = binding.apply(write_lsn, mutation) {
+                    binding.mark_degraded(&error);
                 }
-                JournalMutation::DeleteCollection { collection_id } => {
-                    self.delete_collection(collection_id)
-                }
-                JournalMutation::RemoveRecord {
-                    collection_id,
-                    node_id,
-                } => {
-                    let metadata = FrameMetadata {
-                        last_write_lsn: Some(write_lsn),
-                        removed: true,
-                        ..FrameMetadata::default()
-                    };
-                    self.put_internal(
-                        collection_id,
-                        node_id,
-                        &NodeData::new(bytes::Bytes::new()),
-                        Some(metadata),
-                    )
-                }
-            };
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete a collection with the snapshot gate and its put mutex already
+    /// held. Publication is suppressed by the caller.
+    fn delete_collection_locked(&self, collection_id: &[u8; 16]) -> Result<(), StorageError> {
+        self.collections_write().remove(collection_id);
+        self.live_roots.write().remove(collection_id);
+        // A deletion changes the collection directory the same way a refill
+        // does, so any pending delta frames are no longer replayable against
+        // the checkpoint they were recorded against.
+        self.delta_invalidations.fetch_add(1, Ordering::Relaxed);
+        self.mark_v1_collection_deleted(collection_id);
+        self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
+        // Keep lock entries for the storage lifetime. Removing an entry while
+        // a caller still owns its Arc permits a later put to obtain a second
+        // mutex and bypass this deletion's serialization.
+        self.remove_collection_shard_counts(collection_id);
+        self.persist_deleted_collection(collection_id)?;
+        let published = self.publish_mutation(|| JournalMutation::DeleteCollection {
+            collection_id: *collection_id,
+        })?;
+        self.note_published_materialized(published);
+        Ok(())
+    }
+
+    /// Apply a replayed mutation to packs alone, taking the same gates a live
+    /// apply takes.
+    fn apply_pack_mutation(
+        &self,
+        mutation: &JournalMutation,
+        write_lsn: u64,
+    ) -> Result<(), StorageError> {
+        let collection_id = match mutation {
+            JournalMutation::Put { collection_id, .. }
+            | JournalMutation::RemoveRecord { collection_id, .. }
+            | JournalMutation::DeleteCollection { collection_id } => collection_id,
+        };
+        let _snapshot_gate = self.read_snapshot_gate.lock();
+        let collection_arc = self.put_mutex(collection_id);
+        let _collection_guard = collection_arc.lock();
+        JOURNAL_SUPPRESSED.with(|suppressed| {
+            let previous = suppressed.replace(true);
+            let result = self.apply_pack_mutation_locked(mutation, write_lsn);
             suppressed.set(previous);
             result
         })
+    }
+
+    /// Apply a mutation to the authoritative packs with the snapshot gate and
+    /// the collection's put mutex already held. Journal publication must be
+    /// suppressed.
+    fn apply_pack_mutation_locked(
+        &self,
+        mutation: &JournalMutation,
+        write_lsn: u64,
+    ) -> Result<(), StorageError> {
+        match mutation {
+            JournalMutation::Put {
+                collection_id,
+                node_id,
+                payload,
+            } => {
+                let metadata = FrameMetadata {
+                    last_write_lsn: Some(write_lsn),
+                    ..FrameMetadata::default()
+                };
+                self.put_internal_locked(
+                    collection_id,
+                    node_id,
+                    &NodeData::new(bytes::Bytes::from(payload.clone())),
+                    Some(metadata),
+                )
+            }
+            JournalMutation::RemoveRecord {
+                collection_id,
+                node_id,
+            } => {
+                let metadata = FrameMetadata {
+                    last_write_lsn: Some(write_lsn),
+                    removed: true,
+                    ..FrameMetadata::default()
+                };
+                self.put_internal_locked(
+                    collection_id,
+                    node_id,
+                    &NodeData::new(bytes::Bytes::new()),
+                    Some(metadata),
+                )
+            }
+            JournalMutation::DeleteCollection { collection_id } => {
+                self.delete_collection_locked(collection_id)
+            }
+        }
     }
 
     /// Apply an already-published `RemoveRecord` under a collection lock the
@@ -9512,6 +9602,7 @@ impl CheckpointTail {
                 .run_bindings
                 .read()
                 .values()
+                .filter(|binding| !binding.is_degraded())
                 .map(|binding| binding.covered_lsn())
                 .min()
                 .unwrap_or(u64::MAX);
