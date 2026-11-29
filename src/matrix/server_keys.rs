@@ -54,7 +54,7 @@ const SIGNED_PAYLOAD_NODE_DOMAIN: &[u8] = b"server-key-signed-payload-v1";
 const MAX_SIGNED_PAYLOADS_PER_ORIGIN: usize = 3_000;
 const SIGNED_PAYLOAD_METADATA_MAGIC: &[u8; 4] = b"SKH1";
 type PayloadBodyIdentity = (Vec<u8>, [u8; 32]);
-type PayloadRank = (u64, [u8; 32], [u8; 16]);
+type PayloadRank = (u64, BTreeSet<[u8; 16]>);
 type PayloadRankMap = BTreeMap<PayloadBodyIdentity, PayloadRank>;
 
 /// Fixed process-local lock stripes for origin updates. Different origins can
@@ -1262,13 +1262,15 @@ fn select_signed_payloads_to_keep(
     rows: &[(u64, [u8; 16], SignedPayloadRecord)],
 ) -> BTreeSet<[u8; 16]> {
     let mut keep = BTreeSet::new();
-    if let Some((_, id, _)) = rows.iter().max_by(|left, right| {
-        left.2
-            .valid_until_ts
-            .cmp(&right.2.valid_until_ts)
-            .then_with(|| key_digest(&right.2.payload).cmp(&key_digest(&left.2.payload)))
-    }) {
-        keep.insert(*id);
+    if let Some(maximum) = rows
+        .iter()
+        .map(|(_, _, record)| record.valid_until_ts)
+        .max()
+    {
+        keep.extend(
+            rows.iter()
+                .filter_map(|(_, id, record)| (record.valid_until_ts == maximum).then_some(*id)),
+        );
     }
     keep.extend(rows.iter().filter_map(|(_, id, record)| {
         (record.observations.is_empty() && record.direct_seen_ms.is_none()).then_some(*id)
@@ -1276,38 +1278,57 @@ fn select_signed_payloads_to_keep(
     let mut active_best = PayloadRankMap::new();
     let mut retired_best = PayloadRankMap::new();
     let mut direct_body_best = PayloadRankMap::new();
-    let mut newest_direct = None;
+    let mut newest_direct: Option<PayloadRank> = None;
     for (_, id, record) in rows {
-        let digest = key_digest(&record.payload);
-        if record.sighting == KeySighting::Direct
-            && newest_direct
-                .is_none_or(|(seen, _)| record.direct_seen_ms.unwrap_or_default() > seen)
-        {
-            newest_direct = Some((record.direct_seen_ms.unwrap_or_default(), *id));
+        if record.sighting == KeySighting::Direct {
+            let seen = record.direct_seen_ms.unwrap_or_default();
+            if let Some((best_seen, ids)) = &mut newest_direct {
+                if seen > *best_seen {
+                    *best_seen = seen;
+                    ids.clear();
+                    ids.insert(*id);
+                } else if seen == *best_seen {
+                    ids.insert(*id);
+                }
+            } else {
+                newest_direct = Some((seen, BTreeSet::from([*id])));
+            }
         }
         for observation in &record.observations {
             let identity = (observation.key_id.clone(), observation.body_digest);
             if let Some(valid_until_ts) = observation.valid_until_ts {
-                let rank = (valid_until_ts, digest, *id);
-                keep_if_payload_rank_is_better(&mut active_best, identity.clone(), rank);
+                keep_all_max_rank(&mut active_best, identity.clone(), valid_until_ts, *id);
                 if record.sighting == KeySighting::Direct {
-                    keep_if_payload_rank_is_better(&mut direct_body_best, identity.clone(), rank);
+                    keep_all_max_rank(
+                        &mut direct_body_best,
+                        identity.clone(),
+                        record.direct_seen_ms.unwrap_or_default(),
+                        *id,
+                    );
                 }
             }
             if let Some(expired_ts) = observation.expired_ts {
-                keep_if_retirement_rank_is_better(
-                    &mut retired_best,
-                    identity,
-                    (expired_ts, digest, *id),
-                );
+                keep_all_max_rank(&mut retired_best, identity, expired_ts, *id);
             }
         }
     }
-    keep.extend(active_best.values().map(|(_, _, id)| *id));
-    keep.extend(retired_best.values().map(|(_, _, id)| *id));
-    keep.extend(direct_body_best.values().map(|(_, _, id)| *id));
-    if let Some((_, id)) = newest_direct {
-        keep.insert(id);
+    keep.extend(
+        active_best
+            .values()
+            .flat_map(|(_, ids)| ids.iter().copied()),
+    );
+    keep.extend(
+        retired_best
+            .values()
+            .flat_map(|(_, ids)| ids.iter().copied()),
+    );
+    keep.extend(
+        direct_body_best
+            .values()
+            .flat_map(|(_, ids)| ids.iter().copied()),
+    );
+    if let Some((_, ids)) = newest_direct {
+        keep.extend(ids);
     }
     keep
 }
@@ -1337,29 +1358,25 @@ fn merge_signed_payload_record(existing: &mut SignedPayloadRecord, incoming: &Si
     }
 }
 
-fn keep_if_payload_rank_is_better(
+fn keep_all_max_rank(
     map: &mut PayloadRankMap,
     identity: PayloadBodyIdentity,
-    rank: PayloadRank,
+    rank: u64,
+    node: [u8; 16],
 ) {
-    let replace = map
-        .get(&identity)
-        .is_none_or(|current| rank.0 > current.0 || (rank.0 == current.0 && rank.1 < current.1));
-    if replace {
-        map.insert(identity, rank);
-    }
-}
-
-fn keep_if_retirement_rank_is_better(
-    map: &mut PayloadRankMap,
-    identity: PayloadBodyIdentity,
-    rank: PayloadRank,
-) {
-    let replace = map
-        .get(&identity)
-        .is_none_or(|current| rank.0 > current.0 || (rank.0 == current.0 && rank.1 < current.1));
-    if replace {
-        map.insert(identity, rank);
+    match map.get_mut(&identity) {
+        Some((best, nodes)) if rank > *best => {
+            *best = rank;
+            nodes.clear();
+            nodes.insert(node);
+        }
+        Some((best, nodes)) if rank == *best => {
+            nodes.insert(node);
+        }
+        Some(_) => {}
+        None => {
+            map.insert(identity, (rank, BTreeSet::from([node])));
+        }
     }
 }
 
