@@ -635,8 +635,8 @@ fn checkpoint_regions(buf: &[u8], header: &CheckpointHeader) -> Option<Checkpoin
         != u64::try_from(collection_count)
             .ok()?
             .checked_mul(COLLECTION_DIR_ENTRY_LEN as u64)?
-        || header.omitted_covered_bytes % 16 != 0
-        || header.omitted_shard_bytes % 48 != 0
+        || !header.omitted_covered_bytes.is_multiple_of(16)
+        || !header.omitted_shard_bytes.is_multiple_of(48)
         || header.pack_table_count > u32::from(u16::MAX).saturating_add(1)
         || header.pack_table_bytes
             != u64::from(header.pack_table_count).checked_mul(PACK_TABLE_ENTRY_LEN as u64)?
@@ -676,15 +676,16 @@ fn read_omitted_shards(
     shards_base: usize,
     shard_bytes: usize,
 ) -> Option<OmittedShardInventory> {
-    if covered_bytes % 16 != 0 || shard_bytes % 48 != 0 {
+    let covered_data = buf.get(covered_base..covered_base.checked_add(covered_bytes)?)?;
+    let (covered_chunks, covered_remainder) = covered_data.as_chunks::<16>();
+    let shard_data = buf.get(shards_base..shards_base.checked_add(shard_bytes)?)?;
+    let (shard_chunks, shard_remainder) = shard_data.as_chunks::<48>();
+    if !covered_remainder.is_empty() || !shard_remainder.is_empty() {
         return None;
     }
-    let mut covered_collections = Vec::with_capacity(covered_bytes / 16);
-    for chunk in buf
-        .get(covered_base..covered_base.checked_add(covered_bytes)?)?
-        .chunks_exact(16)
-    {
-        let id: [u8; 16] = chunk.try_into().ok()?;
+    let mut covered_collections = Vec::with_capacity(covered_chunks.len());
+    for chunk in covered_chunks {
+        let id = *chunk;
         if covered_collections
             .last()
             .is_some_and(|previous| *previous >= id)
@@ -693,12 +694,9 @@ fn read_omitted_shards(
         }
         covered_collections.push(id);
     }
-    let mut shard_records = Vec::with_capacity(shard_bytes / 48);
+    let mut shard_records = Vec::with_capacity(shard_chunks.len());
     let mut previous = None;
-    for chunk in buf
-        .get(shards_base..shards_base.checked_add(shard_bytes)?)?
-        .chunks_exact(48)
-    {
+    for chunk in shard_chunks {
         let collection_id: [u8; 16] = chunk.get(..16)?.try_into().ok()?;
         let pack_id = PackId(chunk.get(16..32)?.try_into().ok()?);
         let records = u64::from_le_bytes(chunk.get(32..40)?.try_into().ok()?);
