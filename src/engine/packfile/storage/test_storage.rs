@@ -17039,3 +17039,165 @@ fn a_matching_but_incomplete_shard_directory_cannot_lose_an_omitted_collection()
         .count();
     assert_eq!(lost, 0, "shard retirement deleted live records");
 }
+
+fn newest_manifest_file(dir: &std::path::Path) -> PathBuf {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("manifest-"))
+        })
+        .max()
+        .expect("a published manifest")
+}
+
+fn run_dir_files(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn rebuild_refuses_a_collection_that_is_not_index_less() {
+    let dir = test_dir("rebuild_refuses_indexed");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let store = PackfileStorage::open(dir.join("packs")).unwrap();
+    let collection = [0xD1; 16];
+    store
+        .put(&collection, &distinct_id(1), &omitted_value(1))
+        .unwrap();
+    let run_dir = dir.join("runs");
+    let error = store
+        .rebuild_run_store_from_packs(collection, 8, &run_dir)
+        .expect_err("an indexed collection has no pack frames to rebuild from");
+    assert!(
+        error.to_string().contains("not opened as index-less"),
+        "the refusal names the missing proof: {error}"
+    );
+    assert!(
+        !run_dir.exists(),
+        "the refused rebuild must not create the run directory"
+    );
+}
+
+#[test]
+fn rebuild_refuses_an_authoritative_run_store() {
+    let dir = test_dir("rebuild_refuses_authoritative");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xD2; 16];
+    let run_dir = dir.join("runs");
+    {
+        crate::index::run_store::RunStore::create(&run_dir, collection, 8).unwrap();
+    }
+    let before = run_dir_files(&run_dir);
+
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let store =
+        PackfileStorage::open_with_omitted_index_collections(dir.join("packs"), None, omitted)
+            .unwrap();
+    let error = store
+        .rebuild_run_store_from_packs(collection, 8, &run_dir)
+        .expect_err("runs that are the only copy must never be rebuilt from packs");
+    assert!(
+        error.to_string().contains("Authoritative"),
+        "the refusal names the store's origin: {error}"
+    );
+    assert_eq!(
+        run_dir_files(&run_dir),
+        before,
+        "a refused rebuild leaves every file untouched"
+    );
+}
+
+#[test]
+fn rebuild_replaces_a_damaged_derived_manifest() {
+    let dir = test_dir("rebuild_damaged_derived");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xD3; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let run_dir = dir.join("runs");
+    let key = distinct_id(9);
+    let value = omitted_value(0x5A);
+    let store =
+        PackfileStorage::open_with_omitted_index_collections(dir.join("packs"), None, omitted)
+            .unwrap();
+    store.put(&collection, &key, &value).unwrap();
+    store.sync_all().unwrap();
+
+    let first = store
+        .rebuild_run_store_from_packs(collection, 8, &run_dir)
+        .unwrap();
+    let covered = first.coverage_lsn();
+    drop(first);
+
+    let manifest = newest_manifest_file(&run_dir);
+    let mut bytes = fs::read(&manifest).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    fs::write(&manifest, bytes).unwrap();
+
+    let rebuilt = store
+        .rebuild_run_store_from_packs(collection, 8, &run_dir)
+        .expect("a proven pack-derived store may replace an unreadable manifest");
+    assert_eq!(rebuilt.coverage_lsn(), covered);
+    assert_eq!(
+        rebuilt.get(&key).unwrap().unwrap().op,
+        crate::index::sorted_run::RunOp::Put(value.bytes.to_vec())
+    );
+    drop(rebuilt);
+
+    let reopened = crate::index::run_store::RunStore::open(&run_dir, collection, 8).unwrap();
+    assert_eq!(
+        reopened.get(&key).unwrap().unwrap().op,
+        crate::index::sorted_run::RunOp::Put(value.bytes.to_vec())
+    );
+    assert_eq!(
+        run_dir_files(&run_dir)
+            .iter()
+            .filter(|name| name.starts_with("manifest-"))
+            .count(),
+        1,
+        "open removes the damaged and superseded manifests"
+    );
+}
+
+#[test]
+fn rebuild_uses_pack_coverage_not_a_lagging_run_limit() {
+    let dir = test_dir("rebuild_pack_coverage");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xD4; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let store =
+        PackfileStorage::open_with_omitted_index_collections(dir.join("packs"), None, omitted)
+            .unwrap();
+    store
+        .attach_run_collection(
+            super::runs::RunCollectionConfig {
+                collection_id: [0xD5; 16],
+                value_len: 8,
+            },
+            PoolFacts::default(),
+        )
+        .unwrap();
+    store.durable_coverage.store(10, Ordering::Release);
+    assert_eq!(
+        store.durable_coverage(),
+        0,
+        "the attached run store still covers nothing"
+    );
+    assert_eq!(store.pack_durable_coverage(), 10);
+
+    let rebuilt = store
+        .rebuild_run_store_from_packs(collection, 8, &dir.join("runs"))
+        .unwrap();
+    assert_eq!(
+        rebuilt.coverage_lsn(),
+        10,
+        "a lagging run store must not bound the pack scan"
+    );
+}

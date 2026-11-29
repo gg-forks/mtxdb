@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::RwLock;
 
 use super::{packfile, PackfileStorage};
-use crate::index::run_store::{CompactionOutcome, RunStore, RunStoreError};
+use crate::index::run_store::{CompactionOutcome, RunOrigin, RunStore, RunStoreError};
 use crate::index::sorted_run::{RunOp, RunRecord};
 use crate::journal::{JournalCoordinator, Mutation};
 use crate::layout::ShardType;
@@ -444,8 +444,23 @@ impl PackfileStorage {
         dest: &Path,
         chunk_budget_bytes: usize,
     ) -> Result<RunStore, StorageError> {
+        // The packs are the authority this rebuild reads, and only a
+        // collection this handle opened without an index may be rebuilt from
+        // them. `index.omitted` is the durable record that says so.
+        if !self.omits_collection_index(&collection_id) {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "collection {collection_id:?} is not opened as index-less; refusing to replace its runs from packs"
+                ),
+            )));
+        }
         let value_len_usize = usize::from(value_len);
-        let boundary = self.durable_coverage();
+        // Use the pack position alone. `durable_coverage` is the smaller of
+        // the packs and every attached run store, so a lagging run would make
+        // valid pack frames look newer than the scan boundary and fail the
+        // rebuild. Log reclamation still uses the combined minimum.
+        let boundary = self.pack_durable_coverage();
         fs::create_dir_all(dest).map_err(StorageError::Io)?;
 
         if self.is_deleted_collection(&collection_id) {
@@ -454,6 +469,7 @@ impl PackfileStorage {
                 collection_id,
                 value_len,
                 boundary,
+                RunOrigin::PackDerived,
                 0,
                 |_| Ok(()),
             )
@@ -461,7 +477,44 @@ impl PackfileStorage {
         }
 
         let mut spill = RebuildSpill::new(dest, value_len_usize, chunk_budget_bytes);
-        let floor = self.collection_generation_floor(&collection_id);
+        self.spill_rebuild_frames(&collection_id, value_len_usize, boundary, &mut spill)?;
+
+        let (chunk_paths, chunk_entries, mut entries) = spill.finish()?;
+        if chunk_paths.is_empty() {
+            return finish_single_rebuild_chunk(
+                &mut entries,
+                dest,
+                collection_id,
+                value_len,
+                boundary,
+            );
+        }
+
+        let result = RunStore::replace_with_stream(
+            dest,
+            collection_id,
+            value_len,
+            boundary,
+            RunOrigin::PackDerived,
+            chunk_entries,
+            |run| merge_rebuild_chunks(run, &chunk_paths, value_len_usize),
+        )
+        .map_err(store_error);
+        remove_rebuild_chunks(&chunk_paths);
+        result
+    }
+
+    /// Scan every live pack frame for `collection_id` into `spill`, in physical
+    /// order. A frame newer than `boundary` fails the rebuild instead of
+    /// publishing coverage the packs do not support.
+    fn spill_rebuild_frames(
+        &self,
+        collection_id: &[u8; 16],
+        value_len: usize,
+        boundary: u64,
+        spill: &mut RebuildSpill,
+    ) -> Result<(), StorageError> {
+        let floor = self.collection_generation_floor(collection_id);
         let verify = self.shards.checksum_policy().verifies_reads();
         let mut shards = self.shards.all_shards();
         shards.sort_by_key(|(slot, shard)| (shard.creation_seq, *slot));
@@ -478,7 +531,7 @@ impl PackfileStorage {
                 packfile::scan_packfile_iter_from_file(file, false).map_err(StorageError::Io)?;
             while let Some(entry) = scanner.next_with_removal() {
                 let entry = entry.map_err(StorageError::Io)?;
-                if entry.collection_id != collection_id {
+                if entry.collection_id != *collection_id {
                     continue;
                 }
                 let record = self.read_at(&shard, entry.offset, verify)?;
@@ -498,10 +551,10 @@ impl PackfileStorage {
                 let op = if entry.removed {
                     RunOp::Delete
                 } else {
-                    if record.data.len() != value_len_usize {
+                    if record.data.len() != value_len {
                         return Err(store_error(RunStoreError::Run(
                             crate::index::sorted_run::SortedRunError::ValueLength {
-                                expected: value_len_usize,
+                                expected: value_len,
                                 actual: record.data.len(),
                             },
                         )));
@@ -517,29 +570,7 @@ impl PackfileStorage {
                 })?;
             }
         }
-
-        let (chunk_paths, chunk_entries, mut entries) = spill.finish()?;
-        if chunk_paths.is_empty() {
-            return finish_single_rebuild_chunk(
-                &mut entries,
-                dest,
-                collection_id,
-                value_len,
-                boundary,
-            );
-        }
-
-        let result = RunStore::replace_with_stream(
-            dest,
-            collection_id,
-            value_len,
-            boundary,
-            chunk_entries,
-            |run| merge_rebuild_chunks(run, &chunk_paths, value_len_usize),
-        )
-        .map_err(store_error);
-        remove_rebuild_chunks(&chunk_paths);
-        result
+        Ok(())
     }
 }
 
@@ -552,12 +583,20 @@ fn finish_single_rebuild_chunk(
 ) -> Result<RunStore, StorageError> {
     dedup_rebuild_chunk(entries);
     let expected = entries.len() as u64;
-    RunStore::replace_with_stream(dest, collection_id, value_len, boundary, expected, |run| {
-        for entry in entries.iter() {
-            push_rebuild_entry(run, entry)?;
-        }
-        Ok(())
-    })
+    RunStore::replace_with_stream(
+        dest,
+        collection_id,
+        value_len,
+        boundary,
+        RunOrigin::PackDerived,
+        expected,
+        |run| {
+            for entry in entries.iter() {
+                push_rebuild_entry(run, entry)?;
+            }
+            Ok(())
+        },
+    )
     .map_err(store_error)
 }
 

@@ -37,7 +37,7 @@ use super::sorted_run::{
 };
 
 const MANIFEST_MAGIC: [u8; 8] = *b"MTXRMAN1";
-const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
 const MANIFEST_HEADER_LEN: usize = 72;
 const MANIFEST_ROW_LEN: usize = 40;
 const CRC_LEN: usize = 4;
@@ -59,6 +59,38 @@ struct RunPublication {
     run_number: u64,
     generation: u64,
     delete_floor_lsn: u64,
+    origin: RunOrigin,
+}
+
+/// What a run store's files are allowed to be replaced from.
+///
+/// The distinction is destructive-operation safety, not bookkeeping: only a
+/// [`RunOrigin::PackDerived`] store has an authoritative copy in the packs, so
+/// only that store may be rebuilt or wiped when its manifest cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOrigin {
+    /// The runs are a rebuildable index over pack frames. Removing them cannot
+    /// lose data the packs do not also hold.
+    PackDerived,
+    /// The runs are the only copy. Never rebuild or wipe them from packs.
+    Authoritative,
+}
+
+impl RunOrigin {
+    fn tag(self) -> u8 {
+        match self {
+            Self::PackDerived => 1,
+            Self::Authoritative => 0,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Result<Self, RunStoreError> {
+        match tag {
+            1 => Ok(Self::PackDerived),
+            0 => Ok(Self::Authoritative),
+            _ => Err(RunStoreError::Corrupt("manifest origin")),
+        }
+    }
 }
 
 /// Why a store operation failed.
@@ -89,6 +121,14 @@ pub enum RunStoreError {
     ReadOnly,
     /// The operation needs a read-only view, but this store is writable.
     NotReadOnly,
+    /// A destructive operation would replace a store of another origin, or a
+    /// store whose origin cannot be proven from its manifest.
+    OriginMismatch {
+        /// The origin the existing store records.
+        stored: RunOrigin,
+        /// The origin the caller asked to replace.
+        requested: RunOrigin,
+    },
 }
 
 impl fmt::Display for RunStoreError {
@@ -107,6 +147,10 @@ impl fmt::Display for RunStoreError {
             Self::Poisoned => f.write_str("run store must be reopened after a failed publication"),
             Self::ReadOnly => f.write_str("run store is read-only"),
             Self::NotReadOnly => f.write_str("run store reload needs a read-only view"),
+            Self::OriginMismatch { stored, requested } => write!(
+                f,
+                "run store origin is {stored:?}, not {requested:?}; refusing to replace it"
+            ),
         }
     }
 }
@@ -170,6 +214,9 @@ impl RunRow {
 struct Manifest {
     collection_id: [u8; 16],
     value_len: u16,
+    /// Whether the packs can replace these runs. Read before any destructive
+    /// operation; a store that cannot state its origin is not rebuilt.
+    origin: RunOrigin,
     generation: u64,
     covered_lsn: u64,
     /// Highest LSN whose delete this store has permanently forgotten: through
@@ -197,7 +244,8 @@ impl Manifest {
         bytes.extend_from_slice(&MANIFEST_MAGIC);
         bytes.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
         bytes.extend_from_slice(&self.value_len.to_le_bytes());
-        bytes.extend_from_slice(&[0; 2]);
+        bytes.push(self.origin.tag());
+        bytes.push(0);
         bytes.extend_from_slice(&self.collection_id);
         bytes.extend_from_slice(&self.delete_floor_lsn.to_le_bytes());
         bytes.extend_from_slice(&self.generation.to_le_bytes());
@@ -233,9 +281,10 @@ impl Manifest {
         if body[0..8] != MANIFEST_MAGIC || le_u32(&body[8..12]) != MANIFEST_VERSION {
             return Err(Corrupt("manifest magic or version"));
         }
-        if body[14..16] != [0; 2] || body[68..72] != [0; 4] {
+        if body[15] != 0 || body[68..72] != [0; 4] {
             return Err(Corrupt("manifest reserved field"));
         }
+        let origin = RunOrigin::from_tag(body[14])?;
         let count = le_u32(&body[64..68]) as usize;
         if count.checked_mul(MANIFEST_ROW_LEN) != Some(body_len.saturating_sub(MANIFEST_HEADER_LEN))
         {
@@ -243,6 +292,7 @@ impl Manifest {
         }
         let mut manifest = Self {
             value_len: u16::from_le_bytes([body[12], body[13]]),
+            origin,
             collection_id: body[16..32].try_into().expect("collection id width"),
             generation: le_u64(&body[40..48]),
             covered_lsn: le_u64(&body[48..56]),
@@ -299,6 +349,15 @@ fn parse_numbered(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// The highest published run number in `names`, or 0 when there is none.
+fn highest_run_number(names: &[String]) -> u64 {
+    names
+        .iter()
+        .filter_map(|name| parse_numbered(name, RUN_PREFIX, RUN_SUFFIX))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Whether `name` is a temporary file this module could have left behind.
@@ -563,6 +622,7 @@ impl RunStore {
         let manifest = Manifest {
             collection_id,
             value_len,
+            origin: RunOrigin::Authoritative,
             generation: 1,
             covered_lsn: 0,
             delete_floor_lsn: 0,
@@ -576,45 +636,6 @@ impl RunStore {
         Ok(Self::assemble(dir, manifest, Vec::new(), false))
     }
 
-    /// Create a store from a single already-sorted stream, publishing one run.
-    ///
-    /// `push` receives the run writer and must add entries in strictly
-    /// increasing id order. No memtable is populated: the returned store is
-    /// immediately readable from its published run.
-    ///
-    /// # Errors
-    /// Returns [`RunStoreError::NotEmpty`], a run error from `push`, or an I/O
-    /// error.
-    pub(crate) fn create_from_stream(
-        dir: &Path,
-        collection_id: [u8; 16],
-        value_len: u16,
-        covered_lsn: u64,
-        expected_entries: u64,
-        push: impl FnOnce(&mut SortedRunWriter) -> Result<(), RunStoreError>,
-    ) -> Result<Self, RunStoreError> {
-        if value_len == 0 || value_len > MAX_VALUE_LEN {
-            return Err(RunStoreError::Corrupt("manifest parameters"));
-        }
-        fs::create_dir_all(dir)?;
-        if file_names(dir)?.iter().any(|name| !is_own_temp(name)) {
-            return Err(RunStoreError::NotEmpty);
-        }
-        Self::publish_single_run(
-            dir,
-            collection_id,
-            value_len,
-            covered_lsn,
-            &RunPublication {
-                run_number: 1,
-                generation: 1,
-                delete_floor_lsn: 0,
-            },
-            expected_entries,
-            push,
-        )
-    }
-
     /// Replace every run with one rebuilt run, publishing a new manifest
     /// atomically.
     ///
@@ -624,53 +645,107 @@ impl RunStore {
     /// orphaned and cleaned on the next open. A missing directory starts a new
     /// store instead.
     ///
+    /// The existing store must record the same [`RunOrigin`]. A store whose
+    /// manifest is unreadable is only replaced when the caller proves it is
+    /// [`RunOrigin::PackDerived`]: the packs then hold the data this directory
+    /// indexes, and the new run is built under fresh numbers before a new
+    /// manifest is published. An authoritative store is never replaced on an
+    /// unreadable manifest.
+    ///
     /// # Errors
-    /// Returns a collection/value mismatch, a run error from `push`, or an I/O
-    /// error.
+    /// Returns [`RunStoreError::OriginMismatch`], a collection/value mismatch,
+    /// a run error from `push`, or an I/O error.
     pub(crate) fn replace_with_stream(
         dir: &Path,
         collection_id: [u8; 16],
         value_len: u16,
         covered_lsn: u64,
+        origin: RunOrigin,
         expected_entries: u64,
         push: impl FnOnce(&mut SortedRunWriter) -> Result<(), RunStoreError>,
     ) -> Result<Self, RunStoreError> {
+        fs::create_dir_all(dir)?;
         let names = file_names(dir)?;
-        let Some(generation) = newest_manifest(&names) else {
-            return Self::create_from_stream(
-                dir,
-                collection_id,
-                value_len,
-                covered_lsn,
-                expected_entries,
-                push,
-            );
-        };
-        let old = Manifest::decode(&fs::read(manifest_path(dir, generation))?)?;
-        if old.generation != generation {
-            return Err(RunStoreError::Corrupt(
-                "manifest generation differs from its name",
-            ));
-        }
-        if old.collection_id != collection_id {
-            return Err(RunStoreError::Mismatch("collection id"));
-        }
-        if old.value_len != value_len {
-            return Err(RunStoreError::Mismatch("value length"));
-        }
+        let mut publication =
+            Self::replacement_plan(dir, &names, collection_id, value_len, origin)?;
+        publication.run_number = publication.run_number.max(1);
         Self::publish_single_run(
             dir,
             collection_id,
             value_len,
             covered_lsn,
-            &RunPublication {
-                run_number: old.next_run,
-                generation: generation.saturating_add(1),
-                delete_floor_lsn: old.delete_floor_lsn,
-            },
+            &publication,
             expected_entries,
             push,
         )
+    }
+
+    /// Choose the run number and manifest generation that replace `dir`'s
+    /// current state, after proving the replacement is allowed.
+    fn replacement_plan(
+        dir: &Path,
+        names: &[String],
+        collection_id: [u8; 16],
+        value_len: u16,
+        origin: RunOrigin,
+    ) -> Result<RunPublication, RunStoreError> {
+        let highest_run = highest_run_number(names);
+        let Some(generation) = newest_manifest(names) else {
+            if origin == RunOrigin::Authoritative && highest_run > 0 {
+                return Err(RunStoreError::NoManifest);
+            }
+            return Ok(RunPublication {
+                run_number: highest_run.saturating_add(1),
+                generation: 1,
+                delete_floor_lsn: 0,
+                origin,
+            });
+        };
+        match fs::read(manifest_path(dir, generation))
+            .map_err(RunStoreError::Io)
+            .and_then(|bytes| Manifest::decode(&bytes))
+        {
+            Ok(old) => {
+                if old.generation != generation {
+                    return Err(RunStoreError::Corrupt(
+                        "manifest generation differs from its name",
+                    ));
+                }
+                if old.collection_id != collection_id {
+                    return Err(RunStoreError::Mismatch("collection id"));
+                }
+                if old.value_len != value_len {
+                    return Err(RunStoreError::Mismatch("value length"));
+                }
+                if old.origin != origin {
+                    return Err(RunStoreError::OriginMismatch {
+                        stored: old.origin,
+                        requested: origin,
+                    });
+                }
+                Ok(RunPublication {
+                    run_number: old.next_run.max(highest_run.saturating_add(1)),
+                    generation: generation.saturating_add(1),
+                    delete_floor_lsn: old.delete_floor_lsn,
+                    origin,
+                })
+            }
+            Err(RunStoreError::Corrupt(_)) if origin == RunOrigin::PackDerived => {
+                // The packs are the authoritative copy, so a corrupt manifest
+                // cannot make these runs the only one. Number the replacement
+                // above every file present and let the normal open remove the
+                // old set once the new manifest is durable. An I/O error still
+                // fails: it may be a transient read failure, not a replaceable
+                // manifest.
+                Ok(RunPublication {
+                    run_number: highest_run.saturating_add(1),
+                    generation: generation.saturating_add(1),
+                    delete_floor_lsn: 0,
+                    origin,
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn publish_single_run(
@@ -694,6 +769,7 @@ impl RunStore {
         let mut manifest = Manifest {
             collection_id,
             value_len,
+            origin: publication.origin,
             generation,
             covered_lsn,
             delete_floor_lsn,

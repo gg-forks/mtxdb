@@ -2708,16 +2708,26 @@ impl PackfileStorage {
         (log.coverage == Some(table.covered_lsn)).then_some(table)
     }
 
-    /// The journal LSN this pool's packs are known to durably cover, held in
-    /// memory. What [`Self::read_journal_lsn`] said at open, moved forward by
-    /// every checkpoint and coverage batch this handle wrote since.
+    /// The journal LSN this pool's packs (and their version record) are known
+    /// to durably cover, held in memory. What [`Self::read_journal_lsn`] said at
+    /// open, moved forward by every checkpoint and coverage batch this handle
+    /// wrote since.
     ///
-    /// When the pool keeps a collection in runs, this is the smaller of the
-    /// pack position and every run store's published coverage, so the shared
-    /// log is never told more than both stores hold.
+    /// Use this for a pack scan: it is the newest position the packs themselves
+    /// can support. A rebuild that used [`Self::durable_coverage`] instead would
+    /// reject valid frames whenever an attached run store lagged behind the
+    /// packs.
+    #[must_use]
+    pub fn pack_durable_coverage(&self) -> u64 {
+        self.durable_coverage.load(Ordering::Acquire)
+    }
+
+    /// The journal LSN both the packs and every attached run store durably
+    /// cover. The shared log is never told more than this, so reclaim cannot
+    /// drop a change that a lagging run store still needs.
     #[must_use]
     pub fn durable_coverage(&self) -> u64 {
-        let pack = self.durable_coverage.load(Ordering::Acquire);
+        let pack = self.pack_durable_coverage();
         self.run_coverage_limit()
             .map_or(pack, |limit| pack.min(limit))
     }

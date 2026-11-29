@@ -1490,7 +1490,16 @@ fn open_removes_interrupted_rebuild_chunks_and_orphan_runs() {
 fn empty_stream_leaves_no_run_or_temp_file() {
     let temp = TempDir::new();
     let dir = temp.store();
-    let store = RunStore::create_from_stream(&dir, COLLECTION, 8, 9, 0, |_| Ok(())).unwrap();
+    let store = RunStore::replace_with_stream(
+        &dir,
+        COLLECTION,
+        8,
+        9,
+        RunOrigin::PackDerived,
+        0,
+        |_| Ok(()),
+    )
+    .unwrap();
     assert_eq!(store.run_count(), 0);
     assert_eq!(store.coverage_lsn(), 9);
     let names: Vec<String> = fs::read_dir(&dir)
