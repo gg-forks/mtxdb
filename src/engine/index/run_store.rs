@@ -1231,7 +1231,7 @@ impl RunStore {
     /// Publish the exact state of every id at LSN `through` and advance
     /// coverage to it. For an id overwritten after the boundary, the newest
     /// version at or below it comes from history retained by
-    /// [`crate::engine::index::run_store::RunStore::apply`], so a durable write
+    /// [`Self::apply`], so a durable write
     /// is never dropped because a newer one is still only in the log. Entries
     /// newer than `through` stay live in the memtable.
     ///
