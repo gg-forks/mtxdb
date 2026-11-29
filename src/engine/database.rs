@@ -1488,15 +1488,12 @@ fn finish_open_pool(
     coordinator: &Arc<JournalCoordinator>,
     shard: ShardType,
     layout: &DatabaseLayout,
-    pending_run: Option<(
-        crate::packfile::storage::RunCollectionConfig,
-        Option<crate::index::run_store::RunStore>,
-    )>,
+    pending_run: Option<(crate::packfile::storage::RunCollectionConfig, Option<u64>)>,
 ) -> Result<(), StorageError> {
     store.enable_shared_journal(Arc::clone(coordinator), shard)?;
     store.replay_journal()?;
-    if let Some((run_config, run_store)) = pending_run {
-        finish_run_rebuild(store, coordinator, shard, layout, run_config, run_store)?;
+    if let Some((run_config, prior_covered)) = pending_run {
+        finish_run_rebuild(store, coordinator, shard, layout, run_config, prior_covered)?;
     }
     // A rescan leaves no checkpoint describing the pack set, so every later
     // open would pay the same rescan until something happened to sync. Persist
@@ -1523,13 +1520,7 @@ fn prepare_run_collection(
     shard: ShardType,
     policy: &PoolPolicy,
     layout: &DatabaseLayout,
-) -> Result<
-    Option<(
-        crate::packfile::storage::RunCollectionConfig,
-        Option<crate::index::run_store::RunStore>,
-    )>,
-    StorageError,
-> {
+) -> Result<Option<(crate::packfile::storage::RunCollectionConfig, Option<u64>)>, StorageError> {
     let Some(run_config) = policy.run_collection else {
         store.refuse_unconfigured_runs()?;
         return Ok(None);
@@ -1539,11 +1530,11 @@ fn prepare_run_collection(
     let pool_dir = layout.pool_path(shard);
     match runs::inspect_run_store(&pool_dir, run_config, store.pack_durable_coverage())? {
         runs::RunReadiness::Attach(binding) => {
-            let floor = store.attach_run_binding(binding);
+            let floor = store.attach_run_binding(*binding);
             coordinator.raise_version_floor(shard, run_config.collection_id, floor);
             Ok(None)
         }
-        runs::RunReadiness::Rebuild(run_store) => Ok(Some((run_config, run_store))),
+        runs::RunReadiness::Rebuild(prior_covered) => Ok(Some((run_config, prior_covered))),
     }
 }
 
@@ -1554,16 +1545,13 @@ fn finish_run_rebuild(
     shard: ShardType,
     layout: &DatabaseLayout,
     config: crate::packfile::storage::RunCollectionConfig,
-    run_store: Option<crate::index::run_store::RunStore>,
+    prior_covered: Option<u64>,
 ) -> Result<(), StorageError> {
     // Packs must be durable through everything replay applied before a run
     // manifest may claim that coverage.
     store.sync_all()?;
-    let pool_dir = layout.pool_path(shard);
-    let dir = runs::run_collection_dir(&pool_dir, config.collection_id);
-    let binding = if let Some(mut run) = run_store {
-        let covered = run.coverage_lsn();
-        let pack_covered = store.pack_durable_coverage();
+    let pack_covered = store.pack_durable_coverage();
+    if let Some(covered) = prior_covered {
         if covered > pack_covered {
             return Err(StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1573,16 +1561,14 @@ fn finish_run_rebuild(
                 ),
             )));
         }
-        store.rebuild_run_store_in_place(&mut run, config.collection_id, config.value_len, &dir)?;
-        runs::RunBinding::from_store(config.collection_id, run)
-    } else {
-        // `replace_with_stream` builds a higher-numbered run and publishes a
-        // new manifest before old files become garbage. Keep the damaged or
-        // missing-manifest directory intact until that replacement succeeds.
-        let run =
-            store.rebuild_run_store_from_packs(config.collection_id, config.value_len, &dir)?;
-        runs::RunBinding::from_store(config.collection_id, run)
-    };
+    }
+    let pool_dir = layout.pool_path(shard);
+    let dir = runs::run_collection_dir(&pool_dir, config.collection_id);
+    // `replace_with_stream` builds a higher-numbered run and publishes a new
+    // manifest before old files become garbage. Keep a damaged or
+    // missing-manifest directory intact until that replacement succeeds.
+    let run = store.rebuild_run_store_from_packs(config.collection_id, config.value_len, &dir)?;
+    let binding = runs::RunBinding::from_store(config.collection_id, run);
     let floor = store.attach_run_binding(binding);
     coordinator.raise_version_floor(shard, config.collection_id, floor);
     Ok(())

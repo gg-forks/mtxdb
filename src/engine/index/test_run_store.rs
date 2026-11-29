@@ -633,6 +633,77 @@ fn a_dropped_delete_raises_the_delete_floor_durably() {
 }
 
 #[test]
+fn a_replacement_preserves_the_dropped_delete_floor() {
+    let temp = TempDir::new();
+    let dir = temp.store();
+    let mut store = create(&temp);
+    put(&mut store, 1, 1, 10);
+    put(&mut store, 2, 2, 20);
+    store.flush(2).expect("flush");
+    delete(&mut store, 1, 3);
+    store.flush(3).expect("flush");
+    store.compact().expect("compact drops the delete");
+    assert_eq!(store.delete_floor_lsn(), 3);
+    let covered = store.coverage_lsn();
+    drop(store);
+
+    let replaced = RunStore::replace_with_stream(
+        &dir,
+        COLLECTION,
+        8,
+        covered + 1,
+        RunSource {
+            origin: RunOrigin::Authoritative,
+            proof: None,
+        },
+        0,
+        |_| Ok(()),
+    )
+    .expect("replace");
+    assert_eq!(
+        replaced.delete_floor_lsn(),
+        3,
+        "a replacement keeps the floor that compaction raised"
+    );
+    assert_eq!(replaced.coverage_lsn(), covered + 1);
+}
+
+#[test]
+fn a_replacement_rejects_coverage_below_the_manifest() {
+    let temp = TempDir::new();
+    let dir = temp.store();
+    let mut store = create(&temp);
+    put(&mut store, 1, 4, 10);
+    store.flush(4).expect("flush");
+    assert_eq!(store.coverage_lsn(), 4);
+    drop(store);
+
+    let error = RunStore::replace_with_stream(
+        &dir,
+        COLLECTION,
+        8,
+        3,
+        RunSource {
+            origin: RunOrigin::Authoritative,
+            proof: None,
+        },
+        1,
+        |_| Ok(()),
+    )
+    .expect_err("a replacement may not go backwards");
+    assert!(
+        matches!(
+            error,
+            RunStoreError::CoverageBackwards {
+                through: 3,
+                covered: 4
+            }
+        ),
+        "the refusal names the lower coverage: {error}"
+    );
+}
+
+#[test]
 fn clear_forgets_runs_and_keeps_writes_newer_than_the_boundary() {
     let dir = TempDir::new();
     let mut store = create(&dir);

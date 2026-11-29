@@ -78,10 +78,11 @@ pub(crate) fn run_collection_dir(pool_dir: &Path, collection_id: [u8; 16]) -> Pa
 pub(crate) enum RunReadiness {
     /// The run manifest is readable, pack-derived, and exactly as new as the
     /// packs. Attach it before replay so both stores see every group once.
-    Attach(RunBinding),
-    /// Rebuild after replay. `Some` holds a readable lagging store for an
-    /// in-place replacement; `None` means the manifest is missing or corrupt.
-    Rebuild(Option<RunStore>),
+    Attach(Box<RunBinding>),
+    /// Rebuild after replay. `Some` is the readable manifest's coverage, so a
+    /// post-replay rebuild can still reject a pack rollback; `None` means the
+    /// manifest is missing or corrupt.
+    Rebuild(Option<u64>),
 }
 
 /// Inspect `runs/<collection>/` before journal replay.
@@ -112,16 +113,18 @@ pub(crate) fn inspect_run_store(
             }
             let covered = store.coverage_lsn();
             if covered == pack_coverage {
-                Ok(RunReadiness::Attach(RunBinding::from_store(
+                Ok(RunReadiness::Attach(Box::new(RunBinding::from_store(
                     config.collection_id,
                     store,
-                )))
+                ))))
             } else {
                 // Either the run lags the packs, or it was flushed ahead of the
                 // last pack checkpoint because the WAL still holds the gap. The
                 // post-replay pack sync resolves which; finish_run_rebuild fails
-                // if the packs end up behind the run.
-                Ok(RunReadiness::Rebuild(Some(store)))
+                // if the packs end up behind the run. Drop the open store before
+                // the replacement so no mapping outlives its run files.
+                drop(store);
+                Ok(RunReadiness::Rebuild(Some(covered)))
             }
         }
         Err(RunStoreError::NoManifest | RunStoreError::Corrupt(_)) => {
@@ -641,27 +644,6 @@ impl PackfileStorage {
             |run| plan.write_to(run),
         )
         .map_err(store_error);
-        remove_rebuild_chunks(&plan.chunk_paths);
-        result
-    }
-
-    /// Replace an open, readable store's runs with a rebuild from packs.
-    pub(crate) fn rebuild_run_store_in_place(
-        &self,
-        run: &mut RunStore,
-        collection_id: [u8; 16],
-        value_len: u16,
-        dest: &Path,
-    ) -> Result<(), StorageError> {
-        let plan = self.plan_rebuild(collection_id, value_len, dest, REBUILD_CHUNK_BYTES)?;
-        let result = run
-            .replace_from_stream(
-                plan.boundary,
-                RunOrigin::PackDerived,
-                plan.expected(),
-                |writer| plan.write_to(writer),
-            )
-            .map_err(store_error);
         remove_rebuild_chunks(&plan.chunk_paths);
         result
     }

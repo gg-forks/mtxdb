@@ -783,6 +783,12 @@ impl RunStore {
                         requested: origin,
                     });
                 }
+                if covered_lsn < old.covered_lsn {
+                    return Err(RunStoreError::CoverageBackwards {
+                        through: covered_lsn,
+                        covered: old.covered_lsn,
+                    });
+                }
                 Ok(RunPublication {
                     run_number: old.next_run.max(highest_run.saturating_add(1)),
                     generation: generation.saturating_add(1),
@@ -810,94 +816,6 @@ impl RunStore {
             }
             Err(error) => Err(error),
         }
-    }
-
-    /// Replace every run in this open store with one rebuilt run, without
-    /// dropping the handle.
-    ///
-    /// The new run is written under the current `next_run`, then the next
-    /// manifest becomes durable before superseded runs are unlinked. The
-    /// memtable, which the caller must have flushed or discarded, is cleared.
-    /// Only a `PackDerived` store can be rebuilt from packs.
-    ///
-    /// # Errors
-    /// Returns a read-only, poisoned, origin, coverage, or I/O error. A failed
-    /// publication leaves the old manifest authoritative and the new run
-    /// orphaned for the next open to remove.
-    pub(crate) fn replace_from_stream(
-        &mut self,
-        covered_lsn: u64,
-        origin: RunOrigin,
-        expected_entries: u64,
-        push: impl FnOnce(&mut SortedRunWriter) -> Result<(), RunStoreError>,
-    ) -> Result<(), RunStoreError> {
-        if self.read_only {
-            return Err(RunStoreError::ReadOnly);
-        }
-        if self.poisoned {
-            return Err(RunStoreError::Poisoned);
-        }
-        if self.manifest.origin != origin {
-            return Err(RunStoreError::OriginMismatch {
-                stored: self.manifest.origin,
-                requested: origin,
-            });
-        }
-        if covered_lsn < self.manifest.covered_lsn {
-            return Err(RunStoreError::CoverageBackwards {
-                through: covered_lsn,
-                covered: self.manifest.covered_lsn,
-            });
-        }
-        let run_number = self.manifest.next_run;
-        let path = run_path(&self.dir, run_number);
-        let mut writer = SortedRunWriter::create(
-            &path,
-            self.manifest.collection_id,
-            self.manifest.value_len,
-            expected_entries,
-        )?;
-        push(&mut writer)?;
-        let summary = writer.finish()?;
-        let mut next = Manifest {
-            collection_id: self.manifest.collection_id,
-            value_len: self.manifest.value_len,
-            origin,
-            generation: self.manifest.generation.saturating_add(1),
-            covered_lsn,
-            delete_floor_lsn: 0,
-            next_run: run_number,
-            runs: Vec::new(),
-        };
-        let mut runs = Vec::new();
-        if let Some(summary) = summary {
-            let run = Arc::new(SortedRun::open(&path)?);
-            debug_assert_eq!(
-                run.entry_count(),
-                summary.entry_count,
-                "the published run summary matches the reopened run"
-            );
-            next.runs.push(RunRow::describe(run_number, &run));
-            next.next_run = run_number.saturating_add(1);
-            runs.push(run);
-        }
-        let superseded: Vec<PathBuf> = self
-            .manifest
-            .runs
-            .iter()
-            .map(|row| run_path(&self.dir, row.number))
-            .collect();
-        sync_dir(&self.dir)?;
-        write_manifest(&self.dir, &next)?;
-        self.manifest = next;
-        self.runs = runs;
-        self.memtable.clear();
-        self.older.clear();
-        self.pending_clears.clear();
-        for path in superseded {
-            let _ = fs::remove_file(path);
-        }
-        Ok(())
     }
 
     fn publish_single_run(
