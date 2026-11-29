@@ -248,7 +248,7 @@ impl Journal {
         path: impl AsRef<Path>,
         base_lsn: u64,
     ) -> io::Result<(Self, Scan)> {
-        let base_lsn = base_lsn.max(1);
+        let seed_lsn = base_lsn.max(1);
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -270,7 +270,7 @@ impl Journal {
             // failing open forever on a partial header.
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
-            write_file_header(&mut file, 1, base_lsn, [0; POOL_SLOTS])?;
+            write_file_header(&mut file, 1, seed_lsn, [0; POOL_SLOTS])?;
             file.sync_all()?;
             sync_parent_dir(&path)?;
         }
@@ -303,10 +303,17 @@ impl Journal {
             .groups
             .last()
             .map_or(base_sequence, |group| group.sequence.saturating_add(1));
+        // An existing segment keeps its own numbering, but it must never move
+        // the LSN space backwards behind the durable coverage its caller
+        // opened with: a recycled or truncated WAL would otherwise allocate
+        // positions the packs already cover. The database open path rejects a
+        // lagging WAL outright; this is the defense-in-depth floor for other
+        // callers.
         let next_lsn = scan
             .groups
             .last()
-            .map_or(base_lsn, |group| group.last_lsn.saturating_add(1));
+            .map_or(base_lsn, |group| group.last_lsn.saturating_add(1))
+            .max(seed_lsn);
 
         let mark_generation = newest_mark(&bytes).map_or(0, |slot| slot.generation);
         let mut journal = Self {
