@@ -371,6 +371,8 @@ fn build_cli() -> Command {
             env!("CARGO_PKG_VERSION"),
             " (",
             env!("GIT_DESCRIBE"),
+            "; commit ",
+            env!("GIT_COMMIT"),
             ")"
         ))
         .disable_version_flag(true)

@@ -5287,6 +5287,12 @@ fn cmd_meta(
     };
     let offset = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);
     let mut report = MetaReport::default();
+    report.line(format!(
+        "mtxdb-cli: version={} git={} commit={}",
+        env!("CARGO_PKG_VERSION"),
+        env!("GIT_DESCRIBE"),
+        env!("GIT_COMMIT")
+    ));
 
     match target {
         "overview" => {
@@ -5429,12 +5435,23 @@ fn meta_db(root: &Path, report: &mut MetaReport) {
             return;
         }
     };
-    let pools = bytes.get(13..).map_or_else(
-        || "<truncated>".to_owned(),
-        |bytes| String::from_utf8_lossy(bytes).replace('\n', ", "),
+    let descriptor_fields = bytes.get(13..).and_then(|tail| {
+        let version_len = usize::from(*tail.first()?);
+        let pools_offset = 1_usize.checked_add(version_len)?;
+        let created_by = String::from_utf8_lossy(tail.get(1..pools_offset)?).into_owned();
+        let pools = String::from_utf8_lossy(tail.get(pools_offset..)?)
+            .lines()
+            .filter(|pool| !pool.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some((created_by, pools))
+    });
+    let details = descriptor_fields.map_or_else(
+        || "created_by=<truncated>, pools=<truncated>".to_owned(),
+        |(created_by, pools)| format!("created_by={created_by:?}, pools={pools}"),
     );
     report.line(format!(
-        "db.meta: {} bytes ({}, pools={pools})",
+        "db.meta: {} bytes ({}, {details})",
         bytes.len(),
         metadata_magic(&bytes),
     ));
@@ -5966,7 +5983,7 @@ fn format_delta_operation(operation: &mtxdb::index::delta::DeltaOperation) -> St
                     record_len,
                     removed,
                 } => format!(
-                    "op=set hash=0x{} pack_id={pack_id} offset={offset} record_len={record_len} removed={removed}",
+                    "op=set hash=0x{} pack_id={pack_id} offset={offset} removed={removed} record_len={record_len}",
                     hex::encode(full_hash)
                 ),
                 RedoOp::CollectionTombstone => "op=collection_tombstone".to_owned(),
