@@ -115,9 +115,11 @@ fn count_files_with_extension(path: &Path, extension: &str) -> u64 {
 
 fn print_memory(label: &str) {
     println!(
-        "BENCH {label} VmRSS_KiB={} VmHWM_KiB={}",
+        "BENCH {label} VmRSS_KiB={} VmHWM_KiB={} RssAnon_KiB={} RssFile_KiB={}",
         status_kib("VmRSS"),
-        status_kib("VmHWM")
+        status_kib("VmHWM"),
+        status_kib("RssAnon"),
+        status_kib("RssFile")
     );
 }
 
@@ -135,7 +137,7 @@ fn remove_index_images(root: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "index.checkpoint" || name.starts_with("index.delta.") {
+        if name == "index.checkpoint" || name == "index.delta" || name.starts_with("index.delta.") {
             fs::remove_file(path).expect("remove benchmark index image");
         }
     }
