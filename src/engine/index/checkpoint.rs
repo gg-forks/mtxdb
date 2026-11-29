@@ -53,7 +53,7 @@ pub const CHECKPOINT_MAGIC: [u8; 8] = *b"MTXI0002";
 ///
 /// This is a hard-cutover format; a mismatched version causes the checkpoint
 /// to be rebuilt rather than decoded through a different layout. Version 4
-/// carries a live record count beside each omitted shard's physical bytes;
+/// carries a frame count beside each omitted shard's physical bytes;
 /// a version 3 checkpoint (which recorded only bytes) is rejected and rebuilt
 /// from the packs instead of being read through the wider entry.
 pub const CHECKPOINT_VERSION: u32 = 4;
@@ -387,8 +387,10 @@ fn validate_omitted_inventory(inventory: &OmittedShardInventory) -> io::Result<(
         || inventory
             .shards
             .iter()
-            .any(|(collection_id, _, records, _)| {
+            .any(|(collection_id, pack_id, records, disk_bytes)| {
                 *records == 0
+                    || *disk_bytes == 0
+                    || pack_id.is_zero()
                     || inventory
                         .covered_collections
                         .binary_search(collection_id)
@@ -1080,6 +1082,32 @@ mod tests {
         };
         bytes[..CHECKPOINT_HEADER_LEN].copy_from_slice(&header.encode());
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_writer_rejects_invalid_omitted_shard_geometry() {
+        let path = temp_checkpoint("invalid-omitted-geometry");
+        let collection_id = [0xA1; 16];
+        let valid_pack = PackId([0xB2; 16]);
+        for (pack_id, disk_bytes) in [(PackId([0; 16]), 8), (valid_pack, 0)] {
+            let omitted_shards = OmittedShardInventory {
+                covered_collections: vec![collection_id],
+                shards: vec![(collection_id, pack_id, 1, disk_bytes)],
+            };
+            let error = write_checkpoint_with_omitted_shards(
+                &path,
+                0x1234,
+                10,
+                0,
+                &[],
+                &[(0, valid_pack)],
+                &[],
+                &omitted_shards,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let _ = fs::remove_file(&path);
+        }
     }
 
     #[test]

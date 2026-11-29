@@ -7198,7 +7198,7 @@ fn an_unpublished_retry_reports_that_its_changes_were_discarded() {
     match unpublished.commit() {
         Err(StorageError::Internal(message)) => {
             assert!(
-                message.contains("transaction was not published"),
+                message.contains("transaction was not published; no changes were written"),
                 "{message}"
             );
             assert!(!message.contains("do not rewrite it"), "{message}");

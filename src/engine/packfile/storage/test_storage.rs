@@ -1932,10 +1932,22 @@ fn test_delete_collection() {
     let data = NodeData::new(bytes::Bytes::from_static(b"collection data"));
 
     store.put(&OTHER_COLLECTION, &id, &data).unwrap();
+    assert!(store
+        .index_tables
+        .read()
+        .collection_disk_bytes
+        .values()
+        .any(|collections| collections.contains_key(&OTHER_COLLECTION)));
 
     store.delete_collection(&OTHER_COLLECTION).unwrap();
     assert!(store.get(&OTHER_COLLECTION, &id).unwrap().is_none());
     assert!(store.generation(&OTHER_COLLECTION).is_none());
+    assert!(!store
+        .index_tables
+        .read()
+        .collection_disk_bytes
+        .values()
+        .any(|collections| collections.contains_key(&OTHER_COLLECTION)));
 }
 
 #[test]
@@ -17197,7 +17209,9 @@ fn delta_snapshot_waits_for_omitted_append_ownership_recording() {
     let log = delta::read_delta_log(&PackfileStorage::delta_path(&dir, base)).unwrap();
     assert!(log.operations.iter().any(|operation| matches!(
         operation,
-        DeltaOperation::OmittedShardBytes { collection_id, .. } if *collection_id == collection
+        DeltaOperation::OmittedShardBytes {
+            collection_id, records, ..
+        } if *collection_id == collection && *records > 0
     )));
     assert!(checkpoint.exists());
     drop(store);
@@ -17694,4 +17708,33 @@ impl PackageCounts {
     fn for_collection(&self, collection: &[u8; 16]) -> u64 {
         self.0.get(collection).copied().unwrap_or(0)
     }
+}
+
+/// Deleting a collection must clear its byte totals too, not just its shard
+/// list. A leftover `(zero records, non-zero bytes)` entry would make the
+/// delta writer emit an `OmittedShardBytes` removal that replay rejects.
+#[test]
+fn deleting_an_omitted_collection_clears_its_disk_byte_totals() {
+    let dir = test_dir("omitted_delete_clears_bytes");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xDE; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+    store
+        .put(&collection, &omitted_filler_key(1), &omitted_value(1))
+        .unwrap();
+    let has_bytes = |store: &PackfileStorage| {
+        store
+            .index_tables
+            .read()
+            .collection_disk_bytes
+            .values()
+            .any(|collections| collections.contains_key(&collection))
+    };
+    assert!(has_bytes(&store), "the write recorded physical bytes");
+    store.delete_collection(&collection).unwrap();
+    assert!(
+        !has_bytes(&store),
+        "the deleted collection still has disk byte totals"
+    );
 }

@@ -3950,17 +3950,26 @@ impl PackfileStorage {
     /// shard.
     fn remove_collection_shard_counts(&self, collection_id: &[u8; 16]) {
         let mut tables = self.index_tables.write();
-        let Some(old_shards) = tables.collection_shards.remove(collection_id) else {
-            return;
-        };
-        for pack_id in old_shards {
-            if let Some(m) = tables.shard_collections.get_mut(&pack_id) {
-                m.remove(collection_id);
-                if m.is_empty() {
-                    tables.shard_collections.remove(&pack_id);
+        if let Some(old_shards) = tables.collection_shards.remove(collection_id) {
+            for pack_id in old_shards {
+                if let Some(m) = tables.shard_collections.get_mut(&pack_id) {
+                    m.remove(collection_id);
+                    if m.is_empty() {
+                        tables.shard_collections.remove(&pack_id);
+                    }
                 }
             }
         }
+        // The byte totals are a separate map and may outlive the shard list
+        // (for example when a repack replaced one but not the other). Clear
+        // them directly so a deleted collection cannot leave a zero-record,
+        // non-zero-byte entry for the delta writer to emit.
+        for collections in tables.collection_disk_bytes.values_mut() {
+            collections.remove(collection_id);
+        }
+        tables
+            .collection_disk_bytes
+            .retain(|_, collections| !collections.is_empty());
     }
 
     /// Path to the persisted shard→collection directory for a base directory.

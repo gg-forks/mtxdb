@@ -952,7 +952,7 @@ impl DatabaseTransaction<'_> {
             ))
         } else {
             StorageError::Internal(format!(
-                "transaction was not published; its changes were discarded: {error}"
+                "transaction was not published; no changes were written: {error}"
             ))
         }
     }
