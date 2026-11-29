@@ -6434,11 +6434,11 @@ fn print_collection_info(
             Err(error) => eprintln!("  physical: unavailable ({error})"),
         }
     }
-    match room_extension {
-        Some(extension) => print_matrix_room_extension(&extension),
+    match &room_extension {
+        Some(extension) => print_matrix_room_extension(extension),
         None => println!("  {:<12} not found", "create:"),
     }
-    print_collection_details(dir, collection_id, deep);
+    print_collection_details(dir, collection_id, deep, room_extension.is_some());
 }
 
 /// Print one collection's details if `dir`'s live index contains it.
@@ -6495,11 +6495,12 @@ fn inspect_collection_in_dir(
         );
         let shards = store.collection_referenced_pack_ids(collection_id);
         print_collection_shards(&shards);
-        match matrix_room_extension_from_store(&store, collection_id) {
-            Some(extension) => print_matrix_room_extension(&extension),
+        let room_extension = matrix_room_extension_from_store(&store, collection_id);
+        match &room_extension {
+            Some(extension) => print_matrix_room_extension(extension),
             None => println!("  {:<12} not found", "create:"),
         }
-        print_collection_details(dir, collection_id, deep);
+        print_collection_details(dir, collection_id, deep, room_extension.is_some());
         return true;
     }
     false
@@ -6572,24 +6573,41 @@ impl MatrixRoomExtension {
     /// batch establishes the room, so no disk access is needed.
     fn from_events(events: &[OwnedValue]) -> Self {
         let mut extension = Self::default();
+        let mut saw_create = false;
         for event in events {
             if extension.room_id.is_none() {
                 extension.room_id = event_room_id(event).map(str::to_owned);
             }
-            if extension.create_event_id.is_none() {
-                if let Some(create_event_id) = matrix_create_event_id(event) {
-                    extension.create_event_id = Some(create_event_id.to_owned());
-                    extension.creator =
-                        nested_event_string_field(event, "content", "creator").map(str::to_owned);
-                    extension.room_version =
-                        nested_event_string_field(event, "content", "room_version")
-                            .map(str::to_owned);
-                    extension.creation_ts =
-                        event.get("origin_server_ts").and_then(OwnedValue::as_i64);
-                }
+            if !saw_create && is_matrix_create_event(event) {
+                saw_create = true;
+                extension.create_event_id = event_id(event).map(str::to_owned);
+                extension.creator =
+                    nested_event_string_field(event, "content", "creator").map(str::to_owned);
+                extension.room_version =
+                    nested_event_string_field(event, "content", "room_version").map(str::to_owned);
+                extension.creation_ts = event.get("origin_server_ts").and_then(OwnedValue::as_i64);
             }
-            if extension.room_id.is_some() && extension.create_event_id.is_some() {
+            if saw_create && extension.room_id.is_some() && extension.create_event_id.is_some() {
                 break;
+            }
+        }
+        // v12 create events omit `room_id` and may omit `event_id` from their
+        // stored PDU. The room id is the create event id with its sigil
+        // changed; either value can recover the other.
+        if extension.room_version.as_deref() == Some("12") {
+            if extension.room_id.is_none() {
+                extension.room_id = extension
+                    .create_event_id
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix('$'))
+                    .map(|id| format!("!{id}"));
+            }
+            if extension.create_event_id.is_none() {
+                extension.create_event_id = extension
+                    .room_id
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix('!'))
+                    .map(|id| format!("${id}"));
             }
         }
         extension
@@ -6642,11 +6660,51 @@ fn matrix_room_extension_from_store(
     store: &PackfileStorage,
     collection_id: &[u8; 16],
 ) -> Option<MatrixRoomExtension> {
-    let metadata = store
+    if let Some(extension) = store
         .get_collection_metadata(collection_id)
         .ok()
-        .flatten()?;
-    MatrixRoomExtension::decode_blob(metadata.extension.as_deref()?)
+        .flatten()
+        .and_then(|metadata| MatrixRoomExtension::decode_blob(metadata.extension.as_deref()?))
+    {
+        let mut extension = extension;
+        // TODO: room versions as trees (not equal 12, but inherits room-id-as-hashes)
+        if extension.room_version.as_deref() == Some("12") && extension.room_id.is_none() {
+            extension.room_id = extension
+                .create_event_id
+                .as_deref()
+                .and_then(|id| id.strip_prefix('$'))
+                .map(|id| format!("!{id}"));
+        }
+        if extension.room_version.as_deref() == Some("12") && extension.create_event_id.is_none() {
+            extension.create_event_id = extension
+                .room_id
+                .as_deref()
+                .and_then(|id| id.strip_prefix('!'))
+                .map(|id| format!("${id}"));
+        }
+        return Some(extension);
+    }
+    {
+        // Collections predating the `matrix.room` extension still have their
+        // room identity in the event stream. Recover it lazily for `info`.
+        let mut events = Vec::new();
+        for item in store.scan_collection(collection_id).ok()? {
+            let (record_id, data) = item.ok()?;
+            if record_id == mtxdb::COLLECTION_METADATA_RECORD_ID {
+                continue;
+            }
+            let json =
+                crate::auth_check::event_record_json(&data.bytes).unwrap_or(data.bytes.as_ref());
+            let json = json.to_vec();
+            if let Ok(event) = OwnedValue::parse_bytes(&json) {
+                if matches!(event, OwnedValue::Object(_)) {
+                    events.push(event);
+                }
+            }
+        }
+        let extension = MatrixRoomExtension::from_events(&events);
+        (extension.room_id.is_some() || extension.create_event_id.is_some()).then_some(extension)
+    }
 }
 
 /// Build the genesis metadata record for a just-established Matrix room.
@@ -7419,15 +7477,9 @@ fn print_room_event_stats(stats: &RoomEventStats) {
 
 /// Print a collection's identity rules from its genesis record (cheap), and,
 /// with `deep`, event statistics from a full pass over its records.
-fn print_collection_details(dir: &Path, collection_id: &[u8; 16], deep: bool) {
-    let mut matrix_room = false;
+fn print_collection_details(dir: &Path, collection_id: &[u8; 16], deep: bool, matrix_room: bool) {
     if let Ok(store) = open_pool_read_only(dir.to_path_buf()) {
         if let Ok(Some(metadata)) = store.get_collection_metadata(collection_id) {
-            matrix_room = metadata
-                .extension
-                .as_deref()
-                .and_then(MatrixRoomExtension::decode_blob)
-                .is_some();
             let pool = metadata.member_namespace.map_or_else(
                 || "none".to_owned(),
                 |dst| String::from_utf8_lossy(&dst).into_owned(),
@@ -15685,11 +15737,15 @@ pub(crate) fn event_id(value: &OwnedValue) -> Option<&str> {
 
 /// A create event establishes a Matrix room only when it is a state event
 /// with the empty state key and a stable event ID.
+fn is_matrix_create_event(event: &OwnedValue) -> bool {
+    event_string_field(event, "type") == Some("m.room.create")
+        && event_string_field(event, "state_key") == Some("")
+}
+
 fn matrix_create_event_id(event: &OwnedValue) -> Option<&str> {
-    (event_string_field(event, "type") == Some("m.room.create")
-        && event_string_field(event, "state_key") == Some(""))
-    .then(|| event_id(event))
-    .flatten()
+    is_matrix_create_event(event)
+        .then(|| event_id(event))
+        .flatten()
 }
 
 /// Matrix v1/v2 commonly encode auth events as `[event_id, hashes]`; later

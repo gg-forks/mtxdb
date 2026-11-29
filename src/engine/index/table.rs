@@ -1295,7 +1295,7 @@ mod tests {
             (17, 1 << 40, false)
         );
         table.rollback(inserted);
-        assert!(table.candidates(fingerprint).is_empty());
+        assert_eq!(table.candidates(fingerprint), Vec::new());
         assert!(table.is_empty());
     }
 

@@ -416,19 +416,11 @@ impl PackfileStorage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        let chunks = saved.chunks_exact(16);
-        let saved_ids: Vec<[u8; 16]> = chunks
-            .clone()
-            .map(|id| {
-                let mut id_bytes = [0u8; 16];
-                id_bytes.copy_from_slice(id);
-                id_bytes
-            })
-            .collect();
+        let (saved_ids, remainder) = saved.as_chunks::<16>();
         let saved_set: HashSet<[u8; 16]> = saved_ids.iter().copied().collect();
         // A duplicate entry could match the configured length while hiding a
         // newly omitted collection, so compare the actual set.
-        if !chunks.remainder().is_empty()
+        if !remainder.is_empty()
             || saved_set.len() != saved_ids.len()
             || !saved_set.is_subset(configured)
         {
