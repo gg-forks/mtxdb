@@ -6928,7 +6928,7 @@ fn a_new_commit_recovers_an_earlier_failed_group_before_publishing() {
         "the failed publication must remain queued and hold the materialization floor"
     );
 
-    let after_first = db.coordinator().committed_lsn();
+    let after_first = db.coordinator().published_lsn();
     let txn = db.begin_transaction();
     txn.put(ShardType::State, collection, key, &data(b"second!!"))
         .unwrap();
@@ -6938,7 +6938,7 @@ fn a_new_commit_recovers_an_earlier_failed_group_before_publishing() {
         "a later commit must fail before publishing while an older group cannot apply"
     );
     assert_eq!(
-        db.coordinator().committed_lsn(),
+        db.coordinator().published_lsn(),
         after_first,
         "the blocked commit must not allocate a new journal group"
     );
@@ -6946,6 +6946,11 @@ fn a_new_commit_recovers_an_earlier_failed_group_before_publishing() {
     fail_apply.store(false, Ordering::Release);
     txn.commit().unwrap();
     *db.materialize_failure_hook.lock() = None;
+    assert_eq!(
+        db.coordinator().unmaterialized_floor(),
+        u64::MAX,
+        "the successful retry must leave no group pending, including the earlier one"
+    );
     db.pool(ShardType::State).sync_all().unwrap();
     let live = db
         .pool(ShardType::State)
