@@ -595,15 +595,20 @@ fn the_first_expired_ts_wins_even_when_it_is_ahead() {
         assert_eq!(merged.issues[0].kind, KeyIssueKind::ExpiredTsConflict);
     }
 
-    // The encoder uses `u64::MAX` for "unset", so a real value of that size
-    // is refused rather than silently written as no expiry.
-    let sentinel = [retired("ed25519:a", b"AAAA", 9_000, u64::MAX)];
-    let merged = update_server_keys(
-        &db,
-        &update("o", KeySighting::Direct, "d", &sentinel, 1_000),
-    )
-    .unwrap();
-    assert_eq!(merged.issues[0].kind, KeyIssueKind::MalformedExpiredTs);
+    // The observation encoder uses `u64::MAX` for "unset", so a real value of
+    // that size is refused for either timestamp rather than silently written
+    // as absent.
+    for sentinel in [
+        retired("ed25519:a", b"AAAA", 9_000, u64::MAX),
+        observed("ed25519:a", b"AAAA", u64::MAX),
+    ] {
+        let merged = update_server_keys(
+            &db,
+            &update("o", KeySighting::Direct, "d", &[sentinel], 1_000),
+        )
+        .unwrap();
+        assert_eq!(merged.issues[0].kind, KeyIssueKind::MalformedTimestamp);
+    }
     assert_eq!(
         read_server_key(db.server_info(), b"o", b"ed25519:a")
             .unwrap()

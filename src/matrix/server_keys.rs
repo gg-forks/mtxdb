@@ -269,9 +269,9 @@ pub enum KeyIssueKind {
     Displaced,
     /// A different `expired_ts` arrived for a key that already has one.
     ExpiredTsConflict,
-    /// The entry's `expired_ts` was the `u64::MAX` sentinel used to encode
-    /// "no value", so it cannot be stored without changing its meaning.
-    MalformedExpiredTs,
+    /// A timestamp field used the `u64::MAX` sentinel that encodes "no
+    /// value", so storing it would change its meaning.
+    MalformedTimestamp,
     /// A new key id was refused because its bucket is at the digest cap.
     DigestCapReached,
     /// A retired key fell below the retention floor; its bytes were evicted.
@@ -1485,10 +1485,11 @@ fn try_update(
             key_id: observed.key_id.clone(),
             kind,
         };
-        // The stored record reserves `u64::MAX` for "no expired_ts"; accept a
-        // real value only when it round-trips unambiguously.
-        if observed.expired_ts == Some(u64::MAX) {
-            issues.push(issue(KeyIssueKind::MalformedExpiredTs));
+        // The stored observation reserves `u64::MAX` for an absent
+        // `valid_until_ts` or `expired_ts`; accept a real value only when it
+        // round-trips unambiguously.
+        if observed.valid_until_ts == u64::MAX || observed.expired_ts == Some(u64::MAX) {
+            issues.push(issue(KeyIssueKind::MalformedTimestamp));
             rejected = true;
             continue;
         }

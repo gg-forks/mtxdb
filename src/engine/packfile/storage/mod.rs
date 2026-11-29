@@ -7369,7 +7369,7 @@ impl PackfileStorage {
     /// at the cost of a feature that crate would have to enable.
     ///
     /// # Errors
-    /// Propagates any shard-fsync or checkpoint-write failure.
+    /// Propagates any journal-sync, shard-fsync, or checkpoint-write failure.
     pub fn force_index_checkpoint(&self) -> Result<(), StorageError> {
         if !self.shards.is_writable() {
             return Err(StorageError::Unsupported(
@@ -7410,7 +7410,8 @@ impl PackfileStorage {
     /// capture cannot start.
     ///
     /// # Errors
-    /// Propagates any shard-fsync failure from the synchronous fallback.
+    /// Propagates any journal-sync or shard-fsync failure from the
+    /// synchronous fallback.
     pub fn force_index_checkpoint_detached(&self) -> Result<(), StorageError> {
         if !self.shards.is_writable() {
             return Err(StorageError::Unsupported(
