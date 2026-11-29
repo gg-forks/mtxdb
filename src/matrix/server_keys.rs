@@ -52,6 +52,10 @@ const UPDATE_LOCK_STRIPES: usize = 64;
 const SIGNED_PAYLOADS_DOMAIN: &[u8] = b"server-key-signed-payloads-v1";
 const SIGNED_PAYLOAD_NODE_DOMAIN: &[u8] = b"server-key-signed-payload-v1";
 const MAX_SIGNED_PAYLOADS_PER_ORIGIN: usize = 3_000;
+const SIGNED_PAYLOAD_METADATA_MAGIC: &[u8; 4] = b"SKH1";
+type PayloadBodyIdentity = (Vec<u8>, [u8; 32]);
+type PayloadRank = (u64, [u8; 32], [u8; 16]);
+type PayloadRankMap = BTreeMap<PayloadBodyIdentity, PayloadRank>;
 
 /// Fixed process-local lock stripes for origin updates. Different origins can
 /// occasionally share a stripe, avoiding an unbounded per-origin registry.
@@ -96,6 +100,36 @@ pub enum KeySighting {
     Direct,
     /// Relayed by a notary.
     Notary,
+}
+
+/// One retained signed response and the observation metadata needed to select
+/// it without reconstructing or modifying its signed JSON.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedPayloadRecord {
+    /// Verbatim origin-signed response bytes.
+    pub payload: Vec<u8>,
+    /// Source of the latest direct sighting, or the original source when no
+    /// direct sighting has occurred.
+    pub sighting: KeySighting,
+    /// Timestamp of the most recent direct fetch of this exact payload.
+    pub direct_seen_ms: Option<u64>,
+    /// Maximum response validity observed for this payload.
+    pub valid_until_ts: u64,
+    /// Key bodies and retirement bounds this payload carried.
+    pub observations: Vec<SignedPayloadObservation>,
+}
+
+/// One key-body observation summarized for retained-payload selection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedPayloadObservation {
+    /// Matrix key identifier.
+    pub key_id: Vec<u8>,
+    /// SHA-256 digest of the raw public key body.
+    pub body_digest: [u8; 32],
+    /// Validity timestamp for an active listing; absent for retired listings.
+    pub valid_until_ts: Option<u64>,
+    /// Retirement timestamp for a retired listing; absent for active listings.
+    pub expired_ts: Option<u64>,
 }
 
 /// One stored signing key of an origin.
@@ -545,6 +579,24 @@ pub fn read_signed_payloads(
     store: &PackfileStorage,
     origin: &[u8],
 ) -> Result<Vec<Vec<u8>>, StorageError> {
+    let mut payloads: Vec<_> = read_signed_payload_records(store, origin)?
+        .into_iter()
+        .map(|record| record.payload)
+        .collect();
+    payloads.sort();
+    Ok(payloads)
+}
+
+/// Read retained signed responses with source, body, and retirement metadata.
+/// Legacy payload rows are returned with unknown source semantics represented
+/// as notary observations and no derived body metadata.
+///
+/// # Errors
+/// Returns an error if the collection cannot be scanned or a record is corrupt.
+pub fn read_signed_payload_records(
+    store: &PackfileStorage,
+    origin: &[u8],
+) -> Result<Vec<SignedPayloadRecord>, StorageError> {
     let collection = derive_id(SIGNED_PAYLOADS_DOMAIN, origin);
     let mut payloads = Vec::new();
     for item in store.scan_collection(&collection)? {
@@ -552,10 +604,102 @@ pub fn read_signed_payloads(
         if data.bytes.len() < 8 {
             return Err(corrupt("signed key payload"));
         }
-        payloads.push(data.bytes[8..].to_vec());
+        payloads.push(decode_signed_payload_record(&data.bytes[8..])?);
     }
-    payloads.sort();
+    payloads.sort_by(|left, right| left.payload.cmp(&right.payload));
     Ok(payloads)
+}
+
+fn decode_signed_payload_record(bytes: &[u8]) -> Result<SignedPayloadRecord, StorageError> {
+    if !bytes.starts_with(SIGNED_PAYLOAD_METADATA_MAGIC) {
+        return Ok(SignedPayloadRecord {
+            payload: bytes.to_vec(),
+            sighting: KeySighting::Notary,
+            direct_seen_ms: None,
+            valid_until_ts: 0,
+            observations: Vec::new(),
+        });
+    }
+
+    let mut cursor = PayloadMetadataCursor { bytes, offset: 4 };
+    let sighting = match cursor.u8()? {
+        0 => KeySighting::Notary,
+        1 => KeySighting::Direct,
+        _ => return Err(corrupt("signed key payload source")),
+    };
+    let direct_seen = cursor.u64()?;
+    let valid_until_ts = cursor.u64()?;
+    let observation_count = usize::from(cursor.u16()?);
+    let mut observations = Vec::with_capacity(observation_count);
+    for _ in 0..observation_count {
+        let key_id_len = usize::from(cursor.u16()?);
+        let key_id = cursor.take(key_id_len)?.to_vec();
+        let digest: [u8; 32] = cursor
+            .take(32)?
+            .try_into()
+            .map_err(|_| corrupt("signed key body digest"))?;
+        let valid_until_ts = match cursor.u64()? {
+            u64::MAX => None,
+            value => Some(value),
+        };
+        let expired_ts = match cursor.u64()? {
+            u64::MAX => None,
+            value => Some(value),
+        };
+        observations.push(SignedPayloadObservation {
+            key_id,
+            body_digest: digest,
+            valid_until_ts,
+            expired_ts,
+        });
+    }
+    Ok(SignedPayloadRecord {
+        payload: bytes[cursor.offset..].to_vec(),
+        sighting,
+        direct_seen_ms: (direct_seen != u64::MAX).then_some(direct_seen),
+        valid_until_ts,
+        observations,
+    })
+}
+
+struct PayloadMetadataCursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> PayloadMetadataCursor<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], StorageError> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| corrupt("signed key metadata"))?;
+        let bytes = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or_else(|| corrupt("signed key metadata"))?;
+        self.offset = end;
+        Ok(bytes)
+    }
+
+    fn u8(&mut self) -> Result<u8, StorageError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, StorageError> {
+        Ok(u16::from_le_bytes(
+            self.take(2)?
+                .try_into()
+                .map_err(|_| corrupt("signed key metadata"))?,
+        ))
+    }
+
+    fn u64(&mut self) -> Result<u64, StorageError> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?
+                .try_into()
+                .map_err(|_| corrupt("signed key metadata"))?,
+        ))
+    }
 }
 
 /// Stage `key` as a record of `origin`, replacing any record of the same key
@@ -1008,14 +1152,15 @@ fn load(
 fn stage_signed_payload(
     tx: &DatabaseTransaction<'_>,
     db: &Database,
-    origin: &[u8],
+    update: &KeyUpdate<'_>,
     payload: &[u8],
-    now_ms: u64,
 ) -> Result<(), StorageError> {
+    let origin = update.origin;
+    let now_ms = update.now_ms;
     let collection = derive_id(SIGNED_PAYLOADS_DOMAIN, origin);
     let (_, version) = tx.get_with_collection_version(SERVER_INFO_POOL, &collection, &[])?;
     let node = derive_id(SIGNED_PAYLOAD_NODE_DOMAIN, &key_digest(payload));
-    let mut rows = Vec::new();
+    let mut rows: Vec<(u64, [u8; 16], SignedPayloadRecord)> = Vec::new();
     for item in db.server_info().scan_collection(&collection)? {
         let (id, data) = item?;
         if data.bytes.len() < 8 {
@@ -1027,35 +1172,225 @@ fn stage_signed_payload(
                 .try_into()
                 .map_err(|_| corrupt("signed key payload timestamp"))?,
         );
-        if id == node && body != payload {
+        let record = decode_signed_payload_record(body)?;
+        if id == node && record.payload != payload {
             return Err(StorageError::Collision(
                 "signed key payload digest collision".to_owned(),
             ));
         }
-        rows.push((timestamp, id));
+        rows.push((timestamp, id, record));
     }
+
+    let incoming = SignedPayloadRecord {
+        payload: payload.to_vec(),
+        sighting: update.sighting,
+        direct_seen_ms: (update.sighting == KeySighting::Direct).then_some(now_ms),
+        valid_until_ts: update
+            .observed
+            .iter()
+            .map(|observed| observed.valid_until_ts)
+            .max()
+            .unwrap_or_default(),
+        observations: update
+            .observed
+            .iter()
+            .map(|observed| SignedPayloadObservation {
+                key_id: observed.key_id.clone(),
+                body_digest: key_digest(&observed.key),
+                valid_until_ts: observed
+                    .expired_ts
+                    .is_none()
+                    .then_some(observed.valid_until_ts),
+                expired_ts: observed.expired_ts,
+            })
+            .collect(),
+    };
+    if let Some((timestamp, _, existing)) = rows.iter_mut().find(|(_, id, _)| *id == node) {
+        merge_signed_payload_record(existing, &incoming);
+        *timestamp = now_ms;
+    } else {
+        rows.push((now_ms, node, incoming.clone()));
+    }
+
+    let mut keep = select_signed_payloads_to_keep(&rows);
+    if keep.len() > MAX_SIGNED_PAYLOADS_PER_ORIGIN {
+        let mut legacy: Vec<_> = rows
+            .iter()
+            .filter(|(_, id, record)| {
+                keep.contains(id)
+                    && record.observations.is_empty()
+                    && record.direct_seen_ms.is_none()
+            })
+            .map(|(timestamp, id, _)| (*timestamp, *id))
+            .collect();
+        legacy.sort_unstable();
+        for (_, id) in legacy {
+            if keep.len() <= MAX_SIGNED_PAYLOADS_PER_ORIGIN {
+                break;
+            }
+            keep.remove(&id);
+        }
+    }
+    if keep.len() > MAX_SIGNED_PAYLOADS_PER_ORIGIN {
+        return Err(StorageError::Internal(
+            "retained signing-key evidence exceeds the per-origin payload limit".to_owned(),
+        ));
+    }
+
     tx.expect_collection_version(SERVER_INFO_POOL, collection, version)?;
-    if !rows.iter().any(|(_, id)| *id == node) {
-        let mut bytes = Vec::with_capacity(payload.len().saturating_add(8));
-        bytes.extend_from_slice(&now_ms.to_le_bytes());
-        bytes.extend_from_slice(payload);
-        tx.put(
-            SERVER_INFO_POOL,
-            collection,
-            node,
-            &NodeData::new(Bytes::from(bytes)),
-        )?;
-        rows.push((now_ms, node));
+    for (timestamp, id, record) in rows {
+        if keep.contains(&id) {
+            if id == node {
+                let mut bytes = Vec::with_capacity(record.payload.len().saturating_add(128));
+                bytes.extend_from_slice(&timestamp.to_le_bytes());
+                bytes.extend_from_slice(&encode_signed_payload_record(&record)?);
+                tx.put(
+                    SERVER_INFO_POOL,
+                    collection,
+                    id,
+                    &NodeData::new(Bytes::from(bytes)),
+                )?;
+            }
+        } else {
+            tx.remove(SERVER_INFO_POOL, collection, id)?;
+        }
     }
-    rows.sort_unstable();
-    let remove_count = rows.len().saturating_sub(MAX_SIGNED_PAYLOADS_PER_ORIGIN);
-    let remove: Vec<_> = rows
-        .into_iter()
-        .take(remove_count)
-        .map(|(_, id)| id)
-        .collect();
-    tx.remove_many(SERVER_INFO_POOL, collection, &remove)?;
     Ok(())
+}
+
+fn select_signed_payloads_to_keep(
+    rows: &[(u64, [u8; 16], SignedPayloadRecord)],
+) -> BTreeSet<[u8; 16]> {
+    let mut keep = BTreeSet::new();
+    if let Some((_, id, _)) = rows.iter().max_by(|left, right| {
+        left.2
+            .valid_until_ts
+            .cmp(&right.2.valid_until_ts)
+            .then_with(|| key_digest(&right.2.payload).cmp(&key_digest(&left.2.payload)))
+    }) {
+        keep.insert(*id);
+    }
+    keep.extend(rows.iter().filter_map(|(_, id, record)| {
+        (record.observations.is_empty() && record.direct_seen_ms.is_none()).then_some(*id)
+    }));
+    let mut active_best = PayloadRankMap::new();
+    let mut retired_best = PayloadRankMap::new();
+    let mut direct_body_best = PayloadRankMap::new();
+    let mut newest_direct = None;
+    for (_, id, record) in rows {
+        let digest = key_digest(&record.payload);
+        if record.sighting == KeySighting::Direct
+            && newest_direct
+                .is_none_or(|(seen, _)| record.direct_seen_ms.unwrap_or_default() > seen)
+        {
+            newest_direct = Some((record.direct_seen_ms.unwrap_or_default(), *id));
+        }
+        for observation in &record.observations {
+            let identity = (observation.key_id.clone(), observation.body_digest);
+            if let Some(valid_until_ts) = observation.valid_until_ts {
+                let rank = (valid_until_ts, digest, *id);
+                keep_if_payload_rank_is_better(&mut active_best, identity.clone(), rank);
+                if record.sighting == KeySighting::Direct {
+                    keep_if_payload_rank_is_better(&mut direct_body_best, identity.clone(), rank);
+                }
+            }
+            if let Some(expired_ts) = observation.expired_ts {
+                keep_if_retirement_rank_is_better(
+                    &mut retired_best,
+                    identity,
+                    (expired_ts, digest, *id),
+                );
+            }
+        }
+    }
+    keep.extend(active_best.values().map(|(_, _, id)| *id));
+    keep.extend(retired_best.values().map(|(_, _, id)| *id));
+    keep.extend(direct_body_best.values().map(|(_, _, id)| *id));
+    if let Some((_, id)) = newest_direct {
+        keep.insert(id);
+    }
+    keep
+}
+
+fn merge_signed_payload_record(existing: &mut SignedPayloadRecord, incoming: &SignedPayloadRecord) {
+    if incoming.sighting == KeySighting::Direct {
+        existing.sighting = KeySighting::Direct;
+        existing.direct_seen_ms = Some(
+            existing
+                .direct_seen_ms
+                .unwrap_or_default()
+                .max(incoming.direct_seen_ms.unwrap_or_default()),
+        );
+    }
+    existing.valid_until_ts = existing.valid_until_ts.max(incoming.valid_until_ts);
+    for observation in &incoming.observations {
+        if let Some(old) = existing.observations.iter_mut().find(|old| {
+            old.key_id == observation.key_id
+                && old.body_digest == observation.body_digest
+                && old.expired_ts.is_some() == observation.expired_ts.is_some()
+        }) {
+            old.valid_until_ts = max_option(old.valid_until_ts, observation.valid_until_ts);
+            old.expired_ts = max_option(old.expired_ts, observation.expired_ts);
+        } else {
+            existing.observations.push(observation.clone());
+        }
+    }
+}
+
+fn keep_if_payload_rank_is_better(
+    map: &mut PayloadRankMap,
+    identity: PayloadBodyIdentity,
+    rank: PayloadRank,
+) {
+    let replace = map
+        .get(&identity)
+        .is_none_or(|current| rank.0 > current.0 || (rank.0 == current.0 && rank.1 < current.1));
+    if replace {
+        map.insert(identity, rank);
+    }
+}
+
+fn keep_if_retirement_rank_is_better(
+    map: &mut PayloadRankMap,
+    identity: PayloadBodyIdentity,
+    rank: PayloadRank,
+) {
+    let replace = map
+        .get(&identity)
+        .is_none_or(|current| rank.0 > current.0 || (rank.0 == current.0 && rank.1 < current.1));
+    if replace {
+        map.insert(identity, rank);
+    }
+}
+
+fn max_option(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+fn encode_signed_payload_record(record: &SignedPayloadRecord) -> Result<Vec<u8>, StorageError> {
+    let count = u16::try_from(record.observations.len())
+        .map_err(|_| StorageError::Internal("too many signed-key observations".to_owned()))?;
+    let mut out = Vec::with_capacity(record.payload.len().saturating_add(16));
+    out.extend_from_slice(SIGNED_PAYLOAD_METADATA_MAGIC);
+    out.push(u8::from(record.sighting == KeySighting::Direct));
+    out.extend_from_slice(&record.direct_seen_ms.unwrap_or(u64::MAX).to_le_bytes());
+    out.extend_from_slice(&record.valid_until_ts.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for observation in &record.observations {
+        let key_id_len = u16::try_from(observation.key_id.len())
+            .map_err(|_| StorageError::Internal("signing key id too long".to_owned()))?;
+        out.extend_from_slice(&key_id_len.to_le_bytes());
+        out.extend_from_slice(&observation.key_id);
+        out.extend_from_slice(&observation.body_digest);
+        out.extend_from_slice(&observation.valid_until_ts.unwrap_or(u64::MAX).to_le_bytes());
+        out.extend_from_slice(&observation.expired_ts.unwrap_or(u64::MAX).to_le_bytes());
+    }
+    out.extend_from_slice(&record.payload);
+    Ok(out)
 }
 
 fn try_update(
@@ -1165,7 +1500,7 @@ fn try_update(
         put_notary_payload(&tx, update.origin, payload)?;
     }
     if let Some(payload) = signed_payload {
-        stage_signed_payload(&tx, db, update.origin, payload, update.now_ms)?;
+        stage_signed_payload(&tx, db, update, payload)?;
     }
     tx.commit()?;
     Ok(KeyMerge {
