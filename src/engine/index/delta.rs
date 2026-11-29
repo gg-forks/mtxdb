@@ -131,6 +131,9 @@ const V1_COVERAGE_LEN: usize = 8;
 /// entry_count:u32 | entries`, each entry `collection_id:[u8;16] | version:u64`.
 const V1_VERSIONS_REVISION: u8 = 1;
 const V1_VERSIONS_FIXED_LEN: usize = 1 + 8 + 4;
+/// Widened in place when the frame count was added. The kind is undeployed and
+/// the exact-length check rejects the older 40-byte payload, so a stale log can
+/// only force a scan; it cannot be replayed with a different meaning.
 const V1_OMITTED_SHARD_BYTES_LEN: usize = 16 + 16 + 8 + 8;
 const V1_VERSION_ENTRY_LEN: usize = 16 + 8;
 /// Most entries one version table may carry. A table is a complete snapshot of a

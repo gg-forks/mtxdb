@@ -17738,3 +17738,57 @@ fn deleting_an_omitted_collection_clears_its_disk_byte_totals() {
         "the deleted collection still has disk byte totals"
     );
 }
+
+/// A deletion must save an `OmittedShardBytes` removal with both counts zero,
+/// so a delta-only reopen accepts its own log instead of falling back to a scan.
+#[test]
+fn deleting_an_omitted_collection_saves_a_clean_delta_removal() {
+    let dir = test_dir("omitted_delete_delta_reopen");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xDF; 16];
+    let other = [0x78; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    {
+        let store = open_omitted(&dir, &omitted, None);
+        store
+            .put(&other, &distinct_id(1), &omitted_value(9))
+            .unwrap();
+        store.sync_all().unwrap();
+        store
+            .put(&collection, &omitted_filler_key(1), &omitted_value(1))
+            .unwrap();
+        store
+            .put(&other, &distinct_id(2), &omitted_value(9))
+            .unwrap();
+        store.delete_collection(&collection).unwrap();
+        store.sync_all().unwrap();
+
+        let timings = store.sync_timings().expect("the delete sync timings");
+        assert_eq!(
+            timings.checkpoint,
+            Duration::ZERO,
+            "the delete should continue the delta log"
+        );
+        assert!(timings.delta_log > Duration::ZERO);
+        let base = store.delta_state.lock().base_fingerprint.unwrap();
+        let log = delta::read_delta_log(&PackfileStorage::delta_path(&dir, base)).unwrap();
+        assert!(
+            log.operations.iter().any(|operation| matches!(
+                operation,
+                DeltaOperation::OmittedShardBytes {
+                    collection_id, records, disk_bytes, ..
+                } if *collection_id == collection && *records == 0 && *disk_bytes == 0
+            )),
+            "the deletion did not emit a clean ownership removal"
+        );
+    }
+
+    let _ = fs::remove_file(dir.join("shard_collections.bin"));
+    let store = open_omitted(&dir, &omitted, None);
+    assert_eq!(
+        store.open_timings().unwrap().path,
+        OpenPath::Checkpoint,
+        "replay rejected the deletion's delta removal"
+    );
+    assert!(!store.collection_exists(&collection));
+}

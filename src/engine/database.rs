@@ -943,7 +943,8 @@ impl DatabaseTransaction<'_> {
     /// Describe an apply failure in terms of *this* stage's durability, which
     /// need not match whichever queued stage failed during recovery. A caller
     /// must not re-stage a published stage; recovery owns the remaining work.
-    /// An unpublished stage was never made visible, so its changes are gone.
+    /// An unpublished stage has written nothing yet and remains active, so a
+    /// later commit may still publish it.
     fn published_apply_failure(&self, error: &StorageError) -> StorageError {
         if self.stage.published_receipt().is_some() {
             StorageError::Internal(format!(
@@ -1108,6 +1109,7 @@ impl Database {
                 .last()
                 .map_or(scan.base_lsn.saturating_sub(1), |group| group.last_lsn)
         });
+        refuse_wal_below_pack_coverage(seed_lsn, wal_ceiling_lsn)?;
         let cache_budget = config
             .cache_bytes
             .map(|bytes| Arc::new(crate::cache::CacheBudget::new(bytes)));
@@ -1525,6 +1527,25 @@ impl Database {
 
 /// Replay recovered groups into the opened pool, then rebuild a derived run
 /// collection from the packs if the pre-replay inspection required it.
+/// Refuse an existing WAL segment whose newest LSN is below the coverage the
+/// packs already hold. Allocating above it would reuse positions that packs
+/// cover, so a later replay could discard a real mutation.
+fn refuse_wal_below_pack_coverage(
+    seed_lsn: u64,
+    wal_ceiling_lsn: Option<u64>,
+) -> Result<(), StorageError> {
+    let required = seed_lsn.saturating_sub(1);
+    if let Some(ceiling) = wal_ceiling_lsn.filter(|ceiling| *ceiling < required) {
+        return Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "shared WAL ends at LSN {ceiling}, below the persisted pool coverage {required}; refusing to reuse an LSN already covered by packs"
+            ),
+        )));
+    }
+    Ok(())
+}
+
 fn finish_open_pool(
     store: &PackfileStorage,
     coordinator: &Arc<JournalCoordinator>,

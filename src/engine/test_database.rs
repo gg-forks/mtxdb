@@ -3224,6 +3224,42 @@ fn open_uses_default_pool_policies_enabling_compression() {
 }
 
 #[test]
+fn existing_wal_behind_pack_coverage_fails_before_reusing_lsns() {
+    let root = test_root("wal_behind_pack_coverage");
+    let old_wal;
+    {
+        let db = Database::open(root.clone()).unwrap();
+        let wal_path = db.layout().shared_wal_path();
+        old_wal = std::fs::read(&wal_path).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, [0xC1; 16], node(1), &data(b"durable!"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+        assert!(
+            PackfileStorage::read_journal_lsn(&db.layout().pool_path(ShardType::State)) > 0,
+            "sync must persist pack coverage beyond the saved empty WAL image"
+        );
+    }
+
+    // Model a valid but stale/replaced shared log: packs retain the committed
+    // frame and its coverage, while the existing WAL has no group at that LSN.
+    std::fs::write(root.join("wal.bin"), old_wal).unwrap();
+    let error = match Database::open(root.clone()) {
+        Ok(db) => {
+            drop(db);
+            panic!("an existing WAL behind persisted pack coverage must fail closed");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("shared WAL ends at LSN"),
+        "unexpected open error: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn open_with_policies_applies_per_pool_settings() {
     let root = test_root("explicit_policies");
     let mut policies = super::PoolPolicies::default();
@@ -7220,7 +7256,20 @@ fn an_unpublished_retry_reports_that_nothing_was_written() {
     );
     assert!(
         pool.get(&collection, &node(2)).unwrap().is_none(),
-        "the unpublished stage's write must not appear"
+        "recovery of the published stage must not publish the second stage"
+    );
+
+    // The second stage is still active and nothing of it was written, so a
+    // retry is free to publish it once the older failure is gone.
+    unpublished.commit().unwrap();
+    assert_eq!(
+        db.pool(ShardType::State)
+            .get(&collection, &node(2))
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"discard!"
     );
     pool.sync_all().unwrap();
     drop(db);

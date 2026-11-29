@@ -49,14 +49,14 @@ use crate::packfile::PackId;
 
 /// Magic identifying the persisted-index checkpoint format.
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"MTXI0002";
-/// Current v4 wire version (see [`CheckpointHeader::version`]).
+/// Current v3 wire version (see [`CheckpointHeader::version`]).
 ///
 /// This is a hard-cutover format; a mismatched version causes the checkpoint
-/// to be rebuilt rather than decoded through a different layout. Version 4
-/// carries a frame count beside each omitted shard's physical bytes;
-/// a version 3 checkpoint (which recorded only bytes) is rejected and rebuilt
-/// from the packs instead of being read through the wider entry.
-pub const CHECKPOINT_VERSION: u32 = 4;
+/// to be rebuilt rather than decoded through a different layout. Version 3
+/// introduced the omitted-shard inventory, whose 48-byte entry carries a frame
+/// count beside each shard's physical bytes. No store has run that layout yet,
+/// so the entry changed in place rather than taking another version.
+pub const CHECKPOINT_VERSION: u32 = 3;
 /// File name of the persisted index checkpoint inside a store's base dir.
 pub const INDEX_CHECKPOINT_FILE: &str = "index.checkpoint";
 
@@ -104,7 +104,7 @@ static CHECKPOINT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// A checkpoint read off disk, validated enough to trust for index rebuild.
 #[derive(Debug)]
 pub struct LoadedCheckpoint {
-    /// Wire-format version; only version 4 checkpoints are accepted.
+    /// Wire-format version; only version 3 checkpoints are accepted.
     pub version: u32,
     /// The pack-fingerprint the checkpoint was written against.
     pub fingerprint: u64,
@@ -536,7 +536,7 @@ fn write_checkpoint_sections(
     Ok(())
 }
 
-/// Write an MTXI0002/v4 checkpoint atomically from validated bucket snapshots.
+/// Write an MTXI0002/v3 checkpoint atomically from validated bucket snapshots.
 ///
 /// The snapshots and their pack fingerprint must describe the same captured
 /// storage state. Each collection's generation is stored in the directory for
