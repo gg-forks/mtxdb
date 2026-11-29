@@ -1149,8 +1149,8 @@ fn export_envelope_carries_exact_bytes_and_frame_metadata() {
         content_digest: Some([0x44u8; 32]),
         digest_algorithm: DigestAlgorithm::Blake3,
         role: Some(b"event".to_vec()),
-        last_write_lsn: None,
-        removed: false,
+        last_write_lsn: Some(99),
+        removed: true,
         unknown: vec![(0x7f, vec![0xDE, 0xAD])],
     };
     // Deliberately non-canonical JSON (spaces) so a reserialized payload
@@ -1198,6 +1198,16 @@ fn export_envelope_carries_exact_bytes_and_frame_metadata() {
     let role = meta.get("role").expect("role object");
     assert_eq!(json_str(role, "encoding").as_deref(), Some("utf8"));
     assert_eq!(json_str(role, "value").as_deref(), Some("event"));
+    assert_eq!(
+        meta.get("last_write_lsn")
+            .map(OwnedValue::encode)
+            .as_deref(),
+        Some("99")
+    );
+    assert_eq!(
+        meta.get("removed").map(OwnedValue::encode).as_deref(),
+        Some("true")
+    );
     let unknown = meta.get("unknown").expect("unknown array");
     assert_eq!(
         unknown.encode(),
@@ -1207,15 +1217,18 @@ fn export_envelope_carries_exact_bytes_and_frame_metadata() {
 
 #[test]
 fn get_and_scan_share_the_frame_metadata_header_text() {
-    let mut metadata = mtxdb::packfile::FrameMetadata {
+    let metadata = mtxdb::packfile::FrameMetadata {
         logical_id: Some([0x33u8; 32]),
         content_digest: Some([0x44u8; 32]),
+        role: Some(b"event".to_vec()),
+        last_write_lsn: Some(42),
+        removed: true,
+        unknown: vec![(0x7f, vec![0xDE, 0xAD])],
         ..mtxdb::packfile::FrameMetadata::default()
     };
-    metadata.role = Some(b"event".to_vec());
     assert_eq!(
         frame_metadata_header_text(Some(&metadata)),
-        "[header] frame metadata: logical_id: 0x3333333333333333333333333333333333333333333333333333333333333333, digest: 0x4444444444444444444444444444444444444444444444444444444444444444, role: event"
+        "[header] frame metadata: logical_id: 0x3333333333333333333333333333333333333333333333333333333333333333, digest: 0x4444444444444444444444444444444444444444444444444444444444444444, role: event, last_write_lsn: 42, removed, unknown tags: 0x7f"
     );
 
     // A frame that carries a metadata block this build does not interpret

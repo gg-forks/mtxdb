@@ -9201,6 +9201,21 @@ fn frame_metadata_details(metadata: &mtxdb::packfile::FrameMetadata) -> Option<S
     if let Some(role) = &metadata.role {
         details.push(format!("role: {}", String::from_utf8_lossy(role)));
     }
+    if let Some(lsn) = metadata.last_write_lsn {
+        details.push(format!("last_write_lsn: {lsn}"));
+    }
+    if metadata.removed {
+        details.push("removed".to_owned());
+    }
+    if !metadata.unknown.is_empty() {
+        let tags = metadata
+            .unknown
+            .iter()
+            .map(|(tag, _)| format!("0x{tag:02x}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        details.push(format!("unknown tags: {tags}"));
+    }
     (!details.is_empty()).then(|| details.join(", "))
 }
 
@@ -10635,6 +10650,12 @@ fn render_frame_metadata(metadata: &mtxdb::packfile::FrameMetadata) -> String {
                 ("value", json_string(&value)),
             ]),
         ));
+    }
+    if let Some(lsn) = metadata.last_write_lsn {
+        fields.push(("last_write_lsn", lsn.to_string()));
+    }
+    if metadata.removed {
+        fields.push(("removed", "true".to_owned()));
     }
     if !metadata.unknown.is_empty() {
         let encoded: Vec<String> = metadata
