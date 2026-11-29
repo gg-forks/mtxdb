@@ -7326,9 +7326,9 @@ impl PackfileStorage {
         result
     }
 
-    /// Fsync the attached journal through the LSN it has committed so far.
-    /// Called before a forced checkpoint records that watermark.
-    fn sync_journal_through_committed(&self) -> Result<(), StorageError> {
+    /// Fsync the attached journal through its current published LSN.
+    /// Called before a forced checkpoint records the resulting watermark.
+    fn sync_journal_through_published(&self) -> Result<(), StorageError> {
         if let Some(journal) = self.journal() {
             let target = journal.capture_sync_target();
             journal.sync_through(target).map_err(StorageError::Io)?;
@@ -7346,7 +7346,7 @@ impl PackfileStorage {
     /// production callers normally rely on `sync_all`.
     ///
     /// This hook is for reload-path testing. It fsyncs dirty shard frames and,
-    /// when a journal is attached, the journal's committed prefix before taking
+    /// when a journal is attached, the journal's published prefix before taking
     /// `index_persist_lock`
     /// (so the fsync never runs under the lock a concurrent sync holds across
     /// its own checkpoint — the same order as the normal sync path,
@@ -7381,7 +7381,7 @@ impl PackfileStorage {
         // The checkpoint records the journal's committed watermark. Make that
         // prefix durable first, or a crash after this call could leave the
         // checkpoint claiming an LSN the WAL no longer holds.
-        self.sync_journal_through_committed()?;
+        self.sync_journal_through_published()?;
         let _persist_guard = self.index_persist_lock.lock();
         let wrote = self.persist_index_checkpoint()?;
         // A forced rewrite is a full checkpoint like a sync's, but it never
@@ -7422,7 +7422,7 @@ impl PackfileStorage {
             return self.force_index_checkpoint();
         }
         self.shards.sync_dirty().map_err(StorageError::Io)?;
-        self.sync_journal_through_committed()?;
+        self.sync_journal_through_published()?;
         // Serialize with this pool's own syncs, and never start a second tail:
         // it would rotate the epoch again and race the first on the checkpoint
         // file. A tail already running is what remediation wanted; its coverage
