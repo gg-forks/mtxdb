@@ -819,18 +819,6 @@ impl PackfileStorage {
             self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        let bindings: Vec<_> = self.run_bindings.read().values().cloned().collect();
-        for binding in &bindings {
-            if binding.reload_read_only().is_err() {
-                self.read_reload_failures.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-        }
-        let read_covered = self
-            .run_coverage_limit()
-            .map_or(checkpoint_covered, |run_covered| {
-                checkpoint_covered.min(run_covered)
-            });
         {
             let mut tables = self.index_tables.write();
             tables.collections = scan_out.collections;
@@ -841,7 +829,8 @@ impl PackfileStorage {
         // Bind coverage to the checkpoint actually loaded, not to a
         // separately-read `journal.lsn` that a concurrent checkpoint may
         // already have advanced past this index.
-        self.read_covered_lsn.store(read_covered, Ordering::Release);
+        self.read_covered_lsn
+            .store(checkpoint_covered, Ordering::Release);
         // The checkpoint reload replaced this handle's index with the
         // checkpoint image, so its materialized watermark must advance with
         // the coverage. Otherwise read snapshots clamp the freshly reloaded

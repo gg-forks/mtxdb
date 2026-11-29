@@ -2720,30 +2720,6 @@ impl PackfileStorage {
         Ok(floor)
     }
 
-    /// Attach an existing run collection to a read-only pool handle.
-    ///
-    /// The read boundary is lowered to the run manifest's coverage before
-    /// journal reads are enabled, so the worker never skips WAL entries that
-    /// are absent from this run snapshot.
-    pub(crate) fn attach_read_only_run_collection(
-        &self,
-        config: RunCollectionConfig,
-    ) -> Result<(), StorageError> {
-        if self.collections_read().contains_key(&config.collection_id) {
-            return Err(StorageError::Unsupported(format!(
-                "collection {:?} has pack frames; refusing to attach it as run-backed",
-                config.collection_id
-            )));
-        }
-        let binding = RunBinding::open_read_only(&self.base_dir, config)?;
-        let covered = binding.covered_lsn();
-        self.read_covered_lsn.fetch_min(covered, Ordering::AcqRel);
-        self.run_bindings
-            .write()
-            .insert(config.collection_id, Arc::new(binding));
-        Ok(())
-    }
-
     /// Refuse an open that has run directories but no configured collection.
     pub(crate) fn refuse_unconfigured_runs(&self) -> Result<(), StorageError> {
         runs::refuse_unconfigured(&self.base_dir)
