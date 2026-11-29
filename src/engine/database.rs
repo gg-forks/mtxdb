@@ -153,6 +153,14 @@ pub struct Database {
     /// test can run a sync while a group is still marked unmaterialized.
     #[cfg(test)]
     materialize_pause_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only pause immediately after WAL publication, before the group
+    /// waits for its materialization turn.
+    #[cfg(test)]
+    post_publish_hook: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only one-shot materialization fault used to leave a published
+    /// stage queued for the next commit's recovery pass.
+    #[cfg(test)]
+    materialize_failure_hook: parking_lot::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// Held for the lifetime of the handle: one writer per database root.
     _lock: SharedWalLock,
 }
@@ -829,12 +837,26 @@ impl DatabaseTransaction<'_> {
                 &self.stage.expectations(),
                 &self.stage.record_expectations(),
             )?;
+            // Drain older published work before allocating a newer journal
+            // position. Holding this lifecycle lock through publication keeps
+            // a later commit from publishing while recovery is incomplete.
+            let started = Instant::now();
+            let _recovery_lifecycle = self.database.recovery_lifecycle.lock();
+            self.database
+                .commit_phases
+                .register_wait
+                .add(started.elapsed());
+            self.database.recover_pending_transactions_locked()?;
             let started = Instant::now();
             let published = self.database.publish_transaction(&self.stage);
             self.database.commit_phases.publish.add(started.elapsed());
             if let Err(error) = published {
                 drop(overlay.take());
                 return Err(stale_read_from_publish(error));
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.database.post_publish_hook.lock().clone() {
+                hook();
             }
             let Some(receipt) = self.stage.published_receipt() else {
                 // An empty transaction has no journal group to recover. The
@@ -851,12 +873,6 @@ impl DatabaseTransaction<'_> {
             };
             // Keep recovery from removing a duplicate queue entry between
             // registration and transferring ownership of this overlay.
-            let started = Instant::now();
-            let _recovery_lifecycle = self.database.recovery_lifecycle.lock();
-            self.database
-                .commit_phases
-                .register_wait
-                .add(started.elapsed());
             self.database.register_new_recovery_stage(
                 Arc::clone(&self.stage),
                 receipt,
@@ -868,6 +884,12 @@ impl DatabaseTransaction<'_> {
                 .begin_materialization()
                 .map_err(StorageError::Io)?;
         }
+        self.materialize_published()?;
+        Ok(())
+    }
+
+    /// Apply a published stage, waiting for its turn behind older queued work.
+    fn materialize_published(&self) -> Result<(), StorageError> {
         if matches!(
             self.stage.state(),
             TxnStageState::JournalPublished | TxnStageState::Materializing
@@ -898,6 +920,21 @@ impl DatabaseTransaction<'_> {
                 hook();
             }
             let started = Instant::now();
+            #[cfg(test)]
+            let materialized = if self
+                .database
+                .materialize_failure_hook
+                .lock()
+                .clone()
+                .is_some_and(|hook| hook())
+            {
+                Err(StorageError::WouldBlock(
+                    "test injected a transient materialization failure".to_owned(),
+                ))
+            } else {
+                self.database.materialize_transaction(&self.stage)
+            };
+            #[cfg(not(test))]
             let materialized = self.database.materialize_transaction(&self.stage);
             self.database
                 .commit_phases
@@ -1127,6 +1164,10 @@ impl Database {
             commit_phases: CommitPhases::default(),
             #[cfg(test)]
             materialize_pause_hook: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            post_publish_hook: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            materialize_failure_hook: parking_lot::Mutex::new(None),
             _lock: lock,
         })
     }
@@ -1352,12 +1393,20 @@ impl Database {
     /// queued and its overlay remains active for a later retry.
     pub fn recover_pending_transactions(&self) -> Result<(), StorageError> {
         let _recovery_lifecycle = self.recovery_lifecycle.lock();
-        let stages = self
+        self.recover_pending_transactions_locked()
+    }
+
+    /// Drain pending groups while `recovery_lifecycle` is held. New commits
+    /// call this before publishing, so an older failed apply cannot be
+    /// overtaken by a newer pack append.
+    fn recover_pending_transactions_locked(&self) -> Result<(), StorageError> {
+        let mut stages = self
             .recovery_queue
             .lock()
             .iter()
             .map(|item| (item.receipt, Arc::clone(&item.stage)))
             .collect::<Vec<_>>();
+        stages.sort_unstable_by_key(|(receipt, _)| receipt.first_lsn);
         for (receipt, stage) in stages {
             debug_assert_eq!(
                 stage.published_receipt(),

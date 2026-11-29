@@ -6696,3 +6696,270 @@ fn reopen_refuses_to_replace_authoritative_runs_without_pack_backing() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Install a one-shot pause on the next commit's return from publication.
+/// Returns the release sender and the entered receiver.
+fn install_post_publish_pause(
+    db: &Database,
+) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let pause_once = Arc::new(AtomicBool::new(true));
+    *db.post_publish_hook.lock() = Some(Arc::new(move || {
+        if pause_once.swap(false, Ordering::AcqRel) {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+    }));
+    (release_tx, entered_rx)
+}
+
+/// Pause a lower-LSN collection delete and let a later put try to overtake it.
+/// Returns the put's record version.
+fn race_delete_put_after_publication(
+    db: &Arc<Database>,
+    collection: [u8; 16],
+    key: NodeId,
+    winning_lsn: u64,
+) -> u64 {
+    use std::sync::mpsc;
+
+    // A lower-LSN collection delete must not physically follow and hide a
+    // later put. This uses the same post-publication pause to force the race.
+    let (delete_release_tx, delete_entered_rx) = install_post_publish_pause(db);
+    let delete_db = Arc::clone(db);
+    let delete_handle = std::thread::spawn(move || {
+        let txn = delete_db.begin_transaction();
+        txn.delete_collection(ShardType::State, collection).unwrap();
+        txn.commit().unwrap();
+    });
+    delete_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the delete must publish before it pauses");
+    let put_db = Arc::clone(db);
+    let (put_started_tx, put_started_rx) = mpsc::channel();
+    let (put_done_tx, put_done_rx) = mpsc::channel();
+    let put_handle = std::thread::spawn(move || {
+        let txn = put_db.begin_transaction();
+        txn.put(ShardType::State, collection, node(2), &data(b"post_del"))
+            .unwrap();
+        put_started_tx.send(()).unwrap();
+        put_done_tx.send(txn.commit()).unwrap();
+    });
+    put_started_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the later put must be staged");
+    let put_finished_early = put_done_rx
+        .recv_timeout(std::time::Duration::from_millis(200))
+        .is_ok();
+    delete_release_tx.send(()).unwrap();
+    delete_handle.join().unwrap();
+    if !put_finished_early {
+        put_done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the later put must finish after the delete")
+            .unwrap();
+    }
+    put_handle.join().unwrap();
+    *db.post_publish_hook.lock() = None;
+    assert!(
+        !put_finished_early,
+        "a later put must not publish while an earlier delete is paused"
+    );
+
+    let pool = db.pool(ShardType::State);
+    assert!(pool.get(&collection, &key).unwrap().is_none());
+    assert_eq!(
+        pool.get(&collection, &node(2))
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"post_del"
+    );
+    let later_lsn = pool
+        .get_with_record_versions(&collection, &[node(2)])
+        .unwrap()
+        .1[0];
+    assert!(later_lsn > winning_lsn);
+    pool.sync_all().unwrap();
+    later_lsn
+}
+
+/// Journal order, not materialization arrival, must decide the live value.
+#[test]
+fn a_later_commit_cannot_apply_before_an_earlier_published_one() {
+    use std::sync::mpsc;
+
+    let root = test_root("commit_apply_order");
+    let collection = [0x55; 16];
+    let key = node(1);
+    let policies = run_collection_policies(collection);
+    let db = Arc::new(Database::open_with_policies(root.clone(), policies).unwrap());
+    let (release_tx, entered_rx) = install_post_publish_pause(&db);
+
+    let first = Arc::clone(&db);
+    let first_handle = std::thread::spawn(move || {
+        let txn = first.begin_transaction();
+        txn.put(ShardType::State, collection, key, &data(b"first!!!"))
+            .unwrap();
+        txn.commit().unwrap();
+    });
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the first commit must reach the ordering pause");
+
+    // The first group is published and registered but not yet applied. A later
+    // commit must not be allowed to apply before it.
+    let second = Arc::clone(&db);
+    let (second_started_tx, second_started_rx) = mpsc::channel();
+    let (second_done_tx, second_done_rx) = mpsc::channel();
+    let second_handle = std::thread::spawn(move || {
+        let txn = second.begin_transaction();
+        txn.put(ShardType::State, collection, key, &data(b"second!!"))
+            .unwrap();
+        second_started_tx.send(()).unwrap();
+        second_done_tx.send(txn.commit()).unwrap();
+    });
+    second_started_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the second commit must start");
+    let second_finished_early = second_done_rx
+        .recv_timeout(std::time::Duration::from_millis(200))
+        .is_ok();
+    release_tx.send(()).unwrap();
+    first_handle.join().unwrap();
+    if !second_finished_early {
+        second_done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the later commit must finish after the first is released")
+            .unwrap();
+    }
+    second_handle.join().unwrap();
+    *db.post_publish_hook.lock() = None;
+    assert!(
+        !second_finished_early,
+        "a later journal group must not materialize ahead of the earlier group"
+    );
+    db.pool(ShardType::State).sync_all().unwrap();
+
+    let live = db
+        .pool(ShardType::State)
+        .get(&collection, &key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        live.bytes.as_ref(),
+        b"second!!",
+        "the later journal entry must be the live value"
+    );
+    let winning_lsn = db
+        .pool(ShardType::State)
+        .get_with_record_versions(&collection, &[key])
+        .unwrap()
+        .1[0];
+
+    // Persist and rebuild now, before the collection-delete case can hide a
+    // wrong winner from the first two writes.
+    db.pool(ShardType::State).sync_all().unwrap();
+    let first_run_dir = run_dir_for(&root, collection);
+    drop(db);
+    std::fs::remove_dir_all(&first_run_dir).unwrap();
+    let db = Arc::new(Database::open_with_policies(root.clone(), policies).unwrap());
+    assert_eq!(
+        db.pool(ShardType::State)
+            .get(&collection, &key)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"second!!",
+        "the pack rebuild must preserve the higher-LSN overwrite"
+    );
+
+    let later_lsn = race_delete_put_after_publication(&db, collection, key, winning_lsn);
+    assert!(later_lsn > winning_lsn);
+
+    let run_dir = run_dir_for(&root, collection);
+    drop(db);
+    // Force the next open to rebuild its derived run from authoritative packs.
+    std::fs::remove_dir_all(&run_dir).unwrap();
+    let reopened = Database::open_with_policies(root.clone(), policies).unwrap();
+    let reopened_pool = reopened.pool(ShardType::State);
+    assert!(reopened_pool.get(&collection, &key).unwrap().is_none());
+    assert_eq!(
+        reopened_pool
+            .get(&collection, &node(2))
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"post_del"
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_new_commit_recovers_an_earlier_failed_group_before_publishing() {
+    use crate::storage::StorageError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = test_root("failed_commit_apply_order");
+    let collection = [0x56; 16];
+    let key = node(1);
+    let policies = run_collection_policies(collection);
+    let db = Arc::new(Database::open_with_policies(root.clone(), policies).unwrap());
+    let fail_once = Arc::new(AtomicBool::new(true));
+    *db.materialize_failure_hook.lock() =
+        Some(Arc::new(move || fail_once.swap(false, Ordering::AcqRel)));
+
+    let first = Arc::clone(&db);
+    let first = std::thread::spawn(move || {
+        let txn = first.begin_transaction();
+        txn.put(ShardType::State, collection, key, &data(b"first!!!"))
+            .unwrap();
+        txn.commit()
+    });
+    assert!(matches!(
+        first.join().unwrap(),
+        Err(StorageError::Internal(_))
+    ));
+    assert!(
+        db.coordinator().unmaterialized_floor() < u64::MAX,
+        "the failed publication must remain queued and hold the materialization floor"
+    );
+
+    let txn = db.begin_transaction();
+    txn.put(ShardType::State, collection, key, &data(b"second!!"))
+        .unwrap();
+    txn.commit().unwrap();
+    *db.materialize_failure_hook.lock() = None;
+    db.pool(ShardType::State).sync_all().unwrap();
+    let live = db
+        .pool(ShardType::State)
+        .get(&collection, &key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.bytes.as_ref(), b"second!!");
+
+    let run_dir = run_dir_for(&root, collection);
+    drop(db);
+    std::fs::remove_dir_all(&run_dir).unwrap();
+    let reopened = Database::open_with_policies(root.clone(), policies).unwrap();
+    let rebuilt = reopened
+        .pool(ShardType::State)
+        .get(&collection, &key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rebuilt.bytes.as_ref(),
+        b"second!!",
+        "recovery must apply the older queued group before the newer commit"
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}
