@@ -1339,12 +1339,16 @@ fn force_index_checkpoint_rewrites_with_and_without_pending_delta() {
         !dir.join("journal.required").exists(),
         "a standalone journal must not mark the pool as requiring a shared WAL"
     );
-    store.sync_all().unwrap();
+    let journal = store.journal().expect("journal enabled");
+    let target = journal.published_lsn();
+    assert!(target > journal.committed_lsn());
+    store.force_index_checkpoint().unwrap();
+    assert!(journal.committed_lsn() >= target);
 
     // Empty delta log: no further mutations yet. A normal sync would be a
     // no-op; forcing still writes a checkpoint at the current coverage.
-    store.force_index_checkpoint().unwrap();
     let empty = crate::index::checkpoint::read_checkpoint(&checkpoint_path).unwrap();
+    assert_eq!(empty.covered_lsn, target);
 
     // Non-empty delta: the put commits a journal group, and sync_all takes
     // the delta fast path, which does not advance checkpoint coverage.
