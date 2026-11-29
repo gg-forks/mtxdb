@@ -131,7 +131,7 @@ const V1_COVERAGE_LEN: usize = 8;
 /// entry_count:u32 | entries`, each entry `collection_id:[u8;16] | version:u64`.
 const V1_VERSIONS_REVISION: u8 = 1;
 const V1_VERSIONS_FIXED_LEN: usize = 1 + 8 + 4;
-const V1_OMITTED_SHARD_BYTES_LEN: usize = 16 + 16 + 8;
+const V1_OMITTED_SHARD_BYTES_LEN: usize = 16 + 16 + 8 + 8;
 const V1_VERSION_ENTRY_LEN: usize = 16 + 8;
 /// Most entries one version table may carry. A table is a complete snapshot of a
 /// pool's collection versions, so this bounds a pool's collection count for
@@ -196,13 +196,15 @@ pub enum DeltaOperation {
         /// `(collection_id, logical_version)`, strictly ascending by id.
         entries: Vec<([u8; 16], u64)>,
     },
-    /// Replace one omitted collection's byte total for a pack in the
-    /// checkpoint ownership inventory. Zero removes the pair.
+    /// Replace one omitted collection's ownership entry for a pack in the
+    /// checkpoint inventory. A zero record count removes the pair.
     OmittedShardBytes {
         /// Omitted collection.
         collection_id: [u8; 16],
         /// Pack shard containing its physical frames.
         pack_id: PackId,
+        /// Current frame count, or zero to remove the pair.
+        records: u64,
         /// Current physical bytes, or zero to remove the pair.
         disk_bytes: u64,
     },
@@ -283,11 +285,13 @@ pub fn encode_frame(operation: &DeltaOperation) -> io::Result<Vec<u8>> {
         DeltaOperation::OmittedShardBytes {
             collection_id,
             pack_id,
+            records,
             disk_bytes,
         } => {
             let mut payload = Vec::with_capacity(V1_OMITTED_SHARD_BYTES_LEN);
             payload.extend_from_slice(collection_id);
             payload.extend_from_slice(&pack_id.0);
+            payload.extend_from_slice(&records.to_le_bytes());
             payload.extend_from_slice(&disk_bytes.to_le_bytes());
             (V1_OMITTED_SHARD_BYTES, payload)
         }
@@ -379,7 +383,8 @@ pub fn decode_frame(bytes: &[u8]) -> Option<(DeltaOperation, usize)> {
             DeltaOperation::OmittedShardBytes {
                 collection_id: payload.get(..16)?.try_into().ok()?,
                 pack_id: PackId(payload.get(16..32)?.try_into().ok()?),
-                disk_bytes: u64::from_le_bytes(payload.get(32..40)?.try_into().ok()?),
+                records: u64::from_le_bytes(payload.get(32..40)?.try_into().ok()?),
+                disk_bytes: u64::from_le_bytes(payload.get(40..48)?.try_into().ok()?),
             }
         }
         _ => return None,

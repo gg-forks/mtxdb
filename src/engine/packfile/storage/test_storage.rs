@@ -17602,3 +17602,96 @@ fn a_pool_that_already_holds_data_needs_a_migration_before_omission() {
         "the error asks for a migration: {error}"
     );
 }
+
+/// The checkpoint's omitted inventory must carry the exact frame count, not a
+/// placeholder of one per pack, and must agree with a from-scratch pack scan.
+#[test]
+fn checkpoint_restores_exact_omitted_record_counts() {
+    let dir = test_dir("omitted_exact_counts");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let collection = [0xDD; 16];
+    let other = [0x76; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    {
+        let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+        store
+            .put(&other, &distinct_id(1), &omitted_value(9))
+            .unwrap();
+        for n in 0..300 {
+            store
+                .put(&collection, &omitted_filler_key(n), &omitted_value(7))
+                .unwrap();
+        }
+        store.sync_all().unwrap();
+        // Rotate more writes through the delta path.
+        for n in 300..305 {
+            store
+                .put(&collection, &omitted_filler_key(n), &omitted_value(7))
+                .unwrap();
+        }
+        store.sync_all().unwrap();
+        assert!(store.shards.all_shards().len() >= 2);
+    }
+    let _ = fs::remove_file(dir.join("shard_collections.bin"));
+
+    let checkpoint_counts = {
+        let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+        assert_eq!(store.open_timings().unwrap().path, OpenPath::Checkpoint);
+        store.persist_shard_collections().unwrap();
+        let counts = PackageCounts::read(&dir);
+        assert_eq!(
+            counts.for_collection(&collection),
+            305,
+            "checkpoint replay replaced the real count with one per pack"
+        );
+        counts
+    };
+
+    // Force the next open through a full pack scan and compare its counts.
+    // Drop the sidecar too, or the scan would be gated through the very counts
+    // it is meant to verify.
+    let _ = fs::remove_file(dir.join("shard_collections.bin"));
+    let _ = fs::remove_file(PackfileStorage::index_checkpoint_path(&dir));
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "index.delta" || name.starts_with("index.delta."))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let store = open_omitted(&dir, &omitted, Some(16 * 1024));
+    assert_eq!(store.open_timings().unwrap().path, OpenPath::FullScan);
+    store.persist_shard_collections().unwrap();
+    let scanned = PackageCounts::read(&dir);
+    assert_eq!(
+        scanned.for_collection(&collection),
+        checkpoint_counts.for_collection(&collection),
+        "checkpoint counts disagree with the full pack scan"
+    );
+    assert_eq!(
+        scanned.for_collection(&other),
+        checkpoint_counts.for_collection(&other)
+    );
+}
+
+/// Per-collection frame counts from the persisted shard directory.
+struct PackageCounts(std::collections::HashMap<[u8; 16], u64>);
+
+impl PackageCounts {
+    fn read(dir: &std::path::Path) -> Self {
+        let directory = read_persisted_shard_collections(dir).expect("a persisted shard directory");
+        let mut counts = std::collections::HashMap::new();
+        for record in directory.records {
+            let count = counts.entry(record.collection_id).or_insert(0_u64);
+            *count = count.saturating_add(record.count);
+        }
+        Self(counts)
+    }
+
+    fn for_collection(&self, collection: &[u8; 16]) -> u64 {
+        self.0.get(collection).copied().unwrap_or(0)
+    }
+}

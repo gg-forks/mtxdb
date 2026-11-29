@@ -6032,9 +6032,10 @@ fn format_delta_operation(operation: &mtxdb::index::delta::DeltaOperation) -> St
         DeltaOperation::OmittedShardBytes {
             collection_id,
             pack_id,
+            records,
             disk_bytes,
         } => format!(
-            "kind=omitted_shard_bytes collection=0x{} pack_id={pack_id} disk_bytes={disk_bytes}",
+            "kind=omitted_shard_bytes collection=0x{} pack_id={pack_id} records={records} disk_bytes={disk_bytes}",
             hex::encode(collection_id)
         ),
         DeltaOperation::Redo(record) => {

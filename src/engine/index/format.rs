@@ -83,10 +83,11 @@ pub struct CheckpointHeader {
     /// combined. Verified
     /// once, in full, at read time.
     pub content_crc32: u32,
-    /// In v3, byte length of the sorted omitted-collection ID section.
-    pub homes_bytes: u64,
-    /// In v3, byte length of the sorted omitted-shard inventory section.
-    pub tails_bytes: u64,
+    /// Byte length of the sorted omitted-collection ID section (v4).
+    pub omitted_covered_bytes: u64,
+    /// Byte length of the sorted omitted-shard inventory section (v4). Each
+    /// entry is 48 bytes: collection id, pack id, record count, physical bytes.
+    pub omitted_shard_bytes: u64,
     /// Journal LSN whose mutations this checkpoint's index snapshot already
     /// incorporates. Written atomically with the checkpoint, so a reader can
     /// bind its overlay coverage to exactly the index it loaded rather than to
@@ -121,8 +122,8 @@ impl CheckpointHeader {
         bytes[24..32].copy_from_slice(&self.slots_bytes.to_le_bytes());
         bytes[32..40].copy_from_slice(&self.pack_fingerprint.to_le_bytes());
         bytes[40..44].copy_from_slice(&self.content_crc32.to_le_bytes());
-        bytes[44..52].copy_from_slice(&self.homes_bytes.to_le_bytes());
-        bytes[52..60].copy_from_slice(&self.tails_bytes.to_le_bytes());
+        bytes[44..52].copy_from_slice(&self.omitted_covered_bytes.to_le_bytes());
+        bytes[52..60].copy_from_slice(&self.omitted_shard_bytes.to_le_bytes());
         bytes[60..68].copy_from_slice(&self.covered_lsn.to_le_bytes());
         bytes[68..72].copy_from_slice(&self.pack_table_count.to_le_bytes());
         bytes[72..80].copy_from_slice(&self.pack_table_bytes.to_le_bytes());
@@ -147,8 +148,8 @@ impl CheckpointHeader {
             slots_bytes: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
             pack_fingerprint: u64::from_le_bytes(bytes[32..40].try_into().ok()?),
             content_crc32: u32::from_le_bytes(bytes[40..44].try_into().ok()?),
-            homes_bytes: u64::from_le_bytes(bytes[44..52].try_into().ok()?),
-            tails_bytes: u64::from_le_bytes(bytes[52..60].try_into().ok()?),
+            omitted_covered_bytes: u64::from_le_bytes(bytes[44..52].try_into().ok()?),
+            omitted_shard_bytes: u64::from_le_bytes(bytes[52..60].try_into().ok()?),
             covered_lsn: u64::from_le_bytes(bytes[60..68].try_into().ok()?),
             pack_table_count: u32::from_le_bytes(bytes[68..72].try_into().ok()?),
             pack_table_bytes: u64::from_le_bytes(bytes[72..80].try_into().ok()?),

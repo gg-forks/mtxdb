@@ -440,31 +440,37 @@ impl PackfileStorage {
                 DeltaOperation::OmittedShardBytes {
                     collection_id,
                     pack_id,
+                    records,
                     disk_bytes,
                 } => {
+                    let valid_geometry = pack_lookup
+                        .get(&pack_id)
+                        .is_some_and(|(_, pack_len)| !pack_id.is_zero() && disk_bytes <= *pack_len);
                     if omitted_inventory
                         .covered_collections
                         .binary_search(&collection_id)
                         .is_err()
-                        || !pack_lookup.get(&pack_id).is_some_and(|(_, pack_len)| {
-                            !pack_id.is_zero() && disk_bytes <= *pack_len
-                        })
+                        || !valid_geometry
+                        || (records == 0) != (disk_bytes == 0)
                     {
                         timings.checkpoint_reject = Some(CheckpointReject::DeltaOperationInvalid);
                         return None;
                     }
                     match omitted_inventory
-                        .shard_bytes
-                        .binary_search_by_key(&(collection_id, pack_id), |(id, pack, _)| {
+                        .shards
+                        .binary_search_by_key(&(collection_id, pack_id), |(id, pack, _, _)| {
                             (*id, *pack)
                         }) {
-                        Ok(index) if disk_bytes == 0 => {
-                            omitted_inventory.shard_bytes.remove(index);
+                        Ok(index) if records == 0 => {
+                            omitted_inventory.shards.remove(index);
                         }
-                        Ok(index) => omitted_inventory.shard_bytes[index].2 = disk_bytes,
-                        Err(index) if disk_bytes > 0 => omitted_inventory
-                            .shard_bytes
-                            .insert(index, (collection_id, pack_id, disk_bytes)),
+                        Ok(index) => {
+                            omitted_inventory.shards[index].2 = records;
+                            omitted_inventory.shards[index].3 = disk_bytes;
+                        }
+                        Err(index) if records > 0 => omitted_inventory
+                            .shards
+                            .insert(index, (collection_id, pack_id, records, disk_bytes)),
                         Err(_) => {}
                     }
                 }
@@ -723,7 +729,7 @@ impl PackfileStorage {
         scan_out
             .collection_disk_bytes
             .retain(|_, collections| !collections.is_empty());
-        for (collection_id, pack_id, disk_bytes) in &omitted_inventory.shard_bytes {
+        for (collection_id, pack_id, records, disk_bytes) in &omitted_inventory.shards {
             if !omitted_index_collections.contains(collection_id) {
                 continue;
             }
@@ -737,7 +743,7 @@ impl PackfileStorage {
                 .shard_collections
                 .entry(*pack_id)
                 .or_default()
-                .insert(*collection_id, *disk_bytes);
+                .insert(*collection_id, *records);
             scan_out
                 .collection_shards
                 .entry(*collection_id)
@@ -765,20 +771,26 @@ impl PackfileStorage {
                 out
             }
         };
+        // The sidecar is not authoritative for omitted ownership and its
+        // completeness is never gated for those ids (there is no index length
+        // to reconcile), so drop any incidental entries before seeding them
+        // from the CRC-verified inventory.
+        for collection_id in omitted_index_collections {
+            counts_lookup.remove(collection_id);
+        }
         // Index-less collections have no `CollectionGeneration` to walk. Their
-        // counts come from the checkpoint snapshot decoded above, or from the
-        // sidecar when it passed its gates.
+        // counts come exclusively from the checkpoint inventory replayed above.
         let pack_slots: HashMap<PackId, u16> = open_shards
             .iter()
             .map(|(slot, pack_id, _, _)| (*pack_id, *slot))
             .collect();
-        for (collection_id, pack_id, _) in &omitted_inventory.shard_bytes {
+        for (collection_id, pack_id, records, _) in &omitted_inventory.shards {
             if omitted_index_collections.contains(collection_id) {
                 if let Some(slot) = pack_slots.get(pack_id) {
                     counts_lookup
                         .entry(*collection_id)
                         .or_default()
-                        .insert(*slot, 1);
+                        .insert(*slot, *records);
                 }
             }
         }

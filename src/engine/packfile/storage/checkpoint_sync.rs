@@ -464,19 +464,28 @@ impl PackfileStorage {
             let mut covered_collections: Vec<_> =
                 self.omitted_index_collections.iter().copied().collect();
             covered_collections.sort_unstable();
-            let mut shard_bytes = Vec::new();
-            for (pack_id, collections) in &tables.collection_disk_bytes {
-                for (&collection_id, &disk_bytes) in collections {
-                    if self.omits_collection_index(&collection_id) && disk_bytes > 0 {
-                        shard_bytes.push((collection_id, *pack_id, disk_bytes));
+            let mut shards = Vec::new();
+            for (pack_id, collections) in &tables.shard_collections {
+                for (&collection_id, &records) in collections {
+                    if records == 0 || !self.omits_collection_index(&collection_id) {
+                        continue;
+                    }
+                    let disk_bytes = tables
+                        .collection_disk_bytes
+                        .get(pack_id)
+                        .and_then(|collections| collections.get(&collection_id))
+                        .copied()
+                        .unwrap_or(0);
+                    if disk_bytes > 0 {
+                        shards.push((collection_id, *pack_id, records, disk_bytes));
                     }
                 }
             }
-            shard_bytes
-                .sort_unstable_by_key(|(collection_id, pack_id, _)| (*collection_id, *pack_id));
+            shards
+                .sort_unstable_by_key(|(collection_id, pack_id, _, _)| (*collection_id, *pack_id));
             crate::index::checkpoint::OmittedShardInventory {
                 covered_collections,
-                shard_bytes,
+                shards,
             }
         };
         // The complete inventory is now part of the checkpoint image. Clear
@@ -1172,6 +1181,12 @@ impl PackfileStorage {
         if !dirty_omitted.is_empty() {
             let tables = self.index_tables.read();
             for (collection_id, pack_id) in dirty_omitted {
+                let records = tables
+                    .shard_collections
+                    .get(&pack_id)
+                    .and_then(|collections| collections.get(&collection_id))
+                    .copied()
+                    .unwrap_or(0);
                 let disk_bytes = tables
                     .collection_disk_bytes
                     .get(&pack_id)
@@ -1185,6 +1200,7 @@ impl PackfileStorage {
                 operations.push(DeltaOperation::OmittedShardBytes {
                     collection_id,
                     pack_id,
+                    records,
                     disk_bytes,
                 });
                 omitted_updates.push((collection_id, pack_id));

@@ -20,7 +20,7 @@
 //!   [PackTableEntry * pack_table_count, 20B each]
 //!   [CollectionVersionEntry * logical_version_count, 24B each]
 //!   [omitted collection ids, 16B each]
-//!   [omitted shard entries, 40B each]
+//!   [omitted shard entries, 48B each]
 //!   ...
 //! ```
 //!
@@ -49,11 +49,14 @@ use crate::packfile::PackId;
 
 /// Magic identifying the persisted-index checkpoint format.
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"MTXI0002";
-/// Current v3 wire version (see [`CheckpointHeader::version`]).
+/// Current v4 wire version (see [`CheckpointHeader::version`]).
 ///
 /// This is a hard-cutover format; a mismatched version causes the checkpoint
-/// to be rebuilt rather than decoded through a different layout.
-pub const CHECKPOINT_VERSION: u32 = 3;
+/// to be rebuilt rather than decoded through a different layout. Version 4
+/// carries a live record count beside each omitted shard's physical bytes;
+/// a version 3 checkpoint (which recorded only bytes) is rejected and rebuilt
+/// from the packs instead of being read through the wider entry.
+pub const CHECKPOINT_VERSION: u32 = 4;
 /// File name of the persisted index checkpoint inside a store's base dir.
 pub const INDEX_CHECKPOINT_FILE: &str = "index.checkpoint";
 
@@ -101,7 +104,7 @@ static CHECKPOINT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// A checkpoint read off disk, validated enough to trust for index rebuild.
 #[derive(Debug)]
 pub struct LoadedCheckpoint {
-    /// Wire-format version; only version 3 bucket snapshots are accepted.
+    /// Wire-format version; only version 4 checkpoints are accepted.
     pub version: u32,
     /// The pack-fingerprint the checkpoint was written against.
     pub fingerprint: u64,
@@ -135,8 +138,11 @@ pub struct LoadedCheckpoint {
 pub struct OmittedShardInventory {
     /// Omitted collections represented by this inventory, including empty ones.
     pub covered_collections: Vec<[u8; 16]>,
-    /// `(collection_id, pack_id, physical_bytes)` entries, sorted by both IDs.
-    pub shard_bytes: Vec<([u8; 16], PackId, u64)>,
+    /// `(collection_id, pack_id, record_count, physical_bytes)` entries, sorted
+    /// by both IDs. The count is the number of frames this collection owns in
+    /// the pack, matching the incrementally maintained shard directory; it is
+    /// not a live-node count.
+    pub shards: Vec<([u8; 16], PackId, u64, u64)>,
 }
 
 /// One collection's raw slots in the checkpoint mapping.
@@ -286,8 +292,8 @@ impl PreparedCheckpoint {
             slots_bytes: dimensions.slots_bytes,
             pack_fingerprint: input.fingerprint,
             content_crc32,
-            homes_bytes: dimensions.omitted_covered_bytes,
-            tails_bytes: dimensions.omitted_shard_bytes,
+            omitted_covered_bytes: dimensions.omitted_covered_bytes,
+            omitted_shard_bytes: dimensions.omitted_shard_bytes,
             covered_lsn: input.covered_lsn,
             pack_table_count: dimensions.pack_table_count,
             pack_table_bytes: dimensions.pack_table_bytes,
@@ -369,6 +375,34 @@ impl<W: io::Write> io::Write for CheckpointCountWriter<'_, W> {
     }
 }
 
+fn validate_omitted_inventory(inventory: &OmittedShardInventory) -> io::Result<()> {
+    if inventory
+        .covered_collections
+        .windows(2)
+        .any(|pair| pair[0] >= pair[1])
+        || inventory
+            .shards
+            .windows(2)
+            .any(|pair| (pair[0].0, pair[0].1) >= (pair[1].0, pair[1].1))
+        || inventory
+            .shards
+            .iter()
+            .any(|(collection_id, _, records, _)| {
+                *records == 0
+                    || inventory
+                        .covered_collections
+                        .binary_search(collection_id)
+                        .is_err()
+            })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "omitted shard inventory must be sorted, unique, and covered",
+        ));
+    }
+    Ok(())
+}
+
 fn checkpoint_dimensions(input: &CheckpointWrite<'_>) -> io::Result<CheckpointDimensions> {
     if input
         .logical_versions
@@ -384,27 +418,7 @@ fn checkpoint_dimensions(input: &CheckpointWrite<'_>) -> io::Result<CheckpointDi
             "checkpoint logical versions must be sorted, unique, and covered by its LSN",
         ));
     }
-    let omitted = input.omitted_shards;
-    if omitted
-        .covered_collections
-        .windows(2)
-        .any(|pair| pair[0] >= pair[1])
-        || omitted
-            .shard_bytes
-            .windows(2)
-            .any(|pair| (pair[0].0, pair[0].1) >= (pair[1].0, pair[1].1))
-        || omitted.shard_bytes.iter().any(|(collection_id, _, _)| {
-            omitted
-                .covered_collections
-                .binary_search(collection_id)
-                .is_err()
-        })
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "omitted shard inventory must be sorted, unique, and covered",
-        ));
-    }
+    validate_omitted_inventory(input.omitted_shards)?;
     let collection_count = u32::try_from(input.collections.len())
         .map_err(|_| io::Error::other("too many collections for checkpoint u32"))?;
     let directory_bytes = u64::try_from(input.collections.len())
@@ -452,13 +466,13 @@ fn checkpoint_dimensions(input: &CheckpointWrite<'_>) -> io::Result<CheckpointDi
         .ok()
         .and_then(|count| count.checked_mul(COLLECTION_VERSION_ENTRY_LEN as u64))
         .ok_or_else(|| io::Error::other("checkpoint logical-version size overflow"))?;
-    let omitted_covered_bytes = u64::try_from(omitted.covered_collections.len())
+    let omitted_covered_bytes = u64::try_from(input.omitted_shards.covered_collections.len())
         .ok()
         .and_then(|count| count.checked_mul(16))
         .ok_or_else(|| io::Error::other("checkpoint omitted collection size overflow"))?;
-    let omitted_shard_bytes = u64::try_from(omitted.shard_bytes.len())
+    let omitted_shard_bytes = u64::try_from(input.omitted_shards.shards.len())
         .ok()
-        .and_then(|count| count.checked_mul(40))
+        .and_then(|count| count.checked_mul(48))
         .ok_or_else(|| io::Error::other("checkpoint omitted shard size overflow"))?;
     Ok(CheckpointDimensions {
         collection_count,
@@ -511,15 +525,16 @@ fn write_checkpoint_sections(
     for collection_id in &input.omitted_shards.covered_collections {
         writer.write_all(collection_id)?;
     }
-    for (collection_id, pack_id, disk_bytes) in &input.omitted_shards.shard_bytes {
+    for (collection_id, pack_id, records, disk_bytes) in &input.omitted_shards.shards {
         writer.write_all(collection_id)?;
         writer.write_all(&pack_id.0)?;
+        writer.write_all(&records.to_le_bytes())?;
         writer.write_all(&disk_bytes.to_le_bytes())?;
     }
     Ok(())
 }
 
-/// Write an MTXI0002/v3 checkpoint atomically from validated bucket snapshots.
+/// Write an MTXI0002/v4 checkpoint atomically from validated bucket snapshots.
 ///
 /// The snapshots and their pack fingerprint must describe the same captured
 /// storage state. Each collection's generation is stored in the directory for
@@ -619,8 +634,8 @@ fn checkpoint_regions(buf: &[u8], header: &CheckpointHeader) -> Option<Checkpoin
         != u64::try_from(collection_count)
             .ok()?
             .checked_mul(COLLECTION_DIR_ENTRY_LEN as u64)?
-        || header.homes_bytes % 16 != 0
-        || header.tails_bytes % 40 != 0
+        || header.omitted_covered_bytes % 16 != 0
+        || header.omitted_shard_bytes % 48 != 0
         || header.pack_table_count > u32::from(u16::MAX).saturating_add(1)
         || header.pack_table_bytes
             != u64::from(header.pack_table_count).checked_mul(PACK_TABLE_ENTRY_LEN as u64)?
@@ -639,8 +654,9 @@ fn checkpoint_regions(buf: &[u8], header: &CheckpointHeader) -> Option<Checkpoin
     let omitted_covered_base =
         logical_versions_base.checked_add(usize::try_from(header.logical_version_bytes).ok()?)?;
     let omitted_shards_base =
-        omitted_covered_base.checked_add(usize::try_from(header.homes_bytes).ok()?)?;
-    let file_len = omitted_shards_base.checked_add(usize::try_from(header.tails_bytes).ok()?)?;
+        omitted_covered_base.checked_add(usize::try_from(header.omitted_covered_bytes).ok()?)?;
+    let file_len =
+        omitted_shards_base.checked_add(usize::try_from(header.omitted_shard_bytes).ok()?)?;
     (buf.len() == file_len).then_some(CheckpointRegions {
         collection_count,
         slot_base,
@@ -659,7 +675,7 @@ fn read_omitted_shards(
     shards_base: usize,
     shard_bytes: usize,
 ) -> Option<OmittedShardInventory> {
-    if covered_bytes % 16 != 0 || shard_bytes % 40 != 0 {
+    if covered_bytes % 16 != 0 || shard_bytes % 48 != 0 {
         return None;
     }
     let mut covered_collections = Vec::with_capacity(covered_bytes / 16);
@@ -676,29 +692,31 @@ fn read_omitted_shards(
         }
         covered_collections.push(id);
     }
-    let mut shard_records = Vec::with_capacity(shard_bytes / 40);
+    let mut shard_records = Vec::with_capacity(shard_bytes / 48);
     let mut previous = None;
     for chunk in buf
         .get(shards_base..shards_base.checked_add(shard_bytes)?)?
-        .chunks_exact(40)
+        .chunks_exact(48)
     {
         let collection_id: [u8; 16] = chunk.get(..16)?.try_into().ok()?;
         let pack_id = PackId(chunk.get(16..32)?.try_into().ok()?);
-        let disk_bytes = u64::from_le_bytes(chunk.get(32..40)?.try_into().ok()?);
+        let records = u64::from_le_bytes(chunk.get(32..40)?.try_into().ok()?);
+        let disk_bytes = u64::from_le_bytes(chunk.get(40..48)?.try_into().ok()?);
         let key = (collection_id, pack_id);
         if previous.is_some_and(|previous| previous >= key)
             || covered_collections.binary_search(&collection_id).is_err()
             || pack_id.is_zero()
+            || records == 0
             || disk_bytes == 0
         {
             return None;
         }
         previous = Some(key);
-        shard_records.push((collection_id, pack_id, disk_bytes));
+        shard_records.push((collection_id, pack_id, records, disk_bytes));
     }
     Some(OmittedShardInventory {
         covered_collections,
-        shard_bytes: shard_records,
+        shards: shard_records,
     })
 }
 
@@ -848,9 +866,9 @@ pub fn read_checkpoint_with_policy(
     let omitted_shards = read_omitted_shards(
         buf,
         regions.omitted_covered_base,
-        usize::try_from(header.homes_bytes).ok()?,
+        usize::try_from(header.omitted_covered_bytes).ok()?,
         regions.omitted_shards_base,
-        usize::try_from(header.tails_bytes).ok()?,
+        usize::try_from(header.omitted_shard_bytes).ok()?,
     )?;
 
     Some(LoadedCheckpoint {
@@ -1051,8 +1069,8 @@ mod tests {
             slots_bytes: 16 * 8,
             pack_fingerprint: 0x1234,
             content_crc32: crc32fast::hash(&bytes[CHECKPOINT_HEADER_LEN..]),
-            homes_bytes: 0,
-            tails_bytes: 0,
+            omitted_covered_bytes: 0,
+            omitted_shard_bytes: 0,
             covered_lsn: 0,
             pack_table_count: 0,
             pack_table_bytes: 0,
