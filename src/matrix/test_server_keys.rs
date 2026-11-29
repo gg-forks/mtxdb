@@ -572,7 +572,7 @@ fn the_first_expired_ts_wins_even_when_it_is_ahead() {
 
     // A value ahead of `now_ms` is a clock-skew observation, not a malformed
     // entry: store it as signed and let the ordinary first-value rule apply.
-    let future_ts = 1_000 + EXPIRED_TS_SKEW_MS + 1;
+    let future_ts = 1_000 + 24 * 60 * 60 * 1000;
     let future = [retired("ed25519:a", b"AAAA", 9_000, future_ts)];
     let merged =
         update_server_keys(&db, &update("o", KeySighting::Direct, "d", &future, 1_000)).unwrap();
@@ -594,6 +594,23 @@ fn the_first_expired_ts_wins_even_when_it_is_ahead() {
         assert_eq!(merged.keys[0].expired_ts, Some(future_ts));
         assert_eq!(merged.issues[0].kind, KeyIssueKind::ExpiredTsConflict);
     }
+
+    // The encoder uses `u64::MAX` for "unset", so a real value of that size
+    // is refused rather than silently written as no expiry.
+    let sentinel = [retired("ed25519:a", b"AAAA", 9_000, u64::MAX)];
+    let merged = update_server_keys(
+        &db,
+        &update("o", KeySighting::Direct, "d", &sentinel, 1_000),
+    )
+    .unwrap();
+    assert_eq!(merged.issues[0].kind, KeyIssueKind::MalformedExpiredTs);
+    assert_eq!(
+        read_server_key(db.server_info(), b"o", b"ed25519:a")
+            .unwrap()
+            .unwrap()
+            .expired_ts,
+        Some(future_ts)
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(root);
 }

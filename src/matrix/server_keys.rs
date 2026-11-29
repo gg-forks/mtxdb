@@ -260,10 +260,6 @@ pub struct KeyUpdate<'a> {
     pub limits: KeyLimits,
 }
 
-/// Legacy clock-skew threshold retained for API compatibility. `expired_ts`
-/// values are stored as signed, including values ahead of `now_ms`.
-pub const EXPIRED_TS_SKEW_MS: u64 = 5 * 60 * 1000;
-
 /// What went wrong, or notable, for one key of a batch. The caller logs these.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyIssueKind {
@@ -273,8 +269,9 @@ pub enum KeyIssueKind {
     Displaced,
     /// A different `expired_ts` arrived for a key that already has one.
     ExpiredTsConflict,
-    /// Legacy issue kind. Future `expired_ts` values are now retained.
-    FutureExpiredTs,
+    /// The entry's `expired_ts` was the `u64::MAX` sentinel used to encode
+    /// "no value", so it cannot be stored without changing its meaning.
+    MalformedExpiredTs,
     /// A new key id was refused because its bucket is at the digest cap.
     DigestCapReached,
     /// A retired key fell below the retention floor; its bytes were evicted.
@@ -1488,6 +1485,13 @@ fn try_update(
             key_id: observed.key_id.clone(),
             kind,
         };
+        // The stored record reserves `u64::MAX` for "no expired_ts"; accept a
+        // real value only when it round-trips unambiguously.
+        if observed.expired_ts == Some(u64::MAX) {
+            issues.push(issue(KeyIssueKind::MalformedExpiredTs));
+            rejected = true;
+            continue;
+        }
         let id = origin_key_record_id(&observed.key_id);
         if !current.contains_key(&id) {
             let tier = match update.sighting {
