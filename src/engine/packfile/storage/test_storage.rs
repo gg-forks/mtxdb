@@ -16404,3 +16404,244 @@ fn repacking_retires_a_removal_marker_before_a_run_index_is_rebuilt() {
         .publish_tagged_groups_checked(&batches, &[], &fresh)
         .expect("the restored token commits");
 }
+
+#[derive(Clone, Copy)]
+struct OmittedKeys {
+    k1: NodeId,
+    k2: NodeId,
+    k3: NodeId,
+    other_key: NodeId,
+}
+
+fn omitted_keys() -> OmittedKeys {
+    OmittedKeys {
+        k1: distinct_id(101),
+        k2: distinct_id(102),
+        k3: distinct_id(103),
+        other_key: distinct_id(200),
+    }
+}
+
+fn omitted_value(byte: u8) -> NodeData {
+    NodeData::new(bytes::Bytes::from(vec![byte; 8]))
+}
+
+fn omitted_filler_key(byte: u32) -> NodeId {
+    let mut key = [0u8; 16];
+    key[0] = 0x40;
+    key[8..12].copy_from_slice(&byte.to_le_bytes());
+    key[15] = 0x5A;
+    key
+}
+
+fn open_omitted(
+    pack_dir: &std::path::Path,
+    omitted: &HashSet<[u8; 16]>,
+    max_shard_bytes: Option<u64>,
+) -> PackfileStorage {
+    PackfileStorage::open_with_omitted_index_collections(
+        pack_dir.to_path_buf(),
+        max_shard_bytes,
+        omitted.clone(),
+    )
+    .unwrap()
+}
+
+fn seed_omitted_generations(store: &PackfileStorage, collection: [u8; 16], keys: OmittedKeys) {
+    store.put(&collection, &keys.k1, &omitted_value(1)).unwrap();
+    assert!(store.collections_read().get(&collection).is_none());
+    assert!(store.collection_exists(&collection));
+
+    // Delete, then start a new generation. The recreate fence must be written
+    // once for k2; k3 must not advance it again.
+    store.delete_collection(&collection).unwrap();
+    assert!(!store.collection_exists(&collection));
+    store.put(&collection, &keys.k2, &omitted_value(2)).unwrap();
+    store.put(&collection, &keys.k3, &omitted_value(3)).unwrap();
+    assert!(store.collections_read().get(&collection).is_none());
+    assert!(store.get(&collection, &keys.k1).unwrap().is_none());
+    assert_eq!(
+        store
+            .get(&collection, &keys.k2)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        omitted_value(2).bytes.as_ref()
+    );
+}
+
+fn rotate_and_repack_omitted(
+    store: &PackfileStorage,
+    collection: [u8; 16],
+    other: [u8; 16],
+    keys: OmittedKeys,
+) {
+    // Rotate the index-less collection across multiple packs.
+    for byte in 0..300u32 {
+        store
+            .put(&collection, &omitted_filler_key(byte), &omitted_value(0xAA))
+            .unwrap();
+    }
+    assert!(store.collections_read().get(&collection).is_none());
+    let packs: HashSet<PackId> = store
+        .collection_shards_read()
+        .get(&collection)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        packs.len() >= 2,
+        "the omitted collection must span multiple packs, got {packs:?}"
+    );
+
+    // A tombstone in the current generation. The first repack must carry it;
+    // the second can retire it once its older live copy is gone.
+    store.remove(&collection, &keys.k3).unwrap();
+
+    // Repacking another, indexed collection asks shard retirement to run. It
+    // must keep every pack the index-less collection still references.
+    store
+        .put(&other, &keys.other_key, &omitted_value(9))
+        .unwrap();
+    store
+        .repack_collection_reachable(&other, |_, _| Vec::new())
+        .unwrap();
+    let surviving: HashSet<PackId> = store
+        .shards
+        .all_shards()
+        .into_iter()
+        .map(|(_, shard)| shard.pack_id)
+        .collect();
+    for pack in &packs {
+        assert!(
+            surviving.contains(pack),
+            "shard retirement unlinked an index-less collection's pack {pack}"
+        );
+    }
+
+    let removed_before = store
+        .scan_collection_records(&collection)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, _, _, _, removed)| *removed)
+        .count();
+    assert_eq!(removed_before, 1, "the k3 tombstone is present");
+    store
+        .repack_collection_reachable(&collection, |_, _| Vec::new())
+        .unwrap();
+    store
+        .repack_collection_reachable(&collection, |_, _| Vec::new())
+        .unwrap();
+    let removed_after = store
+        .scan_collection_records(&collection)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, _, _, _, removed)| *removed)
+        .count();
+    assert_eq!(removed_after, 0, "the carried tombstone was retired");
+    assert!(store.collections_read().get(&collection).is_none());
+}
+
+#[test]
+fn omitted_index_collection_keeps_packs_fences_and_shard_retention() {
+    use crate::journal::JournalCoordinator;
+
+    let dir = test_dir("omitted_index_collection");
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let pack_dir = dir.join("packs");
+    let wal = dir.join("wal.bin");
+    let collection = [0xD7; 16];
+    let other = [0x71; 16];
+    let omitted: HashSet<[u8; 16]> = std::iter::once(collection).collect();
+    let keys = omitted_keys();
+    let max_shard_bytes = Some(16 * 1024);
+
+    let k2_lsn = {
+        let (journal, scan) = Journal::open_shared(&wal).unwrap();
+        let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+        let store = open_omitted(&pack_dir, &omitted, max_shard_bytes);
+        store
+            .enable_shared_journal(Arc::clone(&coordinator), crate::layout::ShardType::State)
+            .unwrap();
+        seed_omitted_generations(&store, collection, keys);
+        rotate_and_repack_omitted(&store, collection, other, keys);
+        assert!(store.get(&collection, &keys.k3).unwrap().is_none());
+        assert!(store.get(&collection, &keys.k1).unwrap().is_none());
+        // Repack checkpoints run before the journal barrier and clear the dirty
+        // flag. One final write makes the next sync persist coverage and the
+        // version table for the index-less collection.
+        store.put(&collection, &keys.k2, &omitted_value(2)).unwrap();
+        let k2_lsn = store
+            .record_last_write_lsn(&collection, &keys.k2)
+            .unwrap()
+            .expect("a journaled frame carries its LSN");
+        store.sync_all().unwrap();
+        k2_lsn
+    };
+
+    // Cold reopen with the index still omitted. The checkpoint/index paths must
+    // not have published a generation for this collection.
+    let store = open_omitted(&pack_dir, &omitted, max_shard_bytes);
+    {
+        let (journal, scan) = Journal::open_shared(&wal).unwrap();
+        let coordinator = Arc::new(JournalCoordinator::new(journal, &scan));
+        store
+            .enable_shared_journal(coordinator, crate::layout::ShardType::State)
+            .unwrap();
+    }
+    assert!(store.collections_read().get(&collection).is_none());
+    assert!(store.collection_exists(&collection));
+    assert_eq!(
+        store
+            .get(&collection, &keys.k2)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        omitted_value(2).bytes.as_ref()
+    );
+    assert!(store.get(&collection, &keys.k1).unwrap().is_none());
+    assert!(store.get(&collection, &keys.k3).unwrap().is_none());
+
+    let snapshot: std::collections::BTreeMap<_, _> = store
+        .scan_collection_at_snapshot(&collection)
+        .unwrap()
+        .0
+        .map(|entry| {
+            let (id, value) = entry.unwrap();
+            (id, value.bytes.to_vec())
+        })
+        .collect();
+    assert_eq!(snapshot.len(), 301, "k2 plus 300 filler records");
+    assert_eq!(
+        snapshot[&keys.k2].as_slice(),
+        omitted_value(2).bytes.as_ref()
+    );
+    assert!(!snapshot.contains_key(&keys.k1));
+    assert!(!snapshot.contains_key(&keys.k3));
+
+    let run_dir = dir.join("derived-runs");
+    let run = rebuild_test_run_from_pack_frames(&store, collection, &run_dir);
+    let rebuilt: std::collections::BTreeMap<_, _> = run
+        .iter_live()
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    assert_eq!(
+        rebuilt, snapshot,
+        "the derived rebuild matches the pack scan"
+    );
+    assert_eq!(run.get(&keys.k2).unwrap().unwrap().lsn, k2_lsn);
+
+    let saved = crate::index::versions::read_versions(&pack_dir.join("index.versions"))
+        .expect("index.versions was written");
+    let version = saved
+        .versions
+        .iter()
+        .find_map(|(id, version)| (*id == collection).then_some(*version))
+        .expect("the index-less collection's version floor was saved");
+    assert!(
+        version >= k2_lsn,
+        "saved version {version} is below the committed LSN {k2_lsn}"
+    );
+}

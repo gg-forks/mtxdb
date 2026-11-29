@@ -494,11 +494,30 @@ impl PackfileStorage {
         // A delete visible only in the overlay means the reader's durable
         // index may still hold pre-delete records, so it cannot be trusted
         // for this collection; the overlay puts are the whole answer.
-        let scanners = if !overlay_deletes && generation.is_some() {
+        let omitted = generation.is_none() && self.omits_collection_index(collection_id);
+        let durable_deleted =
+            overlay_deletes || (omitted && self.is_deleted_collection(collection_id));
+        let scanners = if !durable_deleted && generation.is_some() {
             Self::open_collection_scan_shards(&shards)?
         } else {
             Vec::new()
         };
+        // A derived-run collection has no index; capture frame scans with the
+        // same boundary as an indexed scan so a concurrent append cannot leak
+        // into this snapshot.
+        let mut omitted_scanners = Vec::new();
+        if !durable_deleted && omitted {
+            let floor = self.collection_generation_floor(collection_id);
+            for (slot, shard) in &shards {
+                if floor.is_some_and(|floor| shard.creation_seq < floor) {
+                    continue;
+                }
+                let file = shard.open_data_file()?;
+                let end = shard.file_len();
+                let scanner = packfile::scan_packfile_iter_from_file(file, false)?;
+                omitted_scanners.push((*slot, shard.creation_seq, end, scanner));
+            }
+        }
 
         // The generation, file lengths, and open file handles now pin the
         // snapshot boundary. Releasing the collection lock here lets writers
@@ -519,6 +538,47 @@ impl PackfileStorage {
                 &mut pinned,
                 &mut work,
             );
+        } else if omitted {
+            // Latest physical frame per key, honoring the generation fence.
+            // Slot numbers are only meaningful against this captured shard
+            // list, which the scan keeps pinned below.
+            let mut latest: HashMap<NodeId, (u32, u64, u16, bool)> = HashMap::new();
+            for (slot, creation_seq, end, mut scanner) in omitted_scanners {
+                while let Some(entry) = scanner.next_with_removal() {
+                    let entry = entry?;
+                    if entry.offset >= end {
+                        break;
+                    }
+                    if entry.collection_id != *collection_id {
+                        continue;
+                    }
+                    let position = (creation_seq, entry.offset);
+                    let replace = latest
+                        .get(&entry.hash)
+                        .is_none_or(|(seq, offset, _, _)| position >= (*seq, *offset));
+                    if replace {
+                        latest.insert(
+                            entry.hash,
+                            (creation_seq, entry.offset, slot, entry.removed),
+                        );
+                    }
+                }
+            }
+            let shard_by_slot: HashMap<u16, Arc<Shard>> = shards
+                .iter()
+                .map(|(slot, shard)| (*slot, Arc::clone(shard)))
+                .collect();
+            let mut ids: Vec<_> = latest.into_iter().collect();
+            ids.sort_unstable_by_key(|(id, _)| *id);
+            for (id, (_, offset, slot, removed)) in ids {
+                if removed || overlay_puts.contains_key(&id) || overlay_removes.contains(&id) {
+                    continue;
+                }
+                if let Some(shard) = shard_by_slot.get(&slot) {
+                    pinned.entry(slot).or_insert_with(|| Arc::clone(shard));
+                }
+                work.push(ScanWork::Locators(id, vec![(slot, offset)]));
+            }
         }
 
         // Durable keys shadowed by the overlay were skipped above, so each

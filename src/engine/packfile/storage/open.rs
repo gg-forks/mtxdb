@@ -62,6 +62,7 @@ impl PackfileStorage {
             true,
             packfile::ChecksumPolicy::Full,
             true,
+            HashSet::new(),
         )?;
         store.set_stats_enabled(config.stats_enabled);
         store.set_point_random_mmap(config.point_random_mmap);
@@ -93,6 +94,7 @@ impl PackfileStorage {
             true,
             packfile::ChecksumPolicy::Full,
             true,
+            HashSet::new(),
         )?;
         store.set_stats_enabled(config.stats_enabled);
         store.set_point_random_mmap(config.point_random_mmap);
@@ -386,6 +388,35 @@ impl PackfileStorage {
         compress: bool,
         checksum_policy: packfile::ChecksumPolicy,
     ) -> Result<Self, std::io::Error> {
+        Self::open_with_options_omitting(
+            base_dir,
+            cache_capacity,
+            swizzle,
+            writable,
+            max_shard_bytes,
+            compress,
+            checksum_policy,
+            HashSet::new(),
+        )
+    }
+
+    /// Open with collections whose packs are authoritative and whose in-memory
+    /// index must not be built. The set is fixed for the handle's lifetime.
+    ///
+    /// This is the derived-run open path: a configured run collection writes
+    /// and retains pack frames, sidecars, and versions while never inserting an
+    /// entry into `collections`/`index.delta`.
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_options_omitting(
+        base_dir: PathBuf,
+        cache_capacity: usize,
+        swizzle: Option<SwizzleFn>,
+        writable: bool,
+        max_shard_bytes: Option<u64>,
+        compress: bool,
+        checksum_policy: packfile::ChecksumPolicy,
+        omitted_index_collections: HashSet<[u8; 16]>,
+    ) -> Result<Self, std::io::Error> {
         Self::open_with_options_locked(
             base_dir,
             cache_capacity,
@@ -396,6 +427,26 @@ impl PackfileStorage {
             compress,
             checksum_policy,
             true,
+            omitted_index_collections,
+        )
+    }
+
+    /// Test-only entry point for the derived-run open path.
+    #[cfg(test)]
+    pub(crate) fn open_with_omitted_index_collections(
+        base_dir: PathBuf,
+        max_shard_bytes: Option<u64>,
+        omitted_index_collections: HashSet<[u8; 16]>,
+    ) -> Result<Self, std::io::Error> {
+        Self::open_with_options_omitting(
+            base_dir,
+            DEFAULT_CACHE_CAPACITY,
+            None,
+            true,
+            max_shard_bytes,
+            true,
+            packfile::ChecksumPolicy::Full,
+            omitted_index_collections,
         )
     }
 
@@ -419,6 +470,7 @@ impl PackfileStorage {
             compress,
             checksum_policy,
             false,
+            HashSet::new(),
         )
     }
 
@@ -434,6 +486,7 @@ impl PackfileStorage {
         compress: bool,
         checksum_policy: packfile::ChecksumPolicy,
         take_writer_lock: bool,
+        omitted_index_collections: HashSet<[u8; 16]>,
     ) -> Result<Self, std::io::Error> {
         // A standalone writer creates its directory here. Shared members
         // create theirs with their first pack; readers never create anything.
@@ -563,6 +616,7 @@ impl PackfileStorage {
             writable,
             ReloadMode::Strict,
             index_config,
+            &omitted_index_collections,
             &mut timings,
         );
         if let Some((scan_out, collection_order, delta_state, checkpoint_covered)) = checkpoint {
@@ -582,6 +636,7 @@ impl PackfileStorage {
                 checkpoint_covered,
                 read_covered,
                 durable_state.fingerprint,
+                omitted_index_collections,
             );
             timings.assemble = assemble_started.elapsed();
             timings.total = started.elapsed();
@@ -601,7 +656,7 @@ impl PackfileStorage {
         // checkpoint rotates a fresh one and sweeps the old epochs.
 
         let scan_started = std::time::Instant::now();
-        let mut scan_state = StreamingOpenScan::new(collection_order);
+        let mut scan_state = StreamingOpenScan::new(collection_order, &omitted_index_collections);
         // The index must see physical versions in order so inserts naturally
         // replace older values and removal markers. The open_shards snapshot
         // remains slot ordered for fingerprinting; sort a separate list here.
@@ -704,6 +759,7 @@ impl PackfileStorage {
             read_covered,
             read_covered,
             durable_state.fingerprint,
+            omitted_index_collections,
         );
         // A writer that had to rescan has no checkpoint describing this pack
         // set. Mark it dirty so the next sync persists one; otherwise a store
@@ -739,6 +795,7 @@ impl PackfileStorage {
         read_covered: u64,
         durable_coverage: u64,
         initial_durable_fp: u64,
+        omitted_index_collections: HashSet<[u8; 16]>,
     ) -> Self {
         let initial_index_identity_reads = scan_out.index_identity_reads;
         let index_config = crate::index::IndexConfig {
@@ -799,6 +856,7 @@ impl PackfileStorage {
             index_config,
             read_plan: RwLock::new(ReadPlanPolicy::default()),
             index_collections: RwLock::new(std::collections::HashSet::new()),
+            omitted_index_collections,
             repack_count: AtomicU64::new(0),
             repack_kept_total: AtomicU64::new(0),
             repack_dropped_total: AtomicU64::new(0),

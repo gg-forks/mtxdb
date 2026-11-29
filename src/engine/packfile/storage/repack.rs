@@ -852,19 +852,34 @@ impl PackfileStorage {
             }
         }
 
-        let index = Self::build_index(&new_offsets, self.index_config)?;
         // Repack writes additional physical frames. Keep accounting for old
         // frames in packs that remain live; retirement prunes contributions
         // for packs that are actually removed.
         self.add_collection_disk_bytes(collection_id, &new_disk_bytes);
-        self.replace_collection_shard_counts(
-            collection_id,
-            &self.slot_counts_to_pack_id_counts(&index.slot_counts()),
-        );
-        // The repack index is rebuilt from current frames and is therefore
-        // complete.
-        let cache = self.generation(collection_id).map(|g| g.cache.clone());
-        self.store_generation(collection_id, index, cache, true)?;
+        if self.omits_collection_index(collection_id) {
+            // Packs stay authoritative. Refreshing the directory from the
+            // copied frames keeps shard retention correct without building or
+            // publishing an index the derived run would replace anyway.
+            let mut slot_counts: HashMap<u16, u64> = HashMap::new();
+            for (_, slot, _, _) in &new_offsets {
+                let count = slot_counts.entry(*slot).or_default();
+                *count = count.saturating_add(1);
+            }
+            self.replace_collection_shard_counts(
+                collection_id,
+                &self.slot_counts_to_pack_id_counts(&slot_counts),
+            );
+        } else {
+            let index = Self::build_index(&new_offsets, self.index_config)?;
+            self.replace_collection_shard_counts(
+                collection_id,
+                &self.slot_counts_to_pack_id_counts(&index.slot_counts()),
+            );
+            // The repack index is rebuilt from current frames and is therefore
+            // complete.
+            let cache = self.generation(collection_id).map(|g| g.cache.clone());
+            self.store_generation(collection_id, index, cache, true)?;
+        }
         self.retire_empty_shards(collection_id);
 
         self.repack_count.fetch_add(1, Ordering::Relaxed);
@@ -1179,16 +1194,28 @@ impl PackfileStorage {
                 &mut output_state,
             )?;
             let kept = new_offsets.len();
-            let index = Self::build_index(&new_offsets, self.index_config)?;
             self.add_collection_disk_bytes(collection_id, &new_disk_bytes);
-            self.replace_collection_shard_counts(
-                collection_id,
-                &self.slot_counts_to_pack_id_counts(&index.slot_counts()),
-            );
-            // The repack index is rebuilt from current frames and is therefore
-            // complete.
-            let cache = self.generation(collection_id).map(|g| g.cache.clone());
-            self.store_generation(collection_id, index, cache, true)?;
+            if self.omits_collection_index(collection_id) {
+                let mut slot_counts: HashMap<u16, u64> = HashMap::new();
+                for (_, slot, _, _) in &new_offsets {
+                    let count = slot_counts.entry(*slot).or_default();
+                    *count = count.saturating_add(1);
+                }
+                self.replace_collection_shard_counts(
+                    collection_id,
+                    &self.slot_counts_to_pack_id_counts(&slot_counts),
+                );
+            } else {
+                let index = Self::build_index(&new_offsets, self.index_config)?;
+                self.replace_collection_shard_counts(
+                    collection_id,
+                    &self.slot_counts_to_pack_id_counts(&index.slot_counts()),
+                );
+                // The repack index is rebuilt from current frames and is therefore
+                // complete.
+                let cache = self.generation(collection_id).map(|g| g.cache.clone());
+                self.store_generation(collection_id, index, cache, true)?;
+            }
             // The batch path does a full cold-start scan (scan_collection_record_maps),
             // so we have no incremental adjacency to carry forward. Pass an empty
             // map so the next single-collection repack starts with a fresh cache
@@ -1377,19 +1404,54 @@ impl PackfileStorage {
 
     /// Every collection writer lock is held by the caller.
     pub(super) fn retire_empty_shards_locked(&self) {
-        // Do not retain the map guard while acquiring collection locks: another
-        // operation may need the map lock while it holds a collection lock.
-        let collections = self.collections_read();
-
         // Build the union of shard IDs referenced across all collections.
-        let mut referenced = [false; shard::MAX_SHARDS];
-        for gen_swap in collections.values() {
-            let gen = gen_swap.load();
-            let ids = gen.index.referenced_slot_ids();
-            for (i, &has_refs) in ids.iter().enumerate() {
-                referenced[i] |= has_refs;
+        // Index-less run collections have no `CollectionIndex` to walk, so
+        // their shards come from the persisted directory instead: retiring a
+        // shard solely because no generation names it would unlink live pack
+        // data.
+        let (mut indexed_slots, omitted_packs) = {
+            let tables = self.index_tables.read();
+            let mut referenced = [false; shard::MAX_SHARDS];
+            for gen_swap in tables.collections.values() {
+                let gen = gen_swap.load();
+                let ids = gen.index.referenced_slot_ids();
+                for (i, &has_refs) in ids.iter().enumerate() {
+                    referenced[i] |= has_refs;
+                }
+            }
+            let mut omitted = Vec::new();
+            for collection_id in &self.omitted_index_collections {
+                if let Some(packs) = tables.collection_shards.get(collection_id) {
+                    omitted.extend(packs.iter().map(|pack| (*collection_id, *pack)));
+                }
+            }
+            (referenced, omitted)
+        };
+        if !omitted_packs.is_empty() {
+            let slots: HashMap<PackId, (u16, u32)> = self
+                .shards
+                .all_shards()
+                .into_iter()
+                .map(|(slot, shard)| (shard.pack_id, (slot, shard.creation_seq)))
+                .collect();
+            let fences = self.collection_generation_fences.lock().clone();
+            for (collection_id, pack_id) in omitted_packs {
+                if self.is_deleted_collection(&collection_id) {
+                    continue;
+                }
+                let Some(&(slot, creation_seq)) = slots.get(&pack_id) else {
+                    continue;
+                };
+                if fences
+                    .get(&collection_id)
+                    .is_some_and(|floor| creation_seq < *floor)
+                {
+                    continue;
+                }
+                indexed_slots[slot as usize] = true;
             }
         }
+        let referenced = indexed_slots;
 
         // Retire any shard not in the union.
         for id in 0..u16::try_from(shard::MAX_SHARDS).unwrap() {
@@ -1397,7 +1459,6 @@ impl PackfileStorage {
                 self.shards.retire_slot(id);
             }
         }
-        drop(collections);
         let mut tables = self.index_tables.write();
         let live_pack_ids: HashSet<PackId> = tables
             .collection_shards

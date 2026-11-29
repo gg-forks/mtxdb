@@ -1371,7 +1371,7 @@ fn extract_origin_server_ts(bytes: &[u8]) -> Option<u64> {
     }
 }
 
-#[allow(clippy::too_many_arguments,clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn cmd_get_single(
     cli: &Cli,
     collection: Option<&str>,

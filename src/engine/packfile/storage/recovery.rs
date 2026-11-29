@@ -152,6 +152,7 @@ impl PackfileStorage {
         writable: bool,
         reload_mode: ReloadMode,
         index_config: crate::index::IndexConfig,
+        omitted_index_collections: &HashSet<[u8; 16]>,
         timings: &mut OpenTimings,
     ) -> Option<(CollectionScanOutput, Vec<[u8; 16]>, DeltaLogState, u64)> {
         let decode_started = std::time::Instant::now();
@@ -486,6 +487,7 @@ impl PackfileStorage {
             index_identity_reads,
             ..CollectionScanOutput::default()
         };
+        let mut omitted_counts: HashMap<[u8; 16], HashMap<u16, u64>> = HashMap::new();
         let mut collection_order = Vec::with_capacity(checkpoint.collections.len());
         let mut current_len: HashMap<[u8; 16], u32> =
             HashMap::with_capacity(checkpoint.collections.len());
@@ -552,6 +554,14 @@ impl PackfileStorage {
                 return None;
             };
             current_len.insert(loaded.collection_id, len);
+            if omitted_index_collections.contains(&loaded.collection_id) {
+                // The packs remain authoritative. Decode the snapshot only to
+                // learn this generation's shard distribution, then drop it:
+                // no `CollectionGeneration` is published and no delta entry may
+                // name it again.
+                omitted_counts.insert(loaded.collection_id, index.slot_counts());
+                continue;
+            }
             scan_out.collections.insert(
                 loaded.collection_id,
                 ArcSwap::from_pointee(CollectionGeneration {
@@ -658,7 +668,7 @@ impl PackfileStorage {
         // Bookkeeping (home-shard seeding + shard directory) from the sidecar
         // where that passed its gates, otherwise a slot walk of the — possibly
         // replayed — live indexes.
-        let counts_lookup: HashMap<[u8; 16], HashMap<u16, u64>> = match bookkeeping_source {
+        let mut counts_lookup: HashMap<[u8; 16], HashMap<u16, u64>> = match bookkeeping_source {
             BookkeepingSource::Sidecar => sidecar_counts,
             BookkeepingSource::SlotScan => {
                 let mut out = HashMap::with_capacity(collection_order.len());
@@ -670,10 +680,19 @@ impl PackfileStorage {
                 out
             }
         };
-        for collection_id in &collection_order {
-            let Some(counts) = counts_lookup.get(collection_id) else {
+        // Index-less collections have no `CollectionGeneration` to walk. Their
+        // counts come from the checkpoint snapshot decoded above, or from the
+        // sidecar when it passed its gates.
+        for (collection_id, counts) in &omitted_counts {
+            if deleted_collections.contains(collection_id) || v1_tombstones.contains(collection_id)
+            {
                 continue;
-            };
+            }
+            counts_lookup
+                .entry(*collection_id)
+                .or_insert_with(|| counts.clone());
+        }
+        for (collection_id, counts) in &counts_lookup {
             // Seed the home shard from the highest shard a slot references —
             // the nearest proxy for the scan path's "shard of the last
             // record", since slots were appended in shard-id order.

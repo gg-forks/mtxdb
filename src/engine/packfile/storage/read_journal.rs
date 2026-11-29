@@ -813,6 +813,7 @@ impl PackfileStorage {
                 false,
                 ReloadMode::JournalBound,
                 self.index_config,
+                &self.omitted_index_collections,
                 &mut timings,
             )
         else {

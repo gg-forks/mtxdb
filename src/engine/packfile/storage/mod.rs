@@ -1020,6 +1020,11 @@ struct StreamingOpenScan {
     seen_collections: HashSet<[u8; 16]>,
     collection_home: HashMap<[u8; 16], u16>,
     collection_disk_bytes: HashMap<PackId, HashMap<[u8; 16], u64>>,
+    /// Per-shard frame counts for collections that intentionally build no
+    /// `CollectionIndex`. Shard retention needs these even though no index
+    /// exists to walk.
+    omitted_slot_counts: HashMap<[u8; 16], HashMap<u16, u64>>,
+    omitted_index_collections: HashSet<[u8; 16]>,
     index_identity_reads: u64,
 }
 
@@ -1046,7 +1051,7 @@ type PreparedCollectionScan = (
 );
 
 impl StreamingOpenScan {
-    fn new(collection_order: Vec<[u8; 16]>) -> Self {
+    fn new(collection_order: Vec<[u8; 16]>, omitted_index_collections: &HashSet<[u8; 16]>) -> Self {
         let known_collections = collection_order.iter().copied().collect();
         Self {
             indexes: HashMap::new(),
@@ -1055,6 +1060,8 @@ impl StreamingOpenScan {
             seen_collections: HashSet::new(),
             collection_home: HashMap::new(),
             collection_disk_bytes: HashMap::new(),
+            omitted_slot_counts: HashMap::new(),
+            omitted_index_collections: omitted_index_collections.clone(),
             index_identity_reads: 0,
         }
     }
@@ -1070,7 +1077,8 @@ impl StreamingOpenScan {
     ) -> Result<(), StorageError> {
         let collection_id = entry.collection_id;
         self.seen_collections.insert(collection_id);
-        if self.known_collections.insert(collection_id) {
+        let omitted = self.omitted_index_collections.contains(&collection_id);
+        if self.known_collections.insert(collection_id) && !omitted {
             self.collection_order.push(collection_id);
         }
         if config.deleted_collections.contains(&collection_id) {
@@ -1092,6 +1100,18 @@ impl StreamingOpenScan {
             .or_default();
         *bytes = bytes.saturating_add(entry.disk_bytes);
         self.collection_home.insert(collection_id, slot);
+        if omitted {
+            // No index to walk later, so count the frame now: the shard
+            // directory must still retain this collection's packs.
+            let count = self
+                .omitted_slot_counts
+                .entry(collection_id)
+                .or_default()
+                .entry(slot)
+                .or_default();
+            *count = count.saturating_add(1);
+            return Ok(());
+        }
         let locator = ScanLocator {
             collection_id,
             hash: entry.hash,
@@ -1197,6 +1217,26 @@ impl StreamingOpenScan {
                     generation: 1,
                 }),
             );
+        }
+        // Index-less collections still need shard bookkeeping: the directory is
+        // what keeps their packs alive across rotations and repack retirement.
+        for (collection_id, slot_counts) in self.omitted_slot_counts {
+            if let Some(&home) = self.collection_home.get(&collection_id) {
+                shards.set_collection_home(&collection_id, home);
+            }
+            for (slot, count) in slot_counts {
+                let Some(&pack_id) = slot_to_pack_id.get(&slot) else {
+                    continue;
+                };
+                out.shard_collections
+                    .entry(pack_id)
+                    .or_default()
+                    .insert(collection_id, count);
+                out.collection_shards
+                    .entry(collection_id)
+                    .or_default()
+                    .insert(pack_id);
+            }
         }
         (out, self.collection_order)
     }
@@ -2055,6 +2095,12 @@ pub struct PackfileStorage {
     /// Collections that hold ordered-index nodes; their reads may use the
     /// index-specific point mapping instead of the body one.
     index_collections: parking_lot::RwLock<std::collections::HashSet<[u8; 16]>>,
+    /// Collections configured as derived runs. Their packs stay authoritative,
+    /// but no `CollectionGeneration` or delta entry is built for them: the
+    /// derived run is the read index, and it is rebuilt from these packs.
+    ///
+    /// Immutable after open, so an ordinary membership check needs no lock.
+    omitted_index_collections: HashSet<[u8; 16]>,
     /// Total number of `repack_collection_reachable` calls across all collections.
     repack_count: AtomicU64,
     /// Total records kept (rewritten into the new generation) across all repacks.
@@ -2870,6 +2916,20 @@ impl PackfileStorage {
             .map(arc_swap::ArcSwapAny::load)
     }
 
+    /// Whether this collection is configured as a derived run: its packs are
+    /// authoritative and no in-memory `CollectionIndex` is built for it.
+    fn omits_collection_index(&self, collection_id: &[u8; 16]) -> bool {
+        self.omitted_index_collections.contains(collection_id)
+    }
+
+    fn collection_shards_read(
+        &self,
+    ) -> parking_lot::MappedRwLockReadGuard<'_, HashMap<[u8; 16], HashSet<PackId>>> {
+        parking_lot::RwLockReadGuard::map(self.index_tables.read(), |tables| {
+            &tables.collection_shards
+        })
+    }
+
     fn collections_read(
         &self,
     ) -> parking_lot::MappedRwLockReadGuard<'_, HashMap<[u8; 16], ArcSwap<CollectionGeneration>>>
@@ -3036,6 +3096,9 @@ impl PackfileStorage {
     /// `(collection_id, entry count, memory usage in bytes, index capacity)`
     /// for every known collection, sorted by collection ID, in a single pass
     /// over the collection map.
+    /// In-memory index summaries only. A derived-run collection intentionally
+    /// has no `CollectionGeneration`, so it is absent here; its authoritative
+    /// frame counts live in the shard directory and derived run.
     pub fn collection_summaries(&self) -> Vec<CollectionSummary> {
         let tables = self.index_tables.read();
         tables
@@ -4641,6 +4704,20 @@ impl PackfileStorage {
         id: &NodeId,
     ) -> Result<Option<u64>, StorageError> {
         let gen_guard = self.generation(collection_id);
+        if gen_guard.is_none() && self.omits_collection_index(collection_id) {
+            let Some((slot, offset, _)) = self.newest_omitted_frame(collection_id, id)? else {
+                return Ok(None);
+            };
+            let shard = self.shards.get_shard(slot).ok_or_else(|| {
+                StorageError::Corrupt(format!("version lookup references missing shard {slot}"))
+            })?;
+            let record = self.read_at(
+                &shard,
+                offset,
+                self.shards.checksum_policy().verifies_reads(),
+            )?;
+            return Ok(record.metadata.and_then(|metadata| metadata.last_write_lsn));
+        }
         let Some(generation) = gen_guard.as_deref() else {
             return Ok(None);
         };
@@ -5492,9 +5569,10 @@ impl PackfileStorage {
         self.put_calls.fetch_add(1, Ordering::Relaxed);
         self.put_bytes
             .fetch_add(data.bytes.len() as u64, Ordering::Relaxed);
+        let omitted = self.omits_collection_index(collection_id);
         // Keep a new collection's first put out of a concurrent checkpoint's
         // fingerprint→snapshot window; existing collections hold `put_mutex`.
-        let _create_guard = if self.generation(collection_id).is_none() {
+        let _create_guard = if !omitted && self.generation(collection_id).is_none() {
             Some(self.collection_creation.read())
         } else {
             None
@@ -5502,6 +5580,19 @@ impl PackfileStorage {
         self.prepare_recreated_collection(collection_id)?;
         let (slot, offset, disk_bytes, published) =
             self.append_put_record(collection_id, id, data, metadata)?;
+        if omitted {
+            // Packs are the index's source of truth. Record the shard so
+            // retention keeps it, and clear a delete marker once the new
+            // generation's first frame is durable.
+            let pack_id = self.pack_id_for_slot(slot)?;
+            self.record_new_shard_collection(pack_id, collection_id, disk_bytes);
+            self.clear_deleted_collection(collection_id)?;
+            // No index entry changed, but the checkpoint carries the version
+            // baseline and pack coverage this frame advances.
+            self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
+            self.note_published_materialized(published);
+            return Ok(());
+        }
         if let Some(gen) = self.generation(collection_id) {
             if let Ok(inserted) =
                 self.insert_index(collection_id, &gen.index, id, slot, offset, removed)?
@@ -5669,6 +5760,38 @@ impl PackfileStorage {
         Ok(written)
     }
 
+    /// Append a batch for a collection whose packs are authoritative. Every
+    /// frame is published independently (as a single `put` would be), and no
+    /// index, cache, or delta entry is built.
+    fn put_many_omitted_locked(
+        &self,
+        collection_id: &[u8; 16],
+        entries: &[(NodeId, NodeData)],
+        metadatas: Option<&[Option<FrameMetadata>]>,
+    ) -> Result<usize, StorageError> {
+        self.prepare_recreated_collection(collection_id)?;
+        let mut written: usize = 0;
+        for (index, (id, data)) in entries.iter().enumerate() {
+            let metadata = metadatas
+                .and_then(|metadatas| metadatas.get(index))
+                .cloned()
+                .flatten();
+            let (slot, _offset, disk_bytes, published) =
+                self.append_put_record(collection_id, id, data, metadata)?;
+            let pack_id = self.pack_id_for_slot(slot)?;
+            self.record_new_shard_collection(pack_id, collection_id, disk_bytes);
+            self.note_published_materialized(published);
+            written = written.saturating_add(1);
+        }
+        // The first successful frame starts the new generation; only a
+        // preceding delete sets this marker, so later writes are unaffected.
+        self.clear_deleted_collection(collection_id)?;
+        // Packs changed even though no index did: the next sync must still
+        // persist coverage and this collection's version floor.
+        self.index_checkpoint_dirty.store(true, Ordering::Relaxed);
+        Ok(written)
+    }
+
     fn put_many_internal_locked(
         &self,
         collection_id: &[u8; 16],
@@ -5689,6 +5812,10 @@ impl PackfileStorage {
             self.journal().is_some(),
         )? {
             return Ok(0);
+        }
+
+        if self.omits_collection_index(collection_id) {
+            return self.put_many_omitted_locked(collection_id, entries, metadatas);
         }
 
         // Same comment as in `put`: a brand-new collection must be excluded
@@ -5902,6 +6029,70 @@ impl PackfileStorage {
 }
 
 impl PackfileStorage {
+    /// Newest physical frame for a key in a pack-authoritative collection.
+    /// Returns `(slot, offset, removed)` or `None` when the key has no frame in
+    /// the current generation.
+    fn newest_omitted_frame(
+        &self,
+        collection_id: &[u8; 16],
+        id: &NodeId,
+    ) -> Result<Option<(u16, u64, bool)>, StorageError> {
+        if self.is_deleted_collection(collection_id) {
+            return Ok(None);
+        }
+        let floor = self.collection_generation_floor(collection_id);
+        let mut best: Option<(u32, u64, u16, bool)> = None;
+        let verify = self.shards.checksum_policy().verifies_reads();
+        for (slot, shard) in self.shards.all_shards() {
+            if floor.is_some_and(|floor| shard.creation_seq < floor) {
+                continue;
+            }
+            for entry in
+                shard.scan_data_path(|path| packfile::scan_packfile_with_removal(path, verify))?
+            {
+                if entry.collection_id != *collection_id || entry.hash != *id {
+                    continue;
+                }
+                let position = (shard.creation_seq, entry.offset);
+                if best
+                    .as_ref()
+                    .is_none_or(|(seq, offset, _, _)| position >= (*seq, *offset))
+                {
+                    best = Some((shard.creation_seq, entry.offset, slot, entry.removed));
+                }
+            }
+        }
+        Ok(best.map(|(_, offset, slot, removed)| (slot, offset, removed)))
+    }
+
+    /// Point read for a collection with no in-memory index. The pack frame is
+    /// authoritative, so this scans frame headers and reads only the winning
+    /// payload.
+    fn get_omitted(
+        &self,
+        collection_id: &[u8; 16],
+        id: &NodeId,
+    ) -> Result<Option<NodeData>, StorageError> {
+        let Some((slot, offset, removed)) = self.newest_omitted_frame(collection_id, id)? else {
+            return Ok(None);
+        };
+        if removed {
+            return Ok(None);
+        }
+        let shard = self.shards.get_shard(slot).ok_or_else(|| {
+            StorageError::Corrupt(format!("read references missing shard {slot}"))
+        })?;
+        let record = self.read_at(
+            &shard,
+            offset,
+            self.shards.checksum_policy().verifies_reads(),
+        )?;
+        if record.hash != *id {
+            return Ok(None);
+        }
+        Ok(Some(NodeData::new(record.data)))
+    }
+
     fn get_internal(
         &self,
         collection_id: &[u8; 16],
@@ -5991,7 +6182,7 @@ impl StorageEngine for PackfileStorage {
         drop(put_guard);
 
         let keys = Self::scan_collection_keys(scanners, collection_id)?;
-        if generation.is_none() {
+        if generation.is_none() && !self.omits_collection_index(collection_id) {
             return Ok(Vec::new());
         }
         let mut live = Vec::with_capacity(keys.len());
@@ -6193,6 +6384,9 @@ impl StorageEngine for PackfileStorage {
                     .get(id)?
                     .and_then(|record| Self::run_node(record.op)));
             }
+            if self.omits_collection_index(collection_id) {
+                return self.get_omitted(collection_id, id);
+            }
         }
         self.get_internal(collection_id, id, self.point_for(collection_id))
     }
@@ -6225,6 +6419,12 @@ impl StorageEngine for PackfileStorage {
                 .into_iter()
                 .map(|record| record.and_then(|record| Self::run_node(record.op)))
                 .collect());
+        }
+        if self.omits_collection_index(collection_id) {
+            return ids
+                .iter()
+                .map(|id| self.get_omitted(collection_id, id))
+                .collect();
         }
         // As in `get`: pin the candidate shards and retry if a concurrent
         // repack swapped the generation (and so may have retired them) between
@@ -6575,7 +6775,13 @@ impl PackfileStorage {
                 )
                 .map(|values| values.first().is_some_and(Option::is_some));
         }
-        Ok(self.generation(collection_id).is_some())
+        Ok(self.generation(collection_id).is_some()
+            || (self.omits_collection_index(collection_id)
+                && !self.is_deleted_collection(collection_id)
+                && self
+                    .collection_shards_read()
+                    .get(collection_id)
+                    .is_some_and(|packs| !packs.is_empty())))
     }
 
     /// Resolve whether `node_id` is explicitly removed in the durable
@@ -6661,6 +6867,20 @@ impl PackfileStorage {
         generation.index.live_count()
     }
 
+    /// Count live records directly from packs for a collection with no
+    /// in-memory index. `None` when the collection is deleted.
+    fn omitted_live_count(&self, collection_id: &[u8; 16]) -> Result<Option<usize>, StorageError> {
+        if self.is_deleted_collection(collection_id) {
+            return Ok(None);
+        }
+        let maps = self.scan_collection_record_maps(std::slice::from_ref(collection_id))?;
+        let (live, _) = maps
+            .get(collection_id)
+            .cloned()
+            .unwrap_or_else(|| (HashMap::new(), HashMap::new()));
+        Ok(Some(live.len()))
+    }
+
     /// Return collection length at read-committed visibility.
     ///
     /// Explicitly removed keys are excluded from the count. Overlay puts and
@@ -6682,17 +6902,24 @@ impl PackfileStorage {
         // the durable count below is the whole answer.
         let overlay_guard = self.refresh_read_journal()?;
         let Some(overlay) = overlay_guard.as_ref() else {
-            let Some(generation) = self.generation(collection_id) else {
-                return Ok(None);
-            };
-            return Ok(Some(Self::durable_live_count(generation.as_ref())));
+            if let Some(generation) = self.generation(collection_id) {
+                return Ok(Some(Self::durable_live_count(generation.as_ref())));
+            }
+            if self.omits_collection_index(collection_id) {
+                return self.omitted_live_count(collection_id);
+            }
+            return Ok(None);
         };
         let puts = overlay.puts.get(collection_id);
         let deleted = overlay.delete_lsn.contains_key(collection_id);
         let generation = self.generation(collection_id);
-        let durable_len = generation.as_ref().map_or(0, |generation| {
+        let durable_len = if let Some(generation) = generation.as_ref() {
             Self::durable_live_count(generation.as_ref())
-        });
+        } else if self.omits_collection_index(collection_id) {
+            self.omitted_live_count(collection_id)?.unwrap_or(0)
+        } else {
+            0
+        };
 
         if deleted {
             return Ok(puts
