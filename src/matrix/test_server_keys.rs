@@ -565,43 +565,33 @@ fn each_provisional_binding_keeps_its_own_window() {
 }
 
 #[test]
-fn the_first_expired_ts_wins_and_a_future_one_is_dropped() {
+fn the_first_expired_ts_wins_even_when_it_is_ahead() {
     let (db, root) = open("expired");
     let active = [observed("ed25519:a", b"AAAA", 9_000)];
     merge(&db, &update("o", KeySighting::Direct, "d", &active, 1_000)).unwrap();
 
-    // A future value is malformed for that entry and consumes nothing.
-    let future = [retired(
-        "ed25519:a",
-        b"AAAA",
-        9_000,
-        1_000 + EXPIRED_TS_SKEW_MS + 1,
-    )];
+    // A value ahead of `now_ms` is a clock-skew observation, not a malformed
+    // entry: store it as signed and let the ordinary first-value rule apply.
+    let future_ts = 1_000 + EXPIRED_TS_SKEW_MS + 1;
+    let future = [retired("ed25519:a", b"AAAA", 9_000, future_ts)];
     let merged =
         update_server_keys(&db, &update("o", KeySighting::Direct, "d", &future, 1_000)).unwrap();
-    assert_eq!(merged.keys, Vec::new(), "the entry is dropped");
-    assert_eq!(merged.issues[0].kind, KeyIssueKind::FutureExpiredTs);
+    assert_eq!(merged.keys[0].expired_ts, Some(future_ts));
+    assert_eq!(merged.issues.len(), 0);
     assert_eq!(
         read_server_key(db.server_info(), b"o", b"ed25519:a")
             .unwrap()
             .unwrap()
             .expired_ts,
-        None
+        Some(future_ts)
     );
 
-    // The first sane value is assigned, prospectively and without comment.
-    let first = [retired("ed25519:a", b"AAAA", 9_000, 900)];
-    let merged =
-        update_server_keys(&db, &update("o", KeySighting::Direct, "d", &first, 1_000)).unwrap();
-    assert_eq!(merged.keys[0].expired_ts, Some(900));
-    assert_eq!(merged.issues.len(), 0);
-
     // A different one, earlier or later, is reported and ignored.
-    for other in [800, 950] {
+    for other in [900, 800, future_ts + 1] {
         let later = [retired("ed25519:a", b"AAAA", 9_000, other)];
         let merged =
             update_server_keys(&db, &update("o", KeySighting::Direct, "d", &later, 1_000)).unwrap();
-        assert_eq!(merged.keys[0].expired_ts, Some(900));
+        assert_eq!(merged.keys[0].expired_ts, Some(future_ts));
         assert_eq!(merged.issues[0].kind, KeyIssueKind::ExpiredTsConflict);
     }
     drop(db);
