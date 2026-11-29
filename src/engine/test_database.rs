@@ -4823,6 +4823,72 @@ fn a_configured_run_collection_round_trips_through_the_database() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(feature = "multi-reader")]
+#[test]
+fn read_committed_worker_attaches_and_reloads_a_run_collection() {
+    let root = test_root("run_collection_read_only_worker");
+    let collection = [0x42; 16];
+    let key = [0x11; 16];
+    let config = crate::packfile::storage::RunCollectionConfig {
+        collection_id: collection,
+        value_len: 8,
+    };
+    let database =
+        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap();
+    let reader = PackfileStorage::open_read_committed_shared_with_run_collection(
+        database.layout().pool_path(ShardType::State),
+        database.layout().shared_wal_path(),
+        ShardType::State,
+        config,
+    )
+    .unwrap();
+
+    let txn = database.begin_transaction();
+    txn.put(
+        ShardType::State,
+        collection,
+        key,
+        &NodeData::new(bytes::Bytes::from_static(b"12345678")),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    let visible = reader.get_read_committed(&collection, &[key]).unwrap();
+    assert_eq!(visible[0].as_ref().unwrap().bytes.as_ref(), b"12345678");
+
+    database.pool(ShardType::State).sync_all().unwrap();
+    database
+        .pool(ShardType::State)
+        .force_index_checkpoint()
+        .unwrap();
+    let visible = reader.get_read_committed(&collection, &[key]).unwrap();
+    assert_eq!(visible[0].as_ref().unwrap().bytes.as_ref(), b"12345678");
+    assert!(
+        reader.stats().read_reloads >= 1,
+        "checkpoint reload should also advance the attached run manifest"
+    );
+
+    drop(reader);
+    drop(database);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "multi-reader")]
+#[test]
+fn read_committed_worker_refuses_an_unconfigured_run_collection() {
+    let root = test_root("run_collection_read_only_unconfigured");
+    let collection = [0x42; 16];
+    let database =
+        Database::open_with_policies(root.clone(), run_collection_policies(collection)).unwrap();
+    let result = PackfileStorage::open_read_committed_shared(
+        database.layout().pool_path(ShardType::State),
+        database.layout().shared_wal_path(),
+        ShardType::State,
+    );
+    assert!(result.is_err(), "a reader must not silently miss run data");
+    drop(database);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_pool_with_runs_but_no_configuration_refuses_to_open() {
     let root = test_root("run_collection_unconfigured");

@@ -97,6 +97,9 @@ impl PackfileStorage {
         store.set_stats_enabled(config.stats_enabled);
         store.set_point_random_mmap(config.point_random_mmap);
         store.set_point_random_mmap_index(config.ordered_index_point_random_mmap);
+        store.refuse_unconfigured_runs().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?;
         Ok(store)
     }
 
@@ -209,7 +212,7 @@ impl PackfileStorage {
     /// Returns `io::Error` if the directory can't be read, has no shards
     /// yet, or a writer already holds the exclusive lock.
     pub fn open_read_only(base_dir: PathBuf) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
+        let store = Self::open_with_options(
             base_dir,
             DEFAULT_CACHE_CAPACITY,
             None,
@@ -217,7 +220,11 @@ impl PackfileStorage {
             None,
             true,
             packfile::ChecksumPolicy::Full,
-        )
+        )?;
+        store.refuse_unconfigured_runs().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?;
+        Ok(store)
     }
 
     /// Open a packfile storage as a read-only observer with an explicit
@@ -231,7 +238,7 @@ impl PackfileStorage {
         base_dir: PathBuf,
         checksum_policy: packfile::ChecksumPolicy,
     ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
+        let store = Self::open_with_options(
             base_dir,
             DEFAULT_CACHE_CAPACITY,
             None,
@@ -239,7 +246,11 @@ impl PackfileStorage {
             None,
             true,
             checksum_policy,
-        )
+        )?;
+        store.refuse_unconfigured_runs().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?;
+        Ok(store)
     }
 
     /// Open a read-only observer with explicit decoded-node cache and
@@ -255,7 +266,7 @@ impl PackfileStorage {
         cache_capacity: usize,
         checksum_policy: packfile::ChecksumPolicy,
     ) -> Result<Self, std::io::Error> {
-        Self::open_with_options(
+        let store = Self::open_with_options(
             base_dir,
             cache_capacity,
             None,
@@ -263,7 +274,38 @@ impl PackfileStorage {
             None,
             true,
             checksum_policy,
+        )?;
+        store.refuse_unconfigured_runs().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+        })?;
+        Ok(store)
+    }
+
+    /// Open a non-mutating snapshot with one run-backed collection attached.
+    ///
+    /// Unlike [`Self::open_read_only`], this requires the pool's existing run
+    /// manifest and validates it without cleaning up files in the shared run
+    /// directory.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the pool, run manifest or run files cannot be
+    /// read, or if the configured collection conflicts with pack data.
+    pub fn open_read_only_with_run_collection(
+        base_dir: PathBuf,
+        config: super::RunCollectionConfig,
+    ) -> Result<Self, StorageError> {
+        let store = Self::open_with_options(
+            base_dir,
+            DEFAULT_CACHE_CAPACITY,
+            None,
+            false,
+            None,
+            true,
+            packfile::ChecksumPolicy::Full,
         )
+        .map_err(StorageError::Io)?;
+        store.attach_read_only_run_collection(config)?;
+        Ok(store)
     }
 
     /// Open a read-only observer with the read-committed journal overlay
@@ -315,6 +357,24 @@ impl PackfileStorage {
         pool: crate::layout::ShardType,
     ) -> Result<Self, StorageError> {
         let store = Self::open_read_only(base_dir)?;
+        store.enable_read_journal_shared(wal_path, pool)?;
+        Ok(store)
+    }
+
+    /// Open a read-only worker on a shared WAL with one configured run-backed
+    /// collection attached before the journal overlay is scanned.
+    ///
+    /// # Errors
+    /// Fails closed if the run collection is missing, invalid, or conflicts
+    /// with pack data, or if the read-only pool/journal cannot be opened.
+    #[cfg(feature = "multi-reader")]
+    pub fn open_read_committed_shared_with_run_collection(
+        base_dir: PathBuf,
+        wal_path: impl AsRef<Path>,
+        pool: crate::layout::ShardType,
+        config: super::RunCollectionConfig,
+    ) -> Result<Self, StorageError> {
+        let store = Self::open_read_only_with_run_collection(base_dir, config)?;
         store.enable_read_journal_shared(wal_path, pool)?;
         Ok(store)
     }

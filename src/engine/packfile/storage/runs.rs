@@ -102,6 +102,41 @@ pub(crate) struct RunBinding {
 }
 
 impl RunBinding {
+    /// Open an existing run-backed collection without mutating its directory.
+    /// This is for read-only workers sharing the writer's run files.
+    ///
+    /// # Errors
+    /// Refuses a missing manifest or any run directory this pool configuration
+    /// does not name; propagates validation and I/O errors.
+    pub(crate) fn open_read_only(
+        pool_dir: &Path,
+        config: RunCollectionConfig,
+    ) -> Result<Self, StorageError> {
+        let name = directory_name(config.collection_id);
+        let names = run_directories(pool_dir).map_err(StorageError::Io)?;
+        if !names.iter().any(|entry| entry == &name) {
+            return Err(refuse(format!(
+                "pool {} has no run store for configured collection {name}",
+                pool_dir.display()
+            )));
+        }
+        if let Some(other) = names.iter().find(|entry| **entry != name) {
+            return Err(refuse(format!(
+                "pool {} has unconfigured run collection {other}",
+                pool_dir.display()
+            )));
+        }
+        let dir = pool_dir.join(RUNS_DIR).join(&name);
+        let store = RunStore::open_read_only(&dir, config.collection_id, config.value_len)
+            .map_err(store_error)?;
+        let covered = store.coverage_lsn();
+        Ok(Self {
+            collection_id: config.collection_id,
+            store: RwLock::new(store),
+            covered: AtomicU64::new(covered),
+        })
+    }
+
     /// Open the configured collection, creating it only for a pool that
     /// provably never held it.
     ///
@@ -180,6 +215,16 @@ impl RunBinding {
         ids: &[[u8; 16]],
     ) -> Result<Vec<Option<RunRecord>>, StorageError> {
         self.store.read().get_many(ids).map_err(store_error)
+    }
+
+    /// Refresh this read-only binding from the writer's newest manifest.
+    pub(crate) fn reload_read_only(&self) -> Result<bool, StorageError> {
+        let mut store = self.store.write();
+        let changed = store.reload().map_err(store_error)?;
+        if changed {
+            self.covered.store(store.coverage_lsn(), Ordering::Release);
+        }
+        Ok(changed)
     }
 
     /// Every live record, flushed or not, from one view of the store. They are
