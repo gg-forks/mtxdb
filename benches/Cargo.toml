@@ -136,6 +136,11 @@ name = "txn_contention"
 path = "txn_contention.rs"
 harness = false
 
+[[bench]]
+name = "derived_runs_scale"
+path = "derived_runs_scale.rs"
+harness = false
+
 # Concurrent writers while a reader catches up through bounded WAL replay pages.
 [[bench]]
 name = "replay_paging"
