@@ -115,11 +115,12 @@ fn count_files_with_extension(path: &Path, extension: &str) -> u64 {
 
 fn print_memory(label: &str) {
     println!(
-        "BENCH {label} VmRSS_KiB={} VmHWM_KiB={} RssAnon_KiB={} RssFile_KiB={}",
+        "BENCH {label} VmRSS_KiB={} VmHWM_KiB={} RssAnon_KiB={} RssFile_KiB={} RssShmem_KiB={}",
         status_kib("VmRSS"),
         status_kib("VmHWM"),
         status_kib("RssAnon"),
-        status_kib("RssFile")
+        status_kib("RssFile"),
+        status_kib("RssShmem")
     );
 }
 
