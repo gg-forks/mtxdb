@@ -49,14 +49,13 @@ use crate::packfile::PackId;
 
 /// Magic identifying the persisted-index checkpoint format.
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"MTXI0002";
-/// Current v4 wire version (see [`CheckpointHeader::version`]).
+/// Current v1 wire version (see [`CheckpointHeader::version`]).
 ///
 /// This is a hard-cutover format; a mismatched version causes the checkpoint
-/// to be rebuilt rather than decoded through a different layout. Version 3
-/// checkpoints were already published and may exist in benchmark directories,
-/// so version 4 gives the omitted-shard entry its 48-byte layout (a frame
-/// count beside the physical bytes) without reinterpreting a v3 file.
-pub const CHECKPOINT_VERSION: u32 = 4;
+/// to be rebuilt rather than decoded through a different layout. The only
+/// deployed format is `MTXI0001`/v1, so `MTXI0002`/v1 is a distinct format and
+/// every layout change since that deployment is rolled into it in place.
+pub const CHECKPOINT_VERSION: u32 = 1;
 /// File name of the persisted index checkpoint inside a store's base dir.
 pub const INDEX_CHECKPOINT_FILE: &str = "index.checkpoint";
 
@@ -104,7 +103,7 @@ static CHECKPOINT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// A checkpoint read off disk, validated enough to trust for index rebuild.
 #[derive(Debug)]
 pub struct LoadedCheckpoint {
-    /// Wire-format version; only version 4 checkpoints are accepted.
+    /// Wire-format version; only version 1 `MTXI0002` checkpoints are accepted.
     pub version: u32,
     /// The pack-fingerprint the checkpoint was written against.
     pub fingerprint: u64,
@@ -536,7 +535,7 @@ fn write_checkpoint_sections(
     Ok(())
 }
 
-/// Write an MTXI0002/v4 checkpoint atomically from validated bucket snapshots.
+/// Write an MTXI0002/v1 checkpoint atomically from validated bucket snapshots.
 ///
 /// The snapshots and their pack fingerprint must describe the same captured
 /// storage state. Each collection's generation is stored in the directory for

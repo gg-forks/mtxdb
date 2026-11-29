@@ -83,9 +83,9 @@ pub struct CheckpointHeader {
     /// combined. Verified
     /// once, in full, at read time.
     pub content_crc32: u32,
-    /// Byte length of the sorted omitted-collection ID section (v4).
+    /// Byte length of the sorted omitted-collection ID section.
     pub omitted_covered_bytes: u64,
-    /// Byte length of the sorted omitted-shard inventory section (v4). Each
+    /// Byte length of the sorted omitted-shard inventory section. Each
     /// entry is 48 bytes: collection id, pack id, record count, physical bytes.
     pub omitted_shard_bytes: u64,
     /// Journal LSN whose mutations this checkpoint's index snapshot already
