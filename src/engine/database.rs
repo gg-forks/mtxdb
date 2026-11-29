@@ -1105,7 +1105,18 @@ impl Database {
                 omitted,
             )?
             .with_append_policy(policy.append_policy);
-            let pending_run = prepare_run_collection(&store, &coordinator, shard, policy, &layout)?;
+            let pending_run = prepare_run_collection(
+                &store,
+                &coordinator,
+                shard,
+                policy,
+                &layout,
+                (!scan.created).then(|| {
+                    coordinator
+                        .reclaimed_history_through(shard)
+                        .max(scan.base_lsn.saturating_sub(1))
+                }),
+            )?;
             store.set_stats_enabled(config.stats_enabled);
             store.set_point_random_mmap(config.point_random_mmap);
             store.set_point_random_mmap_index(config.ordered_index_point_random_mmap);
@@ -1116,7 +1127,14 @@ impl Database {
             // generation, which in turn makes the next sync write a
             // whole-index snapshot: per-sync cost proportional to the store.
             store.set_refresh_on_miss(false);
-            finish_open_pool(&store, &coordinator, shard, &layout, pending_run)?;
+            finish_open_pool(
+                &store,
+                &coordinator,
+                shard,
+                &layout,
+                policy.run_collection,
+                pending_run,
+            )?;
             pools.push(Arc::new(store));
         }
         let pools: [Arc<PackfileStorage>; POOL_COUNT] = pools.try_into().map_err(|_| {
@@ -1487,11 +1505,24 @@ fn finish_open_pool(
     coordinator: &Arc<JournalCoordinator>,
     shard: ShardType,
     layout: &DatabaseLayout,
+    configured_run: Option<crate::packfile::storage::RunCollectionConfig>,
     pending_run: Option<(crate::packfile::storage::RunCollectionConfig, Option<u64>)>,
 ) -> Result<(), StorageError> {
     store.enable_shared_journal(Arc::clone(coordinator), shard)?;
     store.replay_journal()?;
-    if let Some((run_config, prior_covered)) = pending_run {
+    let rebuild = pending_run.or_else(|| {
+        configured_run.and_then(|run_config| {
+            store
+                .run_binding(&run_config.collection_id)
+                .filter(|binding| binding.is_degraded())
+                .and_then(|_| {
+                    store
+                        .detach_run_binding(&run_config.collection_id)
+                        .map(|prior| (run_config, Some(prior)))
+                })
+        })
+    });
+    if let Some((run_config, prior_covered)) = rebuild {
         finish_run_rebuild(store, coordinator, shard, layout, run_config, prior_covered)?;
     }
     // A rescan leaves no checkpoint describing the pack set, so every later
@@ -1519,6 +1550,7 @@ fn prepare_run_collection(
     shard: ShardType,
     policy: &PoolPolicy,
     layout: &DatabaseLayout,
+    wal_floor_lsn: Option<u64>,
 ) -> Result<Option<(crate::packfile::storage::RunCollectionConfig, Option<u64>)>, StorageError> {
     let Some(run_config) = policy.run_collection else {
         store.refuse_unconfigured_runs()?;
@@ -1527,7 +1559,12 @@ fn prepare_run_collection(
     store.configure_run_collection(run_config);
     store.validate_pack_backing_coverage(&run_config.collection_id)?;
     let pool_dir = layout.pool_path(shard);
-    match runs::inspect_run_store(&pool_dir, run_config, store.pack_durable_coverage())? {
+    match runs::inspect_run_store(
+        &pool_dir,
+        run_config,
+        store.pack_durable_coverage(),
+        wal_floor_lsn,
+    )? {
         runs::RunReadiness::Attach(binding) => {
             let floor = store.attach_run_binding(*binding);
             coordinator.raise_version_floor(shard, run_config.collection_id, floor);

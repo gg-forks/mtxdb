@@ -26,6 +26,24 @@ use crate::storage::StorageError;
 
 const RUNS_DIR: &str = "runs";
 
+#[cfg(test)]
+static FAIL_NEXT_RUN_APPLY: std::sync::Mutex<Option<[u8; 16]>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn fail_next_run_apply_for_test(collection_id: [u8; 16]) {
+    *FAIL_NEXT_RUN_APPLY
+        .lock()
+        .expect("run apply test hook mutex") = Some(collection_id);
+}
+
+#[cfg(test)]
+pub(crate) fn run_apply_failure_pending_for_test() -> bool {
+    FAIL_NEXT_RUN_APPLY
+        .lock()
+        .expect("run apply test hook mutex")
+        .is_some()
+}
+
 /// A live record's id and value.
 pub(crate) type LiveRecord = ([u8; 16], Vec<u8>);
 
@@ -90,6 +108,7 @@ pub(crate) fn inspect_run_store(
     pool_dir: &Path,
     config: RunCollectionConfig,
     pack_coverage: u64,
+    wal_floor_lsn: Option<u64>,
 ) -> Result<RunReadiness, StorageError> {
     let dir = run_collection_dir(pool_dir, config.collection_id);
     let expected = directory_name(config.collection_id);
@@ -112,7 +131,13 @@ pub(crate) fn inspect_run_store(
                 )));
             }
             let covered = store.coverage_lsn();
-            if covered == pack_coverage {
+            // A lagging run can attach when every missing group is still in
+            // the WAL. `wal_floor_lsn` is the newest history no longer
+            // available there (including the segment's first retained LSN
+            // minus one).
+            let wal_covers_gap = covered == pack_coverage
+                || (covered < pack_coverage && wal_floor_lsn.is_some_and(|floor| covered >= floor));
+            if wal_covers_gap {
                 Ok(RunReadiness::Attach(Box::new(RunBinding::from_store(
                     config.collection_id,
                     store,
@@ -381,6 +406,18 @@ impl RunBinding {
         };
         if *collection_id != self.collection_id {
             return Ok(false);
+        }
+        #[cfg(test)]
+        {
+            let mut fail = FAIL_NEXT_RUN_APPLY
+                .lock()
+                .expect("run apply test hook mutex");
+            if fail.as_ref() == Some(collection_id) {
+                *fail = None;
+                return Err(StorageError::Internal(
+                    "injected run apply failure".to_owned(),
+                ));
+            }
         }
         let mut store = self.store.write();
         match write {

@@ -2827,6 +2827,15 @@ impl PackfileStorage {
         self.run_bindings.read().get(collection_id).cloned()
     }
 
+    /// Remove a run binding after startup replay found it unusable. Packs remain
+    /// authoritative, so the caller can rebuild and attach a fresh binding.
+    pub(crate) fn detach_run_binding(&self, collection_id: &[u8; 16]) -> Option<u64> {
+        self.run_bindings
+            .write()
+            .remove(collection_id)
+            .map(|binding| binding.covered_lsn())
+    }
+
     #[cfg(test)]
     pub(crate) fn has_collection_index_for_test(&self, collection_id: &[u8; 16]) -> bool {
         self.collections_read().contains_key(collection_id)
@@ -6429,7 +6438,7 @@ impl StorageEngine for PackfileStorage {
                 self.put_many_internal_locked(collection_id, &to_append, None)?;
             }
         } else {
-            if self.collection_exists(collection_id) {
+            if self.try_collection_exists(collection_id)? {
                 return Err(StorageError::Internal(
                     "genesis metadata must be written before the collection's first record"
                         .to_owned(),
@@ -6529,7 +6538,7 @@ impl StorageEngine for PackfileStorage {
 
             self.put_internal_locked(collection_id, node_id, data, None)?;
         } else {
-            if self.collection_exists(collection_id) {
+            if self.try_collection_exists(collection_id)? {
                 return Err(StorageError::Internal(
                     "genesis metadata must be written before the collection's first record"
                         .to_owned(),
@@ -6921,6 +6930,7 @@ impl PackfileStorage {
     /// Returns a storage or journal-overlay error when the authoritative
     /// read-committed lookup cannot be completed.
     pub fn try_collection_exists(&self, collection_id: &[u8; 16]) -> Result<bool, StorageError> {
+        self.check_collection_healthy(collection_id)?;
         if self.transaction_overlay_users.load(Ordering::Acquire) != 0 {
             return self
                 .get_read_committed(
@@ -7679,7 +7689,9 @@ impl PackfileStorage {
         if self.journal().is_none() {
             return Ok(0);
         }
-        let covered = self.durable_coverage();
+        // Replaying into a lagging attached run must not duplicate pack
+        // frames that are already in the durable pack checkpoint.
+        let covered = self.pack_durable_coverage();
         self.note_materialized_lsn(covered);
         let groups = self.journal_recovery.lock().clone();
         self.replaying.store(true, Ordering::SeqCst);

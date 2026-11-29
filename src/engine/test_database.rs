@@ -6376,6 +6376,8 @@ fn degraded_derived_run_blocks_reads_but_packs_accept_writes_and_rebuild() {
         assert!(pool.get_many(&collection, &[key]).is_err());
         assert!(pool.scan_collection(&collection).is_err());
         assert!(pool.get_with_record_versions(&collection, &[key]).is_err());
+        assert!(pool.try_collection_exists(&collection).is_err());
+        assert!(!pool.collection_exists(&collection));
         let txn = db.begin_transaction();
         assert!(txn
             .expect_record_version(ShardType::State, collection, key, 0)
@@ -6457,6 +6459,7 @@ fn derived_run_rebuilds_missing_damaged_and_lagging_manifests() {
                     PackfileStorage::read_journal_lsn(&pool_dir) > old_run.coverage_lsn(),
                     "the restored manifest must lag beyond the reclaimed WAL floor"
                 );
+                std::fs::remove_file(root.join("wal.bin")).unwrap();
             }
             _ => unreachable!(),
         }
@@ -6514,6 +6517,126 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
         let entry = entry.unwrap();
         std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
     }
+}
+
+#[test]
+fn lagging_derived_run_catches_up_from_retained_wal_without_rebuild() {
+    let root = test_root("derived_run_retained_wal_catchup");
+    let collection = [0xD6; 16];
+    let sibling = [0xD7; 16];
+    let k1 = node(1);
+    let k2 = node(2);
+    let sibling_key = node(3);
+    let policies = run_collection_policies(collection);
+    let run_dir = run_dir_for(&root, collection);
+    let original_manifest;
+    let original_run_file;
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, k1, &data(b"first006"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+        original_manifest = newest_run_manifest(&run_dir);
+        original_run_file = std::fs::read_dir(&run_dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "run"))
+            .unwrap();
+
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, k2, &data(b"second06"))
+            .unwrap();
+        txn.put(ShardType::State, sibling, sibling_key, &data(b"sibling!"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.coordinator().sync().unwrap();
+        // Advance the pack checkpoint without flushing the run manifest.
+        db.pool(ShardType::State).force_index_checkpoint().unwrap();
+        assert_eq!(newest_run_manifest(&run_dir), original_manifest);
+        let old_run = crate::index::run_store::RunStore::open(&run_dir, collection, 8).unwrap();
+        assert!(
+            PackfileStorage::read_journal_lsn(&db.layout().pool_path(ShardType::State))
+                > old_run.coverage_lsn(),
+            "the checkpoint should advance packs beyond the run manifest"
+        );
+    }
+
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    let pool = db.pool(ShardType::State);
+    assert!(
+        original_run_file.exists(),
+        "WAL catch-up keeps the old run; a cold rebuild replaces it"
+    );
+    assert_eq!(
+        pool.get(&collection, &k2).unwrap().unwrap().bytes.as_ref(),
+        b"second06"
+    );
+    assert_eq!(
+        pool.get(&sibling, &sibling_key)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"sibling!"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn startup_rebuilds_a_run_if_retained_wal_replay_degrades_it() {
+    let root = test_root("derived_run_startup_replay_failure");
+    let collection = [0xD8; 16];
+    let key1 = node(1);
+    let key2 = node(2);
+    let policies = run_collection_policies(collection);
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, key1, &data(b"first008"))
+            .unwrap();
+        txn.commit().unwrap();
+        db.pool(ShardType::State).sync_all().unwrap();
+    }
+    {
+        let db = Database::open_with_policies(root.clone(), policies).unwrap();
+        let txn = db.begin_transaction();
+        txn.put(ShardType::State, collection, key2, &data(b"second08"))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    crate::packfile::storage::runs::fail_next_run_apply_for_test(collection);
+    let db = Database::open_with_policies(root.clone(), policies).unwrap();
+    assert!(
+        !crate::packfile::storage::runs::run_apply_failure_pending_for_test(),
+        "startup replay must exercise the injected run failure"
+    );
+    let pool = db.pool(ShardType::State);
+    assert!(pool
+        .run_binding(&collection)
+        .is_some_and(|binding| !binding.is_degraded()));
+    assert_eq!(
+        pool.get(&collection, &key1)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"first008"
+    );
+    assert_eq!(
+        pool.get(&collection, &key2)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .as_ref(),
+        b"second08"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -6603,6 +6726,7 @@ fn reopen_rebuilds_an_older_derived_run_from_newer_packs() {
     std::fs::remove_dir_all(&dir).unwrap();
     copy_tree(&backup, &dir);
     std::fs::remove_dir_all(&backup).unwrap();
+    std::fs::remove_file(root.join("wal.bin")).unwrap();
 
     let db = Database::open_with_policies(root.clone(), policies).unwrap();
     let pool = db.pool(ShardType::State);
