@@ -2784,7 +2784,6 @@ impl PackfileStorage {
     /// Returns the store's delete floor so the caller can seed the journal's
     /// absent-record version floor before any version is pruned.
     #[cfg(test)]
-    #[cfg(test)]
     pub(crate) fn attach_run_collection(
         &self,
         config: RunCollectionConfig,

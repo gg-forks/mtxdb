@@ -6236,7 +6236,6 @@ fn derived_run_collection_dual_writes_without_a_collection_index() {
         let db = Database::open_with_policies(root.clone(), policies).unwrap();
         let pool = db.pool(ShardType::State);
         assert!(!pool.has_collection_index_for_test(&collection));
-        assert!(!pool.has_collection_index_for_test(&collection));
 
         let txn = db.begin_transaction();
         txn.put(ShardType::State, collection, k1, &data(b"first001"))
@@ -6283,7 +6282,6 @@ fn derived_run_collection_dual_writes_without_a_collection_index() {
             .unwrap();
         pool.sync_all().unwrap();
         assert!(!pool.has_collection_index_for_test(&collection));
-        assert!(!pool.has_collection_index_for_test(&collection));
         assert!(pool.get(&collection, &k1).unwrap().is_none());
         assert_eq!(
             pool.get(&collection, &k2).unwrap().unwrap().bytes.as_ref(),
@@ -6297,7 +6295,6 @@ fn derived_run_collection_dual_writes_without_a_collection_index() {
     {
         let db = Database::open_with_policies(root.clone(), policies).unwrap();
         let pool = db.pool(ShardType::State);
-        assert!(!pool.has_collection_index_for_test(&collection));
         assert!(!pool.has_collection_index_for_test(&collection));
         assert!(pool.get(&collection, &k1).unwrap().is_none());
         assert_eq!(
