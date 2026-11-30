@@ -779,20 +779,24 @@ fn retired_keys_are_evicted_in_the_msc_order_and_keep_their_digest() {
         &with_limits(update("o", KeySighting::Direct, "d", &old, 1_000), limits),
     )
     .unwrap();
-    // Corroborated `c` first; then the later retirement `u`; `y` and `z` tie
-    // on time and sort by key id, but only one slot is left after `c` and `u`.
+    // The later retirement `u` first; `y` and `z` tie on time and sort by key
+    // id, so `y` takes the last slot and `z` is evicted just before the
+    // corroborated but older `c`.
     let kept: Vec<_> = read_server_keys(db.server_info(), b"o")
         .unwrap()
         .into_iter()
         .filter(|key| !key.is_evicted())
         .map(|key| key.key_id)
         .collect();
-    assert_eq!(kept, [b"ed25519:c".to_vec(), b"ed25519:u".to_vec()]);
+    assert_eq!(kept, [b"ed25519:u".to_vec(), b"ed25519:y".to_vec()]);
     let kinds: Vec<_> = merged.issues.iter().map(|issue| issue.kind).collect();
-    assert_eq!(kinds, [KeyIssueKind::Evicted; 2]);
+    assert_eq!(
+        kinds,
+        [KeyIssueKind::Evicted, KeyIssueKind::EvictedCorroborated]
+    );
 
     // The evicted key id still collides with a different body.
-    let clash = [retired("ed25519:y", b"XXXX", 9_000, 500)];
+    let clash = [retired("ed25519:z", b"XXXX", 9_000, 500)];
     let again = update_server_keys(
         &db,
         &with_limits(update("o", KeySighting::Direct, "d", &clash, 1_100), limits),

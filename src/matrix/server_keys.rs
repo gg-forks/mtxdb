@@ -175,8 +175,8 @@ pub struct ServerKey {
     pub first_seen_ms: u64,
     /// The last time the key was seen active; `0` if it never was.
     pub last_active_ms: u64,
-    /// Whether this receiver itself observed the key active. It changes the
-    /// retired-key eviction order and nothing else.
+    /// Whether this receiver itself observed the key active. It only labels an
+    /// eviction as the flood signal; it does not change the eviction order.
     pub corroborated: bool,
     /// The key vanished from the origin's responses without an `expired_ts`, so
     /// it counts as retired at `last_active_ms`.
@@ -1038,8 +1038,9 @@ pub const MAX_KEY_ID_BYTES: usize = 255;
 ///
 /// A key whose bound body any event pins is neither counted nor evicted.
 ///
-/// The order is corroborated before uncorroborated, then retirement timestamp
-/// descending, then `algorithm:key_id` ascending. Evicting clears the key bytes
+/// The order is retirement timestamp descending, then `algorithm:key_id`
+/// ascending, then body digest ascending. Corroboration does not affect the
+/// order; it only labels a corroborated eviction. Evicting clears the key bytes
 /// and keeps the digest binding. Returns the issues for the keys evicted now.
 fn retire_and_evict(
     current: &mut BTreeMap<[u8; 16], ServerKey>,
@@ -1063,10 +1064,10 @@ fn retire_and_evict(
         })
         .collect();
     retained.sort_by(|a, b| {
-        b.corroborated
-            .cmp(&a.corroborated)
-            .then(b.retirement_ts().cmp(&a.retirement_ts()))
+        b.retirement_ts()
+            .cmp(&a.retirement_ts())
             .then(a.key_id.cmp(&b.key_id))
+            .then(a.digest.cmp(&b.digest))
     });
     let evicted: Vec<(Vec<u8>, bool)> = retained
         .into_iter()
