@@ -3767,6 +3767,9 @@ fn cmd_flags_single(
     limit: usize,
     rebuild: bool,
 ) -> anyhow::Result<()> {
+    if !room.starts_with('!') {
+        bail!("flags takes a Matrix room ID (starting with `!`), got `{room}`");
+    }
     let layout = open_layout(cli)?;
     let db = open_database(layout.root().to_path_buf())
         .with_context(|| format!("opening database at {}", layout.root().display()))?;
