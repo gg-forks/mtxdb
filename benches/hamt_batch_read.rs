@@ -1,12 +1,13 @@
 //! Warm multi-key HAMT lookup: sequential spine reads vs depth-batched reads.
 //!
-//! Builds one persisted CHAMP collection, then compares
-//! [`HamtCollection::get_many`] with [`HamtCollection::get_many_batched`] for
-//! several query widths. Each measurement resets the storage counters and
-//! prints the actual `get`/`get_many` plan counters, so call counts and
-//! reported offset runs are observable rather than inferred.
+//! Builds a persisted CHAMP collection in two histories (one bulk transaction
+//! and many incremental commits), then compares
+//! [`HamtCollection::get_many`] with [`HamtCollection::get_many_batched`] under
+//! each [`ReadPlanPolicy`]. Each measurement resets the storage counters and
+//! evicts the resident decoded-node cache, so the reported `get`/`get_many`
+//! plan counters reflect packfile candidates rather than a warm node cache.
 //!
-//! The page cache is not evicted: these are warm-read plan measurements. Use
+//! The OS page cache is not evicted: these are warm-plan measurements. Use
 //! `read_plan` for cold-cache disk-byte experiments.
 //!
 //! Run with:
@@ -18,18 +19,64 @@
 //! Environment:
 //! - `MTXDB_HAMT_RECORDS` (default 32768)
 //! - `MTXDB_HAMT_QUERIES` (comma-separated widths, default `1,8,32,64`)
+//! - `MTXDB_HAMT_FRAGMENT_CHUNK` (default 1024 records per commit)
 //! - `MTXDB_BENCH_ROOT` (scratch root override)
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use mtxdb::hamt::{build_hamt, StructuralHash};
+use mtxdb::hamt::{build_hamt, PersistedInternalNode, StructuralHash};
 use mtxdb::hamt_store::{encode_nodes, put_nodes, HamtCollection};
-use mtxdb::{Database, ReadPlanPolicy, ShardType};
+use mtxdb::{Database, PackfileStorage, ReadPlanPolicy, ShardType};
 
 const KEY: &[u8] = b"mtxdb-hamt-batch-bench";
 const COLLECTION: [u8; 16] = [0xB7; 16];
+
+#[derive(Clone, Copy)]
+enum BuildShape {
+    Bulk,
+    Fragmented,
+}
+
+impl BuildShape {
+    const ALL: [Self; 2] = [Self::Bulk, Self::Fragmented];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bulk => "bulk",
+            Self::Fragmented => "fragmented",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PolicyMode {
+    Disabled,
+    RandomAdvice,
+    Prefetch,
+}
+
+impl PolicyMode {
+    const ALL: [Self; 3] = [Self::Disabled, Self::RandomAdvice, Self::Prefetch];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::RandomAdvice => "random-advice",
+            Self::Prefetch => "prefetch",
+        }
+    }
+
+    fn policy(self) -> ReadPlanPolicy {
+        match self {
+            Self::Disabled => ReadPlanPolicy::disabled(),
+            Self::RandomAdvice => ReadPlanPolicy::random_advice(),
+            Self::Prefetch => ReadPlanPolicy::prefetch(),
+        }
+    }
+}
 
 fn bench_root() -> PathBuf {
     std::env::var_os("MTXDB_BENCH_ROOT")
@@ -75,58 +122,131 @@ fn keys(records: usize, width: usize) -> Vec<u64> {
     keys
 }
 
-fn main() {
-    let records = env_usize("MTXDB_HAMT_RECORDS", 32_768);
-    assert!(records > 0, "MTXDB_HAMT_RECORDS must be positive");
-
-    let dir = bench_root();
-    let _ = fs::remove_dir_all(&dir);
-    let db = Database::open(dir.clone()).expect("open benchmark database");
-    let entries = (0..records)
+fn entries(records: usize) -> Vec<(u64, Vec<u8>)> {
+    (0..records)
         .map(|index| {
             (
                 u64::try_from(index).expect("record index fits u64"),
                 format!("value-{index}").into_bytes(),
             )
         })
-        .collect::<Vec<_>>();
-    let root = build_hamt::<u64, Vec<u8>, _>(KEY, entries);
-    let nodes = encode_nodes(&root);
-    let txn = db.begin_transaction();
-    put_nodes(&txn, ShardType::State, COLLECTION, &nodes).expect("stage HAMT nodes");
-    txn.commit().expect("publish HAMT nodes");
-    drop(db);
+        .collect()
+}
 
-    // Reopen so reads reach the packfile path instead of the generation cache
-    // populated by the build transaction.
-    let db = Database::open(dir.clone()).expect("reopen benchmark database");
-    let store = db.pool(ShardType::State);
-    store.set_stats_enabled(true);
-    store.set_read_plan_policy(ReadPlanPolicy::prefetch());
-    let collection = HamtCollection::new(store, COLLECTION, KEY);
+/// Build the collection and return `(root, stored_node_count)`.
+fn build_database(
+    dir: &std::path::Path,
+    records: usize,
+    shape: BuildShape,
+    fragment_chunk: usize,
+) -> (Database, StructuralHash, usize, Vec<(StructuralHash, Vec<u8>)>) {
+    let entries = entries(records);
+    let db = Database::open(dir.to_path_buf()).expect("open benchmark database");
+    let (root, node_count, final_nodes) = match shape {
+        BuildShape::Bulk => {
+            let root = build_hamt::<u64, Vec<u8>, _>(KEY, entries);
+            let nodes = encode_nodes(&root);
+            let txn = db.begin_transaction();
+            put_nodes(&txn, ShardType::State, COLLECTION, &nodes).expect("stage HAMT nodes");
+            txn.commit().expect("publish HAMT nodes");
+            (root, nodes.len(), nodes)
+        }
+        BuildShape::Fragmented => {
+            let chunk = fragment_chunk.max(1);
+            let mut written = HashSet::new();
+            let mut last_root = build_hamt::<u64, Vec<u8>, _>(KEY, Vec::new());
+            let mut end = 0_usize;
+            while end < records {
+                end = end.saturating_add(chunk).min(records);
+                let root = build_hamt::<u64, Vec<u8>, _>(KEY, entries[..end].to_vec());
+                let nodes = encode_nodes(&root)
+                    .into_iter()
+                    .filter(|(hash, _)| written.insert(*hash))
+                    .collect::<Vec<_>>();
+                if !nodes.is_empty() {
+                    let txn = db.begin_transaction();
+                    put_nodes(&txn, ShardType::State, COLLECTION, &nodes)
+                        .expect("stage fragmented HAMT nodes");
+                    txn.commit().expect("publish fragmented HAMT nodes");
+                }
+                last_root = root;
+            }
+            let final_nodes = encode_nodes(&last_root);
+            (last_root, written.len(), final_nodes)
+        }
+    };
+    (db, root.structural_hash, node_count, final_nodes)
+}
 
-    println!(
-        "HAMT batch read (warm, records={records}, nodes={}, read_plan=prefetch)",
-        nodes.len()
-    );
-    for width in query_widths() {
-        let keys = keys(records, width);
-        let sequential = collection
-            .get_many::<u64, Vec<u8>>(root.structural_hash, &keys)
-            .expect("sequential get_many");
-        let batched = collection
-            .get_many_batched::<u64, Vec<u8>>(root.structural_hash, &keys)
-            .expect("batched get_many");
-        assert_eq!(sequential, batched, "batched and sequential results differ");
+fn main() {
+    let records = env_usize("MTXDB_HAMT_RECORDS", 32_768);
+    let fragment_chunk = env_usize("MTXDB_HAMT_FRAGMENT_CHUNK", 1_024);
+    assert!(records > 0, "MTXDB_HAMT_RECORDS must be positive");
+    let widths = query_widths();
+    let root_dir = bench_root();
 
-        let sequential_stats = measure_sequential(&collection, root.structural_hash, &keys, store);
-        let batched_stats = measure_batched(&collection, root.structural_hash, &keys, store);
-        report("sequential", width, &sequential_stats);
-        report("batched", width, &batched_stats);
+    for shape in BuildShape::ALL {
+        let dir = root_dir.join(shape.label());
+        let _ = fs::remove_dir_all(&dir);
+        let (db, root, node_count, final_nodes) =
+            build_database(&dir, records, shape, fragment_chunk);
+        drop(db);
+
+        // Reopen so reads reach the packfile path instead of the generation
+        // cache populated by the build transactions.
+        let db = Database::open(dir.clone()).expect("reopen benchmark database");
+        let store = db.pool(ShardType::State);
+        store.set_stats_enabled(true);
+        let collection = HamtCollection::new(store, COLLECTION, KEY);
+
+        let decode_elapsed = measure_decode(&final_nodes);
+        let final_count = final_nodes.len();
+        let final_count_f64 = f64::from(u32::try_from(final_count).unwrap_or(u32::MAX));
+        println!(
+            "HAMT batch read (warm, shape={}, records={records}, stored_nodes={node_count}, final_nodes={final_count})",
+            shape.label()
+        );
+        println!(
+            "  decode: final_nodes={final_count} total_us={:.1} ns/node={:.1}",
+            decode_elapsed.as_secs_f64() * 1_000_000.0,
+            decode_elapsed.as_secs_f64() * 1_000_000_000.0 / final_count_f64,
+        );
+        for policy_mode in PolicyMode::ALL {
+            store.set_read_plan_policy(policy_mode.policy());
+            println!("  read_plan={}", policy_mode.label());
+            for &width in &widths {
+                let keys = keys(records, width);
+                let sequential = collection
+                    .get_many::<u64, Vec<u8>>(root, &keys)
+                    .expect("sequential get_many");
+                let batched = collection
+                    .get_many_batched::<u64, Vec<u8>>(root, &keys)
+                    .expect("batched get_many");
+                assert_eq!(
+                    sequential, batched,
+                    "batched and sequential results differ"
+                );
+
+                let sequential_stats =
+                    measure_sequential(&collection, root, &keys, store, policy_mode);
+                let batched_stats = measure_batched(&collection, root, &keys, store, policy_mode);
+                report("sequential", width, &sequential_stats);
+                report("batched", width, &batched_stats);
+            }
+        }
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
+}
 
-    drop(db);
-    let _ = fs::remove_dir_all(&dir);
+fn measure_decode(nodes: &[(StructuralHash, Vec<u8>)]) -> Duration {
+    let start = Instant::now();
+    for (hash, bytes) in nodes {
+        let _ = PersistedInternalNode::<u64, Vec<u8>>::decode_v1_verified(bytes, KEY, *hash)
+            .expect("benchmark node verifies");
+    }
+    start.elapsed()
 }
 
 struct Measurement {
@@ -148,8 +268,10 @@ fn measure_sequential(
     collection: &HamtCollection<'_>,
     root: StructuralHash,
     keys: &[u64],
-    store: &mtxdb::PackfileStorage,
+    store: &PackfileStorage,
+    policy_mode: PolicyMode,
 ) -> Measurement {
+    store.set_read_plan_policy(policy_mode.policy());
     store.evict_resident_caches();
     store.reset_stats();
     let start = Instant::now();
@@ -183,8 +305,10 @@ fn measure_batched(
     collection: &HamtCollection<'_>,
     root: StructuralHash,
     keys: &[u64],
-    store: &mtxdb::PackfileStorage,
+    store: &PackfileStorage,
+    policy_mode: PolicyMode,
 ) -> Measurement {
+    store.set_read_plan_policy(policy_mode.policy());
     store.evict_resident_caches();
     store.reset_stats();
     let start = Instant::now();
@@ -217,7 +341,7 @@ fn measure_batched(
 fn report(mode: &str, width: usize, measurement: &Measurement) {
     let width_f64 = f64::from(u32::try_from(width).unwrap_or(u32::MAX));
     println!(
-        "  {mode:<10} q={width:<3} {:>10.1} ns/query  get={:<5} get_many={:<4} \
+        "    {mode:<10} q={width:<3} {:>10.1} ns/query  get={:<5} get_many={:<4} \
          records={:<5} misses={:<4} shards={:<4} runs={:<5} span={:<10} \
          candidates={:<5} frame_bytes={:<10} extents={:<4} prefetch={:<10}",
         measurement.elapsed.as_secs_f64() * 1_000_000_000.0 / width_f64,
