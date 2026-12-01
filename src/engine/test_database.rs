@@ -6810,7 +6810,6 @@ fn reopen_rebuilds_an_older_derived_run_from_newer_packs() {
 
 #[test]
 fn reopen_refuses_to_replace_authoritative_runs_without_pack_backing() {
-    use crate::index::run_store::RunStore;
     use crate::index::sorted_run::{RunOp, RunRecord};
 
     let root = test_root("authoritative_no_pack_backing");
@@ -6825,7 +6824,10 @@ fn reopen_refuses_to_replace_authoritative_runs_without_pack_backing() {
     }
     let dir = run_dir_for(&root, collection);
     {
-        let mut run = RunStore::create_legacy_authoritative_for_test(&dir, collection, 8).unwrap();
+        let mut run = crate::index::run_store::test_util::create_legacy_authoritative_for_test(
+            &dir, collection, 8,
+        )
+        .unwrap();
         run.apply_rebuild(
             node(1),
             RunRecord {

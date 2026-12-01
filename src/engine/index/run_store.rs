@@ -631,67 +631,11 @@ pub struct RunStore {
     compact_fail_after_merge: bool,
 }
 
+#[cfg(any(test, feature = "test-util"))]
+#[path = "run_store_test_util.rs"]
+pub mod test_util;
+
 impl RunStore {
-    /// Test helper for creating a fresh pack-derived run store.
-    /// Production creation must go through the checked pack-rebuild path.
-    ///
-    /// # Errors
-    /// Returns an error if the directory is not empty or the store parameters
-    /// are outside the supported format limits.
-    #[cfg(test)]
-    pub fn create(
-        dir: &Path,
-        collection_id: [u8; 16],
-        value_len: u16,
-    ) -> Result<Self, RunStoreError> {
-        Self::create_with_origin(dir, collection_id, value_len, RunOrigin::PackDerived)
-    }
-
-    /// Creates a legacy authoritative fixture so refusal paths remain tested.
-    ///
-    /// # Errors
-    /// Returns an error if the directory is not empty or the store parameters
-    /// are outside the supported format limits.
-    #[cfg(test)]
-    pub fn create_legacy_authoritative_for_test(
-        dir: &Path,
-        collection_id: [u8; 16],
-        value_len: u16,
-    ) -> Result<Self, RunStoreError> {
-        Self::create_with_origin(dir, collection_id, value_len, RunOrigin::Authoritative)
-    }
-
-    #[cfg(test)]
-    fn create_with_origin(
-        dir: &Path,
-        collection_id: [u8; 16],
-        value_len: u16,
-        origin: RunOrigin,
-    ) -> Result<Self, RunStoreError> {
-        if value_len == 0 || value_len > MAX_VALUE_LEN {
-            return Err(RunStoreError::Corrupt("manifest parameters"));
-        }
-        fs::create_dir_all(dir)?;
-        if !file_names(dir)?.is_empty() {
-            return Err(RunStoreError::NotEmpty);
-        }
-        let manifest = Manifest {
-            collection_id,
-            value_len,
-            origin,
-            generation: 1,
-            covered_lsn: 0,
-            delete_floor_lsn: 0,
-            next_run: 1,
-            runs: Vec::new(),
-        };
-        write_manifest(dir, &manifest)?;
-        if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            sync_dir(parent)?;
-        }
-        Ok(Self::assemble(dir, manifest, Vec::new(), false))
-    }
-
     /// Returns [`RunStoreError::NotEmpty`], [`RunStoreError::Corrupt`] for
     /// parameters outside the run format's limits, or an I/O error.
     /// Replace every run with one rebuilt run, publishing a new manifest

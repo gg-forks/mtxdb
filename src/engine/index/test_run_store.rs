@@ -62,7 +62,7 @@ fn delete_record(lsn: u64) -> RunRecord {
 }
 
 fn create(dir: &TempDir) -> RunStore {
-    RunStore::create(&dir.store(), COLLECTION, 8).expect("create store")
+    super::test_util::create_pack_derived(&dir.store(), COLLECTION, 8).expect("create store")
 }
 
 fn reopen(dir: &TempDir) -> RunStore {
@@ -211,7 +211,7 @@ fn a_new_store_has_a_manifest_and_covers_nothing() {
     assert_eq!(reopen(&dir).coverage_lsn(), 0, "reopen");
     assert!(
         matches!(
-            RunStore::create(&dir.store(), COLLECTION, 8),
+            super::test_util::create_pack_derived(&dir.store(), COLLECTION, 8),
             Err(RunStoreError::NotEmpty)
         ),
         "create refuses an existing store"
@@ -1542,7 +1542,7 @@ fn a_rebuild_keeps_version_zero_and_rejects_a_repeated_key() {
 fn open_removes_interrupted_rebuild_chunks_and_orphan_runs() {
     let temp = TempDir::new();
     let dir = temp.store();
-    let store = RunStore::create(&dir, COLLECTION, 8).unwrap();
+    let store = super::test_util::create_pack_derived(&dir, COLLECTION, 8).unwrap();
     drop(store);
     fs::write(dir.join("compact-rebuild-0.tmp"), b"partial chunk").unwrap();
     let orphan_run = run_path(&dir, 1);

@@ -83,8 +83,12 @@ fn a_lagging_run_attaches_only_when_the_wal_spans_the_whole_gap() {
 fn a_legacy_authoritative_manifest_is_refused_without_modifying_its_files() {
     let pool = Pool::new();
     let dir = run_collection_dir(&pool.0, CONFIG.collection_id);
-    RunStore::create_legacy_authoritative_for_test(&dir, CONFIG.collection_id, CONFIG.value_len)
-        .expect("create legacy fixture");
+    crate::index::run_store::test_util::create_legacy_authoritative_for_test(
+        &dir,
+        CONFIG.collection_id,
+        CONFIG.value_len,
+    )
+    .expect("create legacy fixture");
     let before: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|entry| {

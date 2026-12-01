@@ -4845,7 +4845,8 @@ fn rebuild_test_run_from_pack_frames(
     // coverage, not the newest frame's LSN: one frame above the boundary does
     // not prove every earlier write reached the packs.
     let boundary = store.durable_coverage();
-    let mut run = RunStore::create(run_dir, collection, 8).unwrap();
+    let mut run =
+        crate::index::run_store::test_util::create_pack_derived(run_dir, collection, 8).unwrap();
     for (id, record) in latest {
         assert!(
             record.lsn <= boundary,
@@ -17288,7 +17289,7 @@ fn rebuild_refuses_an_authoritative_run_store() {
     let collection = [0xD2; 16];
     let run_dir = dir.join("runs");
     {
-        crate::index::run_store::RunStore::create_legacy_authoritative_for_test(
+        crate::index::run_store::test_util::create_legacy_authoritative_for_test(
             &run_dir, collection, 8,
         )
         .unwrap();
@@ -17460,7 +17461,6 @@ fn authoritative_run_dir(pack_dir: &std::path::Path, collection: [u8; 16]) -> Pa
 
 #[test]
 fn authoritative_runs_without_a_manifest_cannot_be_rebuilt_from_packs() {
-    use crate::index::run_store::RunStore;
     use crate::index::sorted_run::{RunOp, RunRecord};
 
     let dir = test_dir("authoritative_no_manifest");
@@ -17472,8 +17472,10 @@ fn authoritative_runs_without_a_manifest_cannot_be_rebuilt_from_packs() {
 
     let run_dir = authoritative_run_dir(&pack_dir, collection);
     {
-        let mut runs =
-            RunStore::create_legacy_authoritative_for_test(&run_dir, collection, 8).unwrap();
+        let mut runs = crate::index::run_store::test_util::create_legacy_authoritative_for_test(
+            &run_dir, collection, 8,
+        )
+        .unwrap();
         runs.apply_rebuild(
             [0x31; 16],
             RunRecord {

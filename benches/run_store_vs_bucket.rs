@@ -269,7 +269,7 @@ fn build_store(dir: &Path, keys: &[RunId], runs: usize) -> (Duration, Vec<Durati
     let _ = fs::remove_dir_all(dir);
     fs::create_dir_all(dir).expect("bench directory");
     let started = Instant::now();
-    let mut store = RunStore::create(dir, COLLECTION, VALUE_LEN).expect("create run store");
+    let mut store = mtxdb::index::run_store::test_util::create_pack_derived(dir, COLLECTION, VALUE_LEN).expect("create run store");
     // One run is produced by compacting several flushes; that keeps the
     // memtable bounded while still yielding a single on-disk run.
     let phases = if runs == 1 { 16 } else { runs };
