@@ -9,7 +9,7 @@
 //! evicts mtxdb's resident caches but intentionally leaves the OS page cache
 //! warm.
 //!
-//! Each case reports end-to-end traversal timing and PackfileStorage plan
+//! Each case reports end-to-end traversal timing and `PackfileStorage` plan
 //! counters. A separate pass measures the exact per-depth `get_many` fetches,
 //! then times `decode_v1_verified` over the returned records so storage and
 //! decode costs are visible independently.
@@ -26,9 +26,10 @@
 //! - `MTXDB_HAMT_BATCH_SIZE` (incremental insert batch size, default 512)
 //! - `MTXDB_BENCH_ROOT` (scratch root override)
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fs;
+use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,12 +45,6 @@ use mtxdb::{Database, PackfileStorage, ReadPlanPolicy, ShardType};
 const KEY: &[u8] = b"mtxdb-hamt-batch-bench";
 const COLLECTION: [u8; 16] = [0xB7; 16];
 const BRANCH_BITS: usize = 5;
-
-fn bench_root() -> PathBuf {
-    std::env::var_os("MTXDB_BENCH_ROOT")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join(format!("mtxdb-hamt-batch-read-{}", std::process::id()))
-}
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -109,13 +104,13 @@ fn commit_nodes(
     Ok(())
 }
 
-fn build_bulk(records: usize) -> Result<(Root, EncodedNodes), Box<dyn std::error::Error>> {
+fn build_bulk(records: usize) -> (Root, EncodedNodes) {
     let root = build_hamt::<u64, Vec<u8>, _>(
         KEY,
         (0..records).map(|index| (u64::try_from(index).expect("index fits u64"), value(index))),
     );
     let nodes = encode_nodes(&root);
-    Ok((root, nodes))
+    (root, nodes)
 }
 
 fn build_incremental(
@@ -146,12 +141,13 @@ fn build_incremental(
         // Overwrite earlier keys on later commits, so touched upper nodes are
         // born in multiple generations while new leaves continue to arrive.
         if start > 0 {
-            let overwrite_count = (end - start).min(start).div_ceil(8).max(1);
+            let overwrite_count = end.saturating_sub(start).min(start).div_ceil(8).max(1);
             for offset in 0..overwrite_count {
                 let old_index = start
                     .saturating_add(batch_number.saturating_mul(37))
                     .saturating_add(offset.saturating_mul(101))
-                    % start;
+                    .checked_rem(start)
+                    .expect("start is positive in overwrite branch");
                 mutations.push((
                     u64::try_from(old_index).expect("old index fits u64"),
                     Some(format!("overwrite-{batch_number}-{old_index}").into_bytes()),
@@ -230,20 +226,6 @@ impl ReadCounters {
             prefetch_bytes: stats.read_plan_prefetch_bytes,
         }
     }
-
-    fn add_assign(&mut self, other: Self) {
-        self.get_calls += other.get_calls;
-        self.get_many_calls += other.get_many_calls;
-        self.get_many_records += other.get_many_records;
-        self.get_many_misses += other.get_many_misses;
-        self.shards_touched += other.shards_touched;
-        self.runs += other.runs;
-        self.span_bytes += other.span_bytes;
-        self.candidate_reads += other.candidate_reads;
-        self.candidate_frame_bytes += other.candidate_frame_bytes;
-        self.plan_extents += other.plan_extents;
-        self.prefetch_bytes += other.prefetch_bytes;
-    }
 }
 
 struct Measurement {
@@ -303,8 +285,8 @@ fn frontiers(root: &Root, keys: &[u64]) -> Vec<Vec<StructuralHash>> {
     for key in keys {
         let path = key_path_hash(KEY, key);
         let mut node = Arc::clone(root);
-        for depth in 0..levels.len() {
-            levels[depth].insert(node.structural_hash);
+        for (depth, level) in levels.iter_mut().enumerate() {
+            level.insert(node.structural_hash);
             if node.is_collision() {
                 break;
             }
@@ -331,7 +313,6 @@ struct Decomposed {
     storage_elapsed: Duration,
     storage_records: usize,
     decode_elapsed: Duration,
-    decoded_records: usize,
     counters: ReadCounters,
 }
 
@@ -379,7 +360,6 @@ fn measure_frontier_storage_and_decode(
         storage_elapsed,
         storage_records: payloads.len(),
         decode_elapsed,
-        decoded_records: payloads.len(),
         counters,
     }
 }
@@ -485,7 +465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let bulk_dir = root_dir.join("bulk");
     let bulk_db = Database::open(bulk_dir.clone())?;
-    let (bulk_root, bulk_nodes) = build_bulk(records)?;
+    let (bulk_root, bulk_nodes) = build_bulk(records);
     commit_nodes(&bulk_db, &bulk_nodes)?;
     drop(bulk_db);
     run_history(
