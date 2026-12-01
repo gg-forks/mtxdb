@@ -113,6 +113,11 @@ path = "read_plan.rs"
 harness = false
 
 [[bench]]
+name = "hamt_batch_read"
+path = "hamt_batch_read.rs"
+harness = false
+
+[[bench]]
 name = "compare_external"
 path = "compare_external.rs"
 harness = false

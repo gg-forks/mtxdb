@@ -182,6 +182,50 @@ impl<'a> HamtCollection<'a> {
         self.reader::<K, V>().get(root, key)
     }
 
+    /// Look up each key under `root`, in order.
+    ///
+    /// # Errors
+    /// Returns an error when a node is missing, unreadable, or fails
+    /// verification.
+    pub fn get_many<K, V>(
+        &self,
+        root: StructuralHash,
+        keys: &[K],
+    ) -> Result<Vec<Option<V>>, HamtStoreError>
+    where
+        K: HamtCodec + Hash + Eq,
+        V: HamtCodec + Hash + Clone,
+    {
+        self.reader::<K, V>().get_many(root, keys)
+    }
+
+    /// Look up each key under `root`, batching the distinct uncached node
+    /// hashes needed at each trie depth into one `StorageEngine::get_many`.
+    ///
+    /// # Errors
+    /// Returns an error when a node is missing, unreadable, or fails
+    /// verification.
+    pub fn get_many_batched<K, V>(
+        &self,
+        root: StructuralHash,
+        keys: &[K],
+    ) -> Result<Vec<Option<V>>, HamtStoreError>
+    where
+        K: HamtCodec + Hash + Eq,
+        V: HamtCodec + Hash + Clone,
+    {
+        let (store, collection) = (self.store, self.collection);
+        self.reader::<K, V>()
+            .get_many_batched(root, keys, |hashes| {
+                let ids: Vec<_> = hashes.iter().map(crate::state_hamt_node_id).collect();
+                let records = store.get_many(&collection, &ids)?;
+                Ok(records
+                    .into_iter()
+                    .map(|record| record.map(|record| record.bytes.to_vec()))
+                    .collect())
+            })
+    }
+
     /// Every entry under `root`, in trie order.
     ///
     /// # Errors
