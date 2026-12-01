@@ -2827,6 +2827,7 @@ fn cmd_collections_single(
                 println!();
             }
             print_section_header(shard_type);
+            print_stale_collection_warning(&db_layout, shard_type);
             cmd_collections_in_dir(
                 &pool_dir(&db_layout, shard_type)?,
                 layout,
@@ -2835,9 +2836,81 @@ fn cmd_collections_single(
                 limit,
             )?;
         }
+        print_wal_footer(&db_layout)?;
         return Ok(());
     }
-    cmd_collections_in_dir(&selected_pool_dir(cli)?, layout, canonical, sort, limit)
+    let db_layout = open_layout(cli)?;
+    let shard_type = cli.shard_type.expect("selected pool requires shard type");
+    print_stale_collection_warning(&db_layout, shard_type);
+    cmd_collections_in_dir(&selected_pool_dir(cli)?, layout, canonical, sort, limit)?;
+    print_wal_footer(&db_layout)?;
+    Ok(())
+}
+
+/// Number of retained WAL groups that touch `shard_type` and lie beyond that
+/// pool's checkpoint coverage. The collection listing reads the last
+/// checkpoint's sidecars, so any such group can have moved node counts.
+fn stale_group_count(scan: &mtxdb::journal::Scan, shard_type: ShardType, covered: u64) -> usize {
+    scan.groups
+        .iter()
+        .filter(|group| {
+            group.entries.iter().any(|entry| entry.pool == shard_type) && group.last_lsn > covered
+        })
+        .count()
+}
+
+fn print_stale_collection_warning(layout: &DatabaseLayout, shard_type: ShardType) {
+    // `scan_read_only` never creates a segment, so listing stays read-only.
+    let Ok(scan) = mtxdb::journal::Journal::scan_read_only(layout.shared_wal_path()) else {
+        return;
+    };
+    let covered =
+        mtxdb::packfile::storage::PackfileStorage::read_journal_lsn(&layout.pool_path(shard_type));
+    let stale_groups = stale_group_count(&scan, shard_type, covered);
+    if stale_groups > 0 {
+        eprintln!(
+            "warning: {} collection node counts may be stale: {stale_groups} retained WAL \
+             groups beyond checkpoint coverage {covered}; run `mtxdb sync -t all` or \
+             `mtxdb reclaim-wal` for authoritative counts",
+            shard_type.as_str()
+        );
+    }
+}
+
+fn print_wal_footer(layout: &DatabaseLayout) -> anyhow::Result<()> {
+    let path = layout.shared_wal_path();
+    let bytes = std::fs::metadata(&path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let scan =
+        mtxdb::journal::Journal::scan_read_only(&path).context("failed to inspect shared WAL")?;
+    let retained = scan.groups.len();
+    let lsns = match (scan.groups.first(), scan.groups.last()) {
+        (Some(first), Some(last)) => format!("LSN {}..={}", first.first_lsn, last.last_lsn),
+        _ => format!("empty (base {})", scan.base_lsn),
+    };
+    println!(
+        "\nWAL  {}  {} retained groups  {lsns}",
+        fmt_bytes(bytes),
+        fmt_thousands(u64::try_from(retained).unwrap_or(u64::MAX)),
+    );
+
+    let mut coverage = Vec::with_capacity(ShardType::ALL.len());
+    let mut lagging = Vec::new();
+    for shard in ShardType::ALL {
+        let covered =
+            mtxdb::packfile::storage::PackfileStorage::read_journal_lsn(&layout.pool_path(shard));
+        coverage.push(format!("{}={covered}", shard.as_str()));
+        let stale = stale_group_count(&scan, shard, covered);
+        if stale > 0 {
+            lagging.push(format!("{}={stale}", shard.as_str()));
+        }
+    }
+    println!("  checkpoint coverage: {}", coverage.join(" "));
+    if !lagging.is_empty() {
+        println!("  groups beyond coverage: {}", lagging.join(" "));
+    }
+    Ok(())
 }
 
 fn canonical_collection_ids(
